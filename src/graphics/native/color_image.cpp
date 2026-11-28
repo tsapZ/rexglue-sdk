@@ -37,20 +37,36 @@ void DestroyDeviceImage(const ui::vulkan::VulkanDevice& device, VmaAllocator all
 
 ColorImage::~ColorImage() {
   if (view_purger_ && view_purger_->purge_views) {
-    std::vector<VkImageView> dead_views;
-    dead_views.reserve(sampled_views_.size() + 2);
-    if (view_ != VK_NULL_HANDLE) {
-      dead_views.push_back(view_);
-    }
-    if (depth_view_ != VK_NULL_HANDLE) {
-      dead_views.push_back(depth_view_);
-    }
-    for (const auto& entry : sampled_views_) {
-      if (entry.second != VK_NULL_HANDLE) {
-        dead_views.push_back(entry.second);
+    std::array<VkImageView, 8> inline_views{};
+    std::vector<VkImageView> heap_views;
+    const size_t total =
+        (view_ != VK_NULL_HANDLE ? 1 : 0) + (depth_view_ != VK_NULL_HANDLE ? 1 : 0) +
+        sampled_views_.size();
+    size_t count = 0;
+    auto push_view = [&](VkImageView v) {
+      if (v == VK_NULL_HANDLE) {
+        return;
       }
+      if (!heap_views.empty()) {
+        heap_views.push_back(v);
+      } else if (count < inline_views.size()) {
+        inline_views[count++] = v;
+      } else {
+        heap_views.reserve(total);
+        heap_views.insert(heap_views.end(), inline_views.begin(), inline_views.end());
+        heap_views.push_back(v);
+      }
+    };
+    push_view(view_);
+    push_view(depth_view_);
+    for (const auto& entry : sampled_views_) {
+      push_view(entry.second);
     }
-    view_purger_->PurgeImageViews(dead_views);
+    if (!heap_views.empty()) {
+      view_purger_->PurgeImageViews(heap_views);
+    } else if (count) {
+      view_purger_->PurgeImageViews({inline_views.data(), count});
+    }
   }
   const auto& vk = device_.functions();
   for (const auto& entry : sampled_views_) {

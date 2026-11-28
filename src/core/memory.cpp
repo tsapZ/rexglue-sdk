@@ -61,14 +61,21 @@ void copy_and_swap_16_aligned(void* dest_ptr, const void* src_ptr, size_t count)
 
   auto dest = reinterpret_cast<uint16_t*>(dest_ptr);
   auto src = reinterpret_cast<const uint16_t*>(src_ptr);
-  __m128i shufmask = _mm_set_epi8(0x0E, 0x0F, 0x0C, 0x0D, 0x0A, 0x0B, 0x08, 0x09, 0x06, 0x07, 0x04,
-                                  0x05, 0x02, 0x03, 0x00, 0x01);
-
   size_t i = 0;
-  for (i = 0; i + 8 <= count; i += 8) {
-    __m128i input = _mm_load_si128(reinterpret_cast<const __m128i*>(&src[i]));
-    __m128i output = _mm_shuffle_epi8(input, shufmask);
-    _mm_store_si128(reinterpret_cast<__m128i*>(&dest[i]), output);
+  if (count >= 8) {
+    __m128i shufmask = _mm_set_epi8(0x0E, 0x0F, 0x0C, 0x0D, 0x0A, 0x0B, 0x08, 0x09, 0x06, 0x07,
+                                    0x04, 0x05, 0x02, 0x03, 0x00, 0x01);
+    for (; i + 16 <= count; i += 16) {
+      __m128i in0 = _mm_load_si128(reinterpret_cast<const __m128i*>(&src[i]));
+      __m128i in1 = _mm_load_si128(reinterpret_cast<const __m128i*>(&src[i + 8]));
+      _mm_store_si128(reinterpret_cast<__m128i*>(&dest[i]), _mm_shuffle_epi8(in0, shufmask));
+      _mm_store_si128(reinterpret_cast<__m128i*>(&dest[i + 8]), _mm_shuffle_epi8(in1, shufmask));
+    }
+    if (i + 8 <= count) {
+      __m128i input = _mm_load_si128(reinterpret_cast<const __m128i*>(&src[i]));
+      _mm_store_si128(reinterpret_cast<__m128i*>(&dest[i]), _mm_shuffle_epi8(input, shufmask));
+      i += 8;
+    }
   }
   REX_WORKAROUND_CONSTANT_RETURN_IF(count % 8 == 0);
   for (; i < count; ++i) {  // handle residual elements
@@ -79,14 +86,21 @@ void copy_and_swap_16_aligned(void* dest_ptr, const void* src_ptr, size_t count)
 void copy_and_swap_16_unaligned(void* dest_ptr, const void* src_ptr, size_t count) {
   auto dest = reinterpret_cast<uint16_t*>(dest_ptr);
   auto src = reinterpret_cast<const uint16_t*>(src_ptr);
-  __m128i shufmask = _mm_set_epi8(0x0E, 0x0F, 0x0C, 0x0D, 0x0A, 0x0B, 0x08, 0x09, 0x06, 0x07, 0x04,
-                                  0x05, 0x02, 0x03, 0x00, 0x01);
-
-  size_t i;
-  for (i = 0; i + 8 <= count; i += 8) {
-    __m128i input = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&src[i]));
-    __m128i output = _mm_shuffle_epi8(input, shufmask);
-    _mm_storeu_si128(reinterpret_cast<__m128i*>(&dest[i]), output);
+  size_t i = 0;
+  if (count >= 8) {
+    __m128i shufmask = _mm_set_epi8(0x0E, 0x0F, 0x0C, 0x0D, 0x0A, 0x0B, 0x08, 0x09, 0x06, 0x07,
+                                    0x04, 0x05, 0x02, 0x03, 0x00, 0x01);
+    for (; i + 16 <= count; i += 16) {
+      __m128i in0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&src[i]));
+      __m128i in1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&src[i + 8]));
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(&dest[i]), _mm_shuffle_epi8(in0, shufmask));
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(&dest[i + 8]), _mm_shuffle_epi8(in1, shufmask));
+    }
+    if (i + 8 <= count) {
+      __m128i input = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&src[i]));
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(&dest[i]), _mm_shuffle_epi8(input, shufmask));
+      i += 8;
+    }
   }
   REX_WORKAROUND_CONSTANT_RETURN_IF(count % 8 == 0);
   for (; i < count; ++i) {  // handle residual elements
@@ -100,14 +114,21 @@ void copy_and_swap_32_aligned(void* dest_ptr, const void* src_ptr, size_t count)
 
   auto dest = reinterpret_cast<uint32_t*>(dest_ptr);
   auto src = reinterpret_cast<const uint32_t*>(src_ptr);
-  __m128i shufmask = _mm_set_epi8(0x0C, 0x0D, 0x0E, 0x0F, 0x08, 0x09, 0x0A, 0x0B, 0x04, 0x05, 0x06,
-                                  0x07, 0x00, 0x01, 0x02, 0x03);
-
-  size_t i;
-  for (i = 0; i + 4 <= count; i += 4) {
-    __m128i input = _mm_load_si128(reinterpret_cast<const __m128i*>(&src[i]));
-    __m128i output = _mm_shuffle_epi8(input, shufmask);
-    _mm_store_si128(reinterpret_cast<__m128i*>(&dest[i]), output);
+  size_t i = 0;
+  if (count >= 4) {
+    __m128i shufmask = _mm_set_epi8(0x0C, 0x0D, 0x0E, 0x0F, 0x08, 0x09, 0x0A, 0x0B, 0x04, 0x05,
+                                    0x06, 0x07, 0x00, 0x01, 0x02, 0x03);
+    for (; i + 8 <= count; i += 8) {
+      __m128i in0 = _mm_load_si128(reinterpret_cast<const __m128i*>(&src[i]));
+      __m128i in1 = _mm_load_si128(reinterpret_cast<const __m128i*>(&src[i + 4]));
+      _mm_store_si128(reinterpret_cast<__m128i*>(&dest[i]), _mm_shuffle_epi8(in0, shufmask));
+      _mm_store_si128(reinterpret_cast<__m128i*>(&dest[i + 4]), _mm_shuffle_epi8(in1, shufmask));
+    }
+    if (i + 4 <= count) {
+      __m128i input = _mm_load_si128(reinterpret_cast<const __m128i*>(&src[i]));
+      _mm_store_si128(reinterpret_cast<__m128i*>(&dest[i]), _mm_shuffle_epi8(input, shufmask));
+      i += 4;
+    }
   }
   REX_WORKAROUND_CONSTANT_RETURN_IF(count % 4 == 0);
   for (; i < count; ++i) {  // handle residual elements
@@ -118,14 +139,21 @@ void copy_and_swap_32_aligned(void* dest_ptr, const void* src_ptr, size_t count)
 void copy_and_swap_32_unaligned(void* dest_ptr, const void* src_ptr, size_t count) {
   auto dest = reinterpret_cast<uint32_t*>(dest_ptr);
   auto src = reinterpret_cast<const uint32_t*>(src_ptr);
-  __m128i shufmask = _mm_set_epi8(0x0C, 0x0D, 0x0E, 0x0F, 0x08, 0x09, 0x0A, 0x0B, 0x04, 0x05, 0x06,
-                                  0x07, 0x00, 0x01, 0x02, 0x03);
-
-  size_t i;
-  for (i = 0; i + 4 <= count; i += 4) {
-    __m128i input = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&src[i]));
-    __m128i output = _mm_shuffle_epi8(input, shufmask);
-    _mm_storeu_si128(reinterpret_cast<__m128i*>(&dest[i]), output);
+  size_t i = 0;
+  if (count >= 4) {
+    __m128i shufmask = _mm_set_epi8(0x0C, 0x0D, 0x0E, 0x0F, 0x08, 0x09, 0x0A, 0x0B, 0x04, 0x05,
+                                    0x06, 0x07, 0x00, 0x01, 0x02, 0x03);
+    for (; i + 8 <= count; i += 8) {
+      __m128i in0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&src[i]));
+      __m128i in1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&src[i + 4]));
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(&dest[i]), _mm_shuffle_epi8(in0, shufmask));
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(&dest[i + 4]), _mm_shuffle_epi8(in1, shufmask));
+    }
+    if (i + 4 <= count) {
+      __m128i input = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&src[i]));
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(&dest[i]), _mm_shuffle_epi8(input, shufmask));
+      i += 4;
+    }
   }
   REX_WORKAROUND_CONSTANT_RETURN_IF(count % 4 == 0);
   for (; i < count; ++i) {  // handle residual elements
@@ -139,14 +167,21 @@ void copy_and_swap_64_aligned(void* dest_ptr, const void* src_ptr, size_t count)
 
   auto dest = reinterpret_cast<uint64_t*>(dest_ptr);
   auto src = reinterpret_cast<const uint64_t*>(src_ptr);
-  __m128i shufmask = _mm_set_epi8(0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x00, 0x01, 0x02,
-                                  0x03, 0x04, 0x05, 0x06, 0x07);
-
-  size_t i;
-  for (i = 0; i + 2 <= count; i += 2) {
-    __m128i input = _mm_load_si128(reinterpret_cast<const __m128i*>(&src[i]));
-    __m128i output = _mm_shuffle_epi8(input, shufmask);
-    _mm_store_si128(reinterpret_cast<__m128i*>(&dest[i]), output);
+  size_t i = 0;
+  if (count >= 2) {
+    __m128i shufmask = _mm_set_epi8(0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x00, 0x01,
+                                    0x02, 0x03, 0x04, 0x05, 0x06, 0x07);
+    for (; i + 4 <= count; i += 4) {
+      __m128i in0 = _mm_load_si128(reinterpret_cast<const __m128i*>(&src[i]));
+      __m128i in1 = _mm_load_si128(reinterpret_cast<const __m128i*>(&src[i + 2]));
+      _mm_store_si128(reinterpret_cast<__m128i*>(&dest[i]), _mm_shuffle_epi8(in0, shufmask));
+      _mm_store_si128(reinterpret_cast<__m128i*>(&dest[i + 2]), _mm_shuffle_epi8(in1, shufmask));
+    }
+    if (i + 2 <= count) {
+      __m128i input = _mm_load_si128(reinterpret_cast<const __m128i*>(&src[i]));
+      _mm_store_si128(reinterpret_cast<__m128i*>(&dest[i]), _mm_shuffle_epi8(input, shufmask));
+      i += 2;
+    }
   }
   REX_WORKAROUND_CONSTANT_RETURN_IF(count % 2 == 0);
   for (; i < count; ++i) {  // handle residual elements
@@ -157,14 +192,21 @@ void copy_and_swap_64_aligned(void* dest_ptr, const void* src_ptr, size_t count)
 void copy_and_swap_64_unaligned(void* dest_ptr, const void* src_ptr, size_t count) {
   auto dest = reinterpret_cast<uint64_t*>(dest_ptr);
   auto src = reinterpret_cast<const uint64_t*>(src_ptr);
-  __m128i shufmask = _mm_set_epi8(0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x00, 0x01, 0x02,
-                                  0x03, 0x04, 0x05, 0x06, 0x07);
-
-  size_t i;
-  for (i = 0; i + 2 <= count; i += 2) {
-    __m128i input = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&src[i]));
-    __m128i output = _mm_shuffle_epi8(input, shufmask);
-    _mm_storeu_si128(reinterpret_cast<__m128i*>(&dest[i]), output);
+  size_t i = 0;
+  if (count >= 2) {
+    __m128i shufmask = _mm_set_epi8(0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x00, 0x01,
+                                    0x02, 0x03, 0x04, 0x05, 0x06, 0x07);
+    for (; i + 4 <= count; i += 4) {
+      __m128i in0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&src[i]));
+      __m128i in1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&src[i + 2]));
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(&dest[i]), _mm_shuffle_epi8(in0, shufmask));
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(&dest[i + 2]), _mm_shuffle_epi8(in1, shufmask));
+    }
+    if (i + 2 <= count) {
+      __m128i input = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&src[i]));
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(&dest[i]), _mm_shuffle_epi8(input, shufmask));
+      i += 2;
+    }
   }
   REX_WORKAROUND_CONSTANT_RETURN_IF(count % 2 == 0);
   for (; i < count; ++i) {  // handle residual elements
@@ -204,10 +246,8 @@ void copy_and_swap_16_in_32_unaligned(void* dest_ptr, const void* src_ptr, size_
 
 #elif REX_ARCH_ARM64
 
-// Although NEON offers vector rev instructions (like vrev32q_u8), they are
-// slower in benchmarks. Also, using uint8x16xN_t wasn't any faster in the
-// benchmarks, hence we use just use one SIMD register to minimize residual
-// processing.
+// NEON vrev16q/vrev32q/vrev64q_u8 swap two 16-byte registers per iteration, then
+// one register, then scalar elements for the tail.
 
 void copy_and_swap_16_aligned(void* dst_ptr, const void* src_ptr, size_t count) {
   copy_and_swap_16_unaligned(dst_ptr, src_ptr, count);
@@ -217,17 +257,19 @@ void copy_and_swap_16_unaligned(void* dst_ptr, const void* src_ptr, size_t count
   auto dst = reinterpret_cast<uint8_t*>(dst_ptr);
   auto src = reinterpret_cast<const uint8_t*>(src_ptr);
 
-  const uint8x16_t tbl_idx = vcombine_u8(vcreate_u8(UINT64_C(0x0607040502030001)),
-                                         vcreate_u8(UINT64_C(0x0E0F0C0D0A0B0809)));
+  while (count >= 16) {
+    uint8x16_t d0 = vrev16q_u8(vld1q_u8(src));
+    uint8x16_t d1 = vrev16q_u8(vld1q_u8(src + 16));
+    vst1q_u8(dst, d0);
+    vst1q_u8(dst + 16, d1);
+    count -= 16;
+    dst += 32;
+    src += 32;
+  }
 
-  while (count >= 8) {
-    uint8x16_t data = vld1q_u8(src);
-    data = vqtbl1q_u8(data, tbl_idx);
-    vst1q_u8(dst, data);
-
+  if (count >= 8) {
+    vst1q_u8(dst, vrev16q_u8(vld1q_u8(src)));
     count -= 8;
-    // These pointer increments will be combined with the load/stores (ldr/str)
-    // into single instructions (at least by clang)
     dst += 16;
     src += 16;
   }
@@ -249,14 +291,18 @@ void copy_and_swap_32_unaligned(void* dst_ptr, const void* src_ptr, size_t count
   auto dst = reinterpret_cast<uint8_t*>(dst_ptr);
   auto src = reinterpret_cast<const uint8_t*>(src_ptr);
 
-  const uint8x16_t tbl_idx = vcombine_u8(vcreate_u8(UINT64_C(0x405060700010203)),
-                                         vcreate_u8(UINT64_C(0x0C0D0E0F08090A0B)));
+  while (count >= 8) {
+    uint8x16_t d0 = vrev32q_u8(vld1q_u8(src));
+    uint8x16_t d1 = vrev32q_u8(vld1q_u8(src + 16));
+    vst1q_u8(dst, d0);
+    vst1q_u8(dst + 16, d1);
+    count -= 8;
+    dst += 32;
+    src += 32;
+  }
 
-  while (count >= 4) {
-    uint8x16_t data = vld1q_u8(src);
-    data = vqtbl1q_u8(data, tbl_idx);
-    vst1q_u8(dst, data);
-
+  if (count >= 4) {
+    vst1q_u8(dst, vrev32q_u8(vld1q_u8(src)));
     count -= 4;
     dst += 16;
     src += 16;
@@ -279,14 +325,18 @@ void copy_and_swap_64_unaligned(void* dst_ptr, const void* src_ptr, size_t count
   auto dst = reinterpret_cast<uint8_t*>(dst_ptr);
   auto src = reinterpret_cast<const uint8_t*>(src_ptr);
 
-  const uint8x16_t tbl_idx = vcombine_u8(vcreate_u8(UINT64_C(0x0001020304050607)),
-                                         vcreate_u8(UINT64_C(0x08090A0B0C0D0E0F)));
+  while (count >= 4) {
+    uint8x16_t d0 = vrev64q_u8(vld1q_u8(src));
+    uint8x16_t d1 = vrev64q_u8(vld1q_u8(src + 16));
+    vst1q_u8(dst, d0);
+    vst1q_u8(dst + 16, d1);
+    count -= 4;
+    dst += 32;
+    src += 32;
+  }
 
-  while (count >= 2) {
-    uint8x16_t data = vld1q_u8(src);
-    data = vqtbl1q_u8(data, tbl_idx);
-    vst1q_u8(dst, data);
-
+  if (count >= 2) {
+    vst1q_u8(dst, vrev64q_u8(vld1q_u8(src)));
     count -= 2;
     dst += 16;
     src += 16;

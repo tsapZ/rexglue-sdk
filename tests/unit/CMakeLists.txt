@@ -3,6 +3,7 @@
 add_executable(unit_tests
     test_memory.cpp
     memory/heap_allocation_test.cpp
+    memory/copy_and_swap_test.cpp
     kernel/object_table_test.cpp
     kernel/noncontroller_test.cpp
     core/cvar_test.cpp

@@ -653,6 +653,18 @@ void NativeCommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
   }
 }
 
+inline void CopyAndSwap32Fast(uint32_t* dst, const uint32_t* src, uint32_t count) {
+  if (count <= 8) {
+    for (uint32_t i = 0; i < count; ++i) {
+      uint32_t v;
+      std::memcpy(&v, src + i, sizeof(v));
+      dst[i] = rex::byte_swap(v);
+    }
+    return;
+  }
+  memory::copy_and_swap(dst, src, count);
+}
+
 void NativeCommandProcessor::WriteRegistersFromMem(uint32_t start_index, uint32_t* base,
                                                    uint32_t num_registers) {
   if (!num_registers) {
@@ -660,12 +672,12 @@ void NativeCommandProcessor::WriteRegistersFromMem(uint32_t start_index, uint32_
   }
   const uint32_t end_index = start_index + num_registers - 1;
   if (!log_unknown_register_writes() && start_index >= 0x2000 && end_index <= 0x3FFF) {
-    memory::copy_and_swap(register_file_->values + start_index, base, num_registers);
+    CopyAndSwap32Fast(register_file_->values + start_index, base, num_registers);
     return;
   }
   if (start_index >= XE_GPU_REG_SHADER_CONSTANT_000_X &&
       end_index <= XE_GPU_REG_SHADER_CONSTANT_511_W) {
-    memory::copy_and_swap(register_file_->values + start_index, base, num_registers);
+    CopyAndSwap32Fast(register_file_->values + start_index, base, num_registers);
     if (start_index <= XE_GPU_REG_SHADER_CONSTANT_255_W) {
       const uint32_t vs_first = (start_index - XE_GPU_REG_SHADER_CONSTANT_000_X) >> 2;
       const uint32_t vs_last =
@@ -692,13 +704,13 @@ void NativeCommandProcessor::WriteRegistersFromMem(uint32_t start_index, uint32_
   }
   if (start_index >= XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031 &&
       end_index <= XE_GPU_REG_SHADER_CONSTANT_LOOP_31) {
-    memory::copy_and_swap(register_file_->values + start_index, base, num_registers);
+    CopyAndSwap32Fast(register_file_->values + start_index, base, num_registers);
     dirty_constants_ |= UINT32_C(1) << Translator::kConstantBufferBoolLoop;
     return;
   }
   if (start_index >= XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 &&
       end_index <= XE_GPU_REG_SHADER_CONSTANT_FETCH_31_5) {
-    memory::copy_and_swap(register_file_->values + start_index, base, num_registers);
+    CopyAndSwap32Fast(register_file_->values + start_index, base, num_registers);
     dirty_constants_ |= UINT32_C(1) << Translator::kConstantBufferFetch;
     return;
   }
@@ -1552,7 +1564,10 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
     const IndexCacheKey cache_key{index.guest_base, index_count,        index.format,
                                   index.endianness, multi_prim_restart, restart_reset,
                                   use_uint16};
-    if (!may_snapshot_fast_clear && index_cache_ && index_cache_->Find(cache_key, index_binding)) {
+    const bool try_index_cache =
+        !may_snapshot_fast_clear && index_cache_ &&
+        index_count >= NativeIndexCache::kMinCachedIndices;
+    if (try_index_cache && index_cache_->Find(cache_key, index_binding)) {
       // Cache hit: skip ReadPhysical page-access query.
     } else {
       const auto src_bytes = ReadPhysical(index.guest_base, index_bytes);
@@ -1561,9 +1576,9 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
       }
       CachedIndexUpload queued_upload{};
       bool uploaded = false;
-      if (!may_snapshot_fast_clear && index_cache_ &&
+      if (try_index_cache &&
           index_cache_->GetOrCreate(cache_key, src_bytes, *draw_uploads_, index_binding,
-                                    queued_upload, uploaded)) {
+                                    queued_upload, uploaded, true)) {
         if (uploaded) {
           pending_.emplace_back(QueuedIndexUpload{queued_upload.src_buffer, queued_upload.src_offset,
                                                   queued_upload.dst_buffer, queued_upload.dst_offset,
@@ -2375,6 +2390,7 @@ bool NativeCommandProcessor::IssueCopy() {
         return false;
       }
       resolved_images().erase(*victim);
+      texture_cache_->BumpCacheEpoch();
       texture_cache_->PruneResolvedDependents();
       texture_cache_->RebuildCachedTexturePages();
     }
@@ -3027,6 +3043,10 @@ void NativeCommandProcessor::BuildPendingImageEvents() {
       if (!is_overwrite) {
         ev.back().is_overwrite = false;
       }
+      return;
+    }
+    if (!is_overwrite && !ev.empty() && !ev.back().is_overwrite) {
+      ev.back().cmd_idx = idx;
       return;
     }
     ev.push_back({idx, is_overwrite, rect});
@@ -3760,6 +3780,16 @@ void NativeCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t width,
   const bool fresh = ready && presented_ && presented_->TakeResolvedOutput();
   if (index_cache_ && (guest_frame_count() % 60) == 0) {
     index_cache_->ClearRecentInvalidations();
+  }
+  if (guest_frame_count() > 0 && (guest_frame_count() % 300) == 0) {
+    REXGPU_DEBUG(
+        "Native Vulkan stats (frame {}): passes={} draws={} inline_res={} sep_res={} "
+        "compute_color_res={} depth_res={} dont_care_color={} dont_care_depth={} "
+        "load_clear_fold={} hoist_blocked={} memexport_fast={} memexport_full={}",
+        guest_frame_count(), stat_render_passes_, stat_recorded_draws_, stat_inline_resolves_,
+        stat_separate_resolves_, stat_compute_color_resolves_, stat_depth_resolves_,
+        stat_dont_care_color_, stat_dont_care_depth_, stat_load_clear_folded_,
+        stat_hoist_blocked_, stat_memexport_fast_, stat_memexport_full_);
   }
   if (pipelines_.size() > saved_pipeline_count_ &&
       (guest_frame_count() >= last_pipeline_created_swap_ + 120 ||

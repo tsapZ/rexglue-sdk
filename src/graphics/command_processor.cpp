@@ -912,18 +912,19 @@ void CommandProcessor::WriteRegisterRangeFromRing(memory::RingBuffer* ring, uint
   if (!num_registers) {
     return;
   }
-  memory::RingBuffer::ReadRange range = ring->BeginRead(size_t(num_registers) * sizeof(uint32_t));
-  if (range.first_length != 0) {
+  memory::RingBuffer::ReadRange range =
+      ring->BeginReadInline(size_t(num_registers) * sizeof(uint32_t));
+  if (range.first_length != 0) [[likely]] {
     uint32_t first_count = uint32_t(range.first_length / sizeof(uint32_t));
     WriteRegistersFromMem(base, reinterpret_cast<uint32_t*>(const_cast<uint8_t*>(range.first)),
                           first_count);
     base += first_count;
   }
-  if (range.second_length != 0) {
+  if (range.second_length != 0) [[unlikely]] {
     WriteRegistersFromMem(base, reinterpret_cast<uint32_t*>(const_cast<uint8_t*>(range.second)),
                           uint32_t(range.second_length / sizeof(uint32_t)));
   }
-  ring->EndRead(range);
+  ring->EndReadInline(range);
 }
 
 void CommandProcessor::WriteALURangeFromRing(memory::RingBuffer* ring, uint32_t base,
@@ -1165,7 +1166,7 @@ bool CommandProcessor::ExecutePacketType3(memory::RingBuffer* reader, uint32_t p
   if (packet & 1) {
     bool any_pass = (bin_select_ & bin_mask_) != 0;
     if (!any_pass || opcode == PM4_XE_SWAP) {
-      reader->AdvanceRead(count * sizeof(uint32_t));
+      reader->AdvanceReadInline(count * sizeof(uint32_t));
       return true;
     }
   }
@@ -1300,7 +1301,7 @@ bool CommandProcessor::ExecutePacketType3(memory::RingBuffer* reader, uint32_t p
     default:
       REXGPU_INFO("Unimplemented GPU OPCODE: 0x{:02X}\t\tCOUNT: {}\n", opcode, count);
       assert_always();
-      reader->AdvanceRead(count * sizeof(uint32_t));
+      reader->AdvanceReadInline(count * sizeof(uint32_t));
       break;
   }
 
@@ -1324,7 +1325,7 @@ bool CommandProcessor::ExecutePacketType3_NOP(memory::RingBuffer* reader, uint32
                                               uint32_t count) {
   // skip N 32-bit words to get to the next packet
   // No-op, ignore some data.
-  reader->AdvanceRead(count * sizeof(uint32_t));
+  reader->AdvanceReadInline(count * sizeof(uint32_t));
   return true;
 }
 
@@ -1374,7 +1375,7 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader, ui
   uint32_t frontbuffer_ptr = reader->ReadAndSwap<uint32_t>();
   uint32_t frontbuffer_width = reader->ReadAndSwap<uint32_t>();
   uint32_t frontbuffer_height = reader->ReadAndSwap<uint32_t>();
-  reader->AdvanceRead((count - 4) * sizeof(uint32_t));
+  reader->AdvanceReadInline((count - 4) * sizeof(uint32_t));
 
   IssueSwap(frontbuffer_ptr, frontbuffer_width, frontbuffer_height);
 
@@ -1616,7 +1617,7 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE(memory::RingBuffer* reader
   } else {
     // Write to an address.
     assert_always();
-    reader->AdvanceRead((count - 1) * sizeof(uint32_t));
+    reader->AdvanceReadInline((count - 1) * sizeof(uint32_t));
   }
   return true;
 }
@@ -1793,7 +1794,7 @@ bool CommandProcessor::ExecutePacketType3Draw(memory::RingBuffer* reader, uint32
 
   // Skip to the next command, for example, if there are immediate indexes that
   // we don't support yet.
-  reader->AdvanceRead(count_remaining * sizeof(uint32_t));
+  reader->AdvanceReadInline(count_remaining * sizeof(uint32_t));
 
   if (draw_succeeded) {
     auto viz_query = register_file_->Get<reg::PA_SC_VIZ_QUERY>();
@@ -1892,7 +1893,7 @@ bool CommandProcessor::ExecutePacketType3_SET_CONSTANT(memory::RingBuffer* reade
       break;
     default:
       assert_always();
-      reader->AdvanceRead((count - 1) * sizeof(uint32_t));
+      reader->AdvanceReadInline((count - 1) * sizeof(uint32_t));
       return true;
   }
   return true;
@@ -2039,7 +2040,7 @@ bool CommandProcessor::ExecutePacketType3_IM_LOAD_IMMEDIATE(memory::RingBuffer* 
       assert_unhandled_case(shader_type);
       return false;
   }
-  reader->AdvanceRead(size_dwords * sizeof(uint32_t));
+  reader->AdvanceReadInline(size_dwords * sizeof(uint32_t));
   return true;
 }
 

@@ -169,6 +169,9 @@ bool NativeIndexCache::AllocateInChunks(VkDeviceSize byte_size, size_t& chunk_in
 }
 
 bool NativeIndexCache::Find(const IndexCacheKey& key, IndexBinding& binding_out) {
+  if (key.index_count < kMinCachedIndices || entries_.empty()) {
+    return false;
+  }
   const size_t idx = IndexCacheKeyHash{}(key) & (kFastCacheSize - 1);
   auto& slot = fast_cache_[idx];
   if (slot.epoch == fast_cache_epoch_ && slot.key == key) {
@@ -178,6 +181,14 @@ bool NativeIndexCache::Find(const IndexCacheKey& key, IndexBinding& binding_out)
     binding_out = {true, entry->buffer, entry->offset,
                    key.use_uint16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32, key.index_count};
     return true;
+  }
+  if (!cached_pages_.empty()) {
+    const uint32_t first_page = key.guest_base >> 12;
+    const uint32_t word = first_page >> 6;
+    if (word >= cached_pages_.size() ||
+        (cached_pages_[word] & (UINT64_C(1) << (first_page & 63))) == 0) {
+      return false;
+    }
   }
   if (auto found = entries_.find(key); found != entries_.end()) {
     slot = {fast_cache_epoch_, key, &found->second};
@@ -193,9 +204,9 @@ bool NativeIndexCache::Find(const IndexCacheKey& key, IndexBinding& binding_out)
 bool NativeIndexCache::GetOrCreate(const IndexCacheKey& key, std::span<const uint8_t> guest_bytes,
                                    ui::vulkan::VulkanUploadBufferPool& uploads,
                                    IndexBinding& binding_out, CachedIndexUpload& upload_out,
-                                   bool& uploaded_out) {
+                                   bool& uploaded_out, bool skip_find) {
   uploaded_out = false;
-  if (Find(key, binding_out)) {
+  if (!skip_find && Find(key, binding_out)) {
     return true;
   }
   if (cached_pages_.empty() || key.index_count < kMinCachedIndices || guest_bytes.empty()) {

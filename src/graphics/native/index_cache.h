@@ -80,6 +80,8 @@ class NativeIndexCache {
   }
   std::pair<uint32_t, uint32_t> WidenInvalidation(uint32_t start, uint32_t length);
 
+  static constexpr uint32_t kMinCachedIndices = 64;
+
   // Looks up a cached static index buffer without touching guest memory.
   bool Find(const IndexCacheKey& key, IndexBinding& binding_out);
 
@@ -89,7 +91,7 @@ class NativeIndexCache {
   // recently invalidated, or cache full).
   bool GetOrCreate(const IndexCacheKey& key, std::span<const uint8_t> guest_bytes,
                    ui::vulkan::VulkanUploadBufferPool& uploads, IndexBinding& binding_out,
-                   CachedIndexUpload& upload_out, bool& uploaded_out);
+                   CachedIndexUpload& upload_out, bool& uploaded_out, bool skip_find = false);
 
  private:
   struct Chunk {
@@ -111,7 +113,6 @@ class NativeIndexCache {
 
   static constexpr VkDeviceSize kChunkSize = 4 * 1024 * 1024;
   static constexpr size_t kMaxChunks = 8;
-  static constexpr uint32_t kMinCachedIndices = 64;
 
   bool AllocateInChunks(VkDeviceSize byte_size, size_t& chunk_index_out, VkBuffer& buffer_out,
                         VkDeviceSize& offset_out);
@@ -124,7 +125,7 @@ class NativeIndexCache {
   WatchRangeFn watch_range_;
   std::vector<Chunk> chunks_;
   std::unordered_map<IndexCacheKey, Entry, IndexCacheKeyHash> entries_;
-  static constexpr size_t kFastCacheSize = 256;
+  static constexpr size_t kFastCacheSize = 1024;
   struct FastCacheSlot {
     uint64_t epoch = 0;
     IndexCacheKey key{};

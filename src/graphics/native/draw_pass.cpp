@@ -47,17 +47,33 @@ CachedTexture::~CachedTexture() {
     return;
   }
   if (view_purger && view_purger->purge_views) {
-    std::vector<VkImageView> dead_views;
-    dead_views.reserve(views.size() + 1);
-    for (const auto& entry : views) {
-      if (entry.second != VK_NULL_HANDLE) {
-        dead_views.push_back(entry.second);
+    std::array<VkImageView, 8> inline_views{};
+    std::vector<VkImageView> heap_views;
+    const size_t total = views.size() + (storage_view != VK_NULL_HANDLE ? 1 : 0);
+    size_t count = 0;
+    auto push_view = [&](VkImageView v) {
+      if (v == VK_NULL_HANDLE) {
+        return;
       }
+      if (!heap_views.empty()) {
+        heap_views.push_back(v);
+      } else if (count < inline_views.size()) {
+        inline_views[count++] = v;
+      } else {
+        heap_views.reserve(total);
+        heap_views.insert(heap_views.end(), inline_views.begin(), inline_views.end());
+        heap_views.push_back(v);
+      }
+    };
+    for (const auto& entry : views) {
+      push_view(entry.second);
     }
-    if (storage_view != VK_NULL_HANDLE) {
-      dead_views.push_back(storage_view);
+    push_view(storage_view);
+    if (!heap_views.empty()) {
+      view_purger->PurgeImageViews(heap_views);
+    } else if (count) {
+      view_purger->PurgeImageViews({inline_views.data(), count});
     }
-    view_purger->PurgeImageViews(dead_views);
   }
   const auto& vk = device->functions();
   const VkDevice handle = device->device();

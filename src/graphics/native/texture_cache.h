@@ -146,11 +146,26 @@ class NativeTextureCache {
   static constexpr size_t kMaxResolvedCubes = 64;
   static constexpr size_t kMaxResolvedCrops = 64;
 
+  struct SlotSubresourceCache {
+    xenos::xe_gpu_texture_fetch_t fetch{};
+    TextureFormatInfo info{};
+    uint32_t swizzle_signs = 0;
+    uint32_t width_minus_1 = 0;
+    uint32_t height_minus_1 = 0;
+    uint32_t depth_minus_1 = 0;
+    uint32_t base_page = 0;
+    uint32_t mip_page = 0;
+    uint32_t mip_min = 0;
+    uint32_t mip_max = 0;
+  };
+
   // signed_variant: the texels for signed components, for formats whose
   // unpacking depends on the sign.
-  bool ReadTexture(const xenos::xe_gpu_texture_fetch_t& fetch, DrawTexture& texture,
-                   bool signed_variant, ui::vulkan::VulkanUploadBufferPool* uploads = nullptr,
-                   uint64_t submission = 0, CachedTextureEntry** cached_entry_out = nullptr);
+  bool ReadTexture(const SlotSubresourceCache& slot_info, DrawTexture& texture, bool signed_variant,
+                   ui::vulkan::VulkanUploadBufferPool* uploads = nullptr, uint64_t submission = 0,
+                   CachedTextureEntry** cached_entry_out = nullptr,
+                   CachedResolve** resolved_entry_out = nullptr);
+  void InvalidateRawFetchEntries(std::span<const CachedTextureEntry* const> erased);
   CachedTexture* KeepTextureAlive(const std::shared_ptr<CachedTexture>& texture) const {
     if (texture && keep_alive_texture_ && texture->last_keepalive_submission != clock_.next) {
       keep_alive_texture_(texture);
@@ -233,7 +248,7 @@ class NativeTextureCache {
     VkSampler sampler = VK_NULL_HANDLE;
     uint64_t* last_use = nullptr;
   };
-  static constexpr size_t kRawSamplerCacheSize = 256;
+  static constexpr size_t kRawSamplerCacheSize = 512;
   struct RawSamplerCacheEntry {
     uint64_t epoch = 0;
     std::array<uint32_t, 6> dwords{};
@@ -242,13 +257,15 @@ class NativeTextureCache {
     VkSampler sampler = VK_NULL_HANDLE;
     uint64_t* last_use = nullptr;
   };
-  static constexpr size_t kRawFetchCacheSize = 512;
+  static constexpr size_t kRawFetchCacheSize = 1024;
+  enum class RawFetchKind : uint8_t { kCached, kResolved, kFallback };
   struct RawFetchCacheEntry {
     uint64_t epoch = 0;
     std::array<uint32_t, 6> dwords{};
     uint8_t binding_dimension = 0;
     bool binding_signed = false;
     bool signed_variant = false;
+    RawFetchKind kind = RawFetchKind::kCached;
     uint32_t swizzle_signs = 0;
     uint32_t width = 0;
     uint32_t height = 0;
@@ -261,7 +278,9 @@ class NativeTextureCache {
     uint32_t host_swizzle = 0;
     VkComponentMapping swizzle{};
     CachedTextureEntry* cached_entry = nullptr;
+    CachedResolve* resolved_entry = nullptr;
     VkImageView cached_view = VK_NULL_HANDLE;
+    VkImageView fallback_view = VK_NULL_HANDLE;
     bool resolution_scaled = false;
   };
   uint64_t cache_epoch_ = 1;
