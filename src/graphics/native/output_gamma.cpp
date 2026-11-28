@@ -85,7 +85,8 @@ bool OutputGamma::Initialize() {
   if (vk.vkCreateDescriptorPool(device, &pool, nullptr, &descriptors_) != VK_SUCCESS) {
     return false;
   }
-  const std::array<VkDescriptorSetLayout, kSlotCount> layouts{set_layout_, set_layout_};
+  std::array<VkDescriptorSetLayout, kSlotCount> layouts{};
+  layouts.fill(set_layout_);
   VkDescriptorSetAllocateInfo set{};
   set.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
   set.descriptorPool = descriptors_;
@@ -128,15 +129,21 @@ bool OutputGamma::Record(VkCommandBuffer commands, uint32_t slot, VkImageView so
 
   const auto& vk = device_.functions();
   const VkDevice device = device_.device();
-  std::memcpy(static_cast<std::byte*>(lookup_data_) + lookup_stride_ * slot,
-              register_values.data(), register_values.size());
-  VkMappedMemoryRange memory{};
-  memory.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
-  memory.memory = lookup_memory_;
-  memory.offset = lookup_stride_ * slot;
-  memory.size = lookup_stride_;
-  if (vk.vkFlushMappedMemoryRanges(device, 1, &memory) != VK_SUCCESS) {
-    return false;
+  if (!slot_table_valid_[slot] || slot_table_sizes_[slot] != register_values.size() ||
+      std::memcmp(slot_tables_[slot].data(), register_values.data(), register_values.size()) != 0) {
+    std::memcpy(static_cast<std::byte*>(lookup_data_) + lookup_stride_ * slot,
+                register_values.data(), register_values.size());
+    VkMappedMemoryRange memory{};
+    memory.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+    memory.memory = lookup_memory_;
+    memory.offset = lookup_stride_ * slot;
+    memory.size = lookup_stride_;
+    if (vk.vkFlushMappedMemoryRanges(device, 1, &memory) != VK_SUCCESS) {
+      return false;
+    }
+    std::memcpy(slot_tables_[slot].data(), register_values.data(), register_values.size());
+    slot_table_sizes_[slot] = register_values.size();
+    slot_table_valid_[slot] = true;
   }
 
   const VkDescriptorImageInfo image{VK_NULL_HANDLE, output, VK_IMAGE_LAYOUT_GENERAL};

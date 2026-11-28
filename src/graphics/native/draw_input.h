@@ -83,8 +83,9 @@ constexpr bool CanFoldInlineMsaaResolve(
     VkImageAspectFlags dest_aspects, uint32_t source_layers, uint32_t dest_layers,
     uint32_t dest_layer, VkOffset2D source_offset, VkOffset2D dest_offset, VkExtent2D source_extent,
     VkExtent2D dest_extent, VkExtent2D resolve_extent, VkExtent2D attachment_extent,
-    bool fold_deferred, VkExtent2D fold_clear_extent) {
-  if (is_depth_resolve || is_compute_resolve || format_convert || source_equals_dest) {
+    VkExtent2D covered, bool needs_full_clear, bool fold_deferred, VkExtent2D fold_clear_extent) {
+  if (is_depth_resolve || is_compute_resolve || format_convert || source_equals_dest ||
+      needs_full_clear || !resolve_extent.width || !resolve_extent.height) {
     return false;
   }
   if (source_samples == VK_SAMPLE_COUNT_1_BIT || dest_samples != VK_SAMPLE_COUNT_1_BIT) {
@@ -102,11 +103,12 @@ constexpr bool CanFoldInlineMsaaResolve(
   if (source_offset.x != 0 || source_offset.y != 0 || dest_offset.x != 0 || dest_offset.y != 0) {
     return false;
   }
-  if (source_extent.width != resolve_extent.width ||
-      source_extent.height != resolve_extent.height ||
-      dest_extent.width != resolve_extent.width || dest_extent.height != resolve_extent.height ||
-      attachment_extent.width != resolve_extent.width ||
-      attachment_extent.height != resolve_extent.height) {
+  if (source_extent.width < resolve_extent.width ||
+      source_extent.height < resolve_extent.height ||
+      dest_extent.width < resolve_extent.width || dest_extent.height < resolve_extent.height ||
+      attachment_extent.width < resolve_extent.width ||
+      attachment_extent.height < resolve_extent.height ||
+      covered.width > resolve_extent.width || covered.height > resolve_extent.height) {
     return false;
   }
   if (fold_deferred && (fold_clear_extent.width != resolve_extent.width ||

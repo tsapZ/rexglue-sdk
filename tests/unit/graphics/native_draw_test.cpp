@@ -1844,57 +1844,81 @@ TEST_CASE("Native Phase 4 rect coverage and inline MSAA resolve eligibility", "[
                          VkImageAspectFlags dst_asp, uint32_t src_l, uint32_t dst_l,
                          uint32_t dst_layer, VkOffset2D src_off, VkOffset2D dst_off,
                          VkExtent2D src_ext, VkExtent2D dst_ext, VkExtent2D res_ext,
-                         VkExtent2D att_ext, bool fold_def, VkExtent2D fold_ext) {
+                         VkExtent2D att_ext, VkExtent2D cov_ext, bool needs_clear, bool fold_def,
+                         VkExtent2D fold_ext) {
     return native::CanFoldInlineMsaaResolve(
         depth_res, comp_res, fmt_conv, same_img, src_s, dst_s, src_fmt, dst_fmt, src_asp, dst_asp,
-        src_l, dst_l, dst_layer, src_off, dst_off, src_ext, dst_ext, res_ext, att_ext, fold_def,
-        fold_ext);
+        src_l, dst_l, dst_layer, src_off, dst_off, src_ext, dst_ext, res_ext, att_ext, cov_ext,
+        needs_clear, fold_def, fold_ext);
   };
   CHECK(valid(false, false, false, false, VK_SAMPLE_COUNT_4_BIT, VK_SAMPLE_COUNT_1_BIT,
               VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT,
-              VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, 0, {0, 0}, {0, 0}, ext, ext, ext, ext, false, {}));
+              VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, 0, {0, 0}, {0, 0}, ext, ext, ext, ext, ext, false,
+              false, {}));
   CHECK(valid(false, false, false, false, VK_SAMPLE_COUNT_2_BIT, VK_SAMPLE_COUNT_1_BIT,
               VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT,
-              VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, 0, {0, 0}, {0, 0}, ext, ext, ext, ext, true, ext));
+              VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, 0, {0, 0}, {0, 0}, ext, ext, ext, ext, ext, false,
+              true, ext));
+  // EDRAM-aligned source/attachment extents larger than resolve extent should still fold inline.
+  CHECK(valid(false, false, false, false, VK_SAMPLE_COUNT_4_BIT, VK_SAMPLE_COUNT_1_BIT,
+              VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT,
+              VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, 0, {0, 0}, {0, 0}, {1280, 1024}, ext, ext,
+              {1280, 1024}, ext, false, false, {}));
   // Rejection guards:
   CHECK_FALSE(valid(true, false, false, false, VK_SAMPLE_COUNT_4_BIT, VK_SAMPLE_COUNT_1_BIT,
                     VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT,
-                    VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, 0, {0, 0}, {0, 0}, ext, ext, ext, ext, false,
-                    {}));
+                    VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, 0, {0, 0}, {0, 0}, ext, ext, ext, ext, ext,
+                    false, false, {}));
   CHECK_FALSE(valid(false, true, false, false, VK_SAMPLE_COUNT_4_BIT, VK_SAMPLE_COUNT_1_BIT,
                     VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT,
-                    VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, 0, {0, 0}, {0, 0}, ext, ext, ext, ext, false,
-                    {}));
+                    VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, 0, {0, 0}, {0, 0}, ext, ext, ext, ext, ext,
+                    false, false, {}));
   CHECK_FALSE(valid(false, false, true, false, VK_SAMPLE_COUNT_4_BIT, VK_SAMPLE_COUNT_1_BIT,
                     VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT,
-                    VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, 0, {0, 0}, {0, 0}, ext, ext, ext, ext, false,
-                    {}));
+                    VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, 0, {0, 0}, {0, 0}, ext, ext, ext, ext, ext,
+                    false, false, {}));
   CHECK_FALSE(valid(false, false, false, false, VK_SAMPLE_COUNT_1_BIT, VK_SAMPLE_COUNT_1_BIT,
                     VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT,
-                    VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, 0, {0, 0}, {0, 0}, ext, ext, ext, ext, false,
-                    {}));
+                    VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, 0, {0, 0}, {0, 0}, ext, ext, ext, ext, ext,
+                    false, false, {}));
   CHECK_FALSE(valid(false, false, false, false, VK_SAMPLE_COUNT_4_BIT, VK_SAMPLE_COUNT_1_BIT,
                     VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT,
-                    VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, 0, {0, 0}, {0, 0}, ext, ext, ext, ext, false,
-                    {}));
+                    VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, 0, {0, 0}, {0, 0}, ext, ext, ext, ext, ext,
+                    false, false, {}));
   CHECK_FALSE(valid(false, false, false, false, VK_SAMPLE_COUNT_4_BIT, VK_SAMPLE_COUNT_1_BIT,
                     VK_FORMAT_R8G8B8A8_UINT, VK_FORMAT_R8G8B8A8_UINT, VK_IMAGE_ASPECT_COLOR_BIT,
-                    VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, 0, {0, 0}, {0, 0}, ext, ext, ext, ext, false,
-                    {}));
+                    VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, 0, {0, 0}, {0, 0}, ext, ext, ext, ext, ext,
+                    false, false, {}));
   CHECK_FALSE(valid(false, false, false, false, VK_SAMPLE_COUNT_4_BIT, VK_SAMPLE_COUNT_1_BIT,
                     VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT,
-                    VK_IMAGE_ASPECT_COLOR_BIT, 1, 2, 0, {0, 0}, {0, 0}, ext, ext, ext, ext, false,
-                    {}));
+                    VK_IMAGE_ASPECT_COLOR_BIT, 1, 2, 0, {0, 0}, {0, 0}, ext, ext, ext, ext, ext,
+                    false, false, {}));
   CHECK_FALSE(valid(false, false, false, false, VK_SAMPLE_COUNT_4_BIT, VK_SAMPLE_COUNT_1_BIT,
                     VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT,
-                    VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, 0, {8, 0}, {0, 0}, ext, ext, ext, ext, false,
-                    {}));
+                    VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, 0, {8, 0}, {0, 0}, ext, ext, ext, ext, ext,
+                    false, false, {}));
   CHECK_FALSE(valid(false, false, false, false, VK_SAMPLE_COUNT_4_BIT, VK_SAMPLE_COUNT_1_BIT,
                     VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT,
                     VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, 0, {0, 0}, {0, 0}, ext, ext, ext, {640, 360},
-                    false, {}));
+                    ext, false, false, {}));
   CHECK_FALSE(valid(false, false, false, false, VK_SAMPLE_COUNT_4_BIT, VK_SAMPLE_COUNT_1_BIT,
                     VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT,
-                    VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, 0, {0, 0}, {0, 0}, ext, ext, ext, ext, true,
-                    {640, 360}));
+                    VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, 0, {0, 0}, {0, 0}, ext, ext, ext, ext,
+                    {1280, 728}, false, false, {}));
+  CHECK_FALSE(valid(false, false, false, false, VK_SAMPLE_COUNT_4_BIT, VK_SAMPLE_COUNT_1_BIT,
+                    VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT,
+                    VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, 0, {0, 0}, {0, 0}, ext, ext, ext, ext, ext,
+                    true, false, {}));
+  CHECK_FALSE(valid(false, false, false, false, VK_SAMPLE_COUNT_4_BIT, VK_SAMPLE_COUNT_1_BIT,
+                    VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT,
+                    VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, 0, {0, 0}, {0, 0}, ext, {640, 360}, ext, ext,
+                    ext, false, false, {}));
+  CHECK_FALSE(valid(false, false, false, false, VK_SAMPLE_COUNT_4_BIT, VK_SAMPLE_COUNT_1_BIT,
+                    VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT,
+                    VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, 0, {0, 0}, {0, 0}, ext, ext, {0, 720}, ext,
+                    {0, 720}, false, false, {}));
+  CHECK_FALSE(valid(false, false, false, false, VK_SAMPLE_COUNT_4_BIT, VK_SAMPLE_COUNT_1_BIT,
+                    VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT,
+                    VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, 0, {0, 0}, {0, 0}, ext, ext, ext, ext, ext,
+                    false, true, {640, 360}));
 }

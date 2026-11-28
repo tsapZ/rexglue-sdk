@@ -15,7 +15,7 @@ class OutputGamma {
 
   // One descriptor set and lookup slice per frame in flight, so recording a frame
   // never rewrites what the GPU may still read for the previous one.
-  static constexpr uint32_t kSlotCount = 2;
+  static constexpr uint32_t kSlotCount = 3;
 
   bool Initialize();
   bool Record(VkCommandBuffer commands, uint32_t slot, VkImageView source, VkImageView output,
@@ -33,6 +33,9 @@ class OutputGamma {
   VkDeviceMemory lookup_memory_ = VK_NULL_HANDLE;
   void* lookup_data_ = nullptr;
   VkDeviceSize lookup_stride_ = 0;
+  std::array<std::array<std::byte, 128 * 3 * sizeof(uint32_t)>, kSlotCount> slot_tables_{};
+  std::array<size_t, kSlotCount> slot_table_sizes_{};
+  std::array<bool, kSlotCount> slot_table_valid_{};
 };
 
 }  // namespace rex::graphics::native

@@ -277,9 +277,9 @@ struct DrawBindings {
   VkDescriptorSet GetEmptySet(size_t index);
   // Per-frame-slot cached texture descriptor set (set 2 or 3) to elide
   // repeated vkUpdateDescriptorSets and vkCmdBindDescriptorSets within a frame.
-  // Slot 2 holds the sets for the currently-accumulating pending_ batch until
-  // SubmitCommands commits them to the submitted FrameSlot (0 or 1).
-  static constexpr uint32_t kPendingTextureSetSlot = 2;
+  // Slot 3 holds the sets for the currently-accumulating pending_ batch until
+  // SubmitCommands commits them to the submitted FrameSlot (0..2).
+  static constexpr uint32_t kPendingTextureSetSlot = 3;
   static constexpr size_t kMaxPersistentTextureSets = 2048;
   VkDescriptorSet GetOrCreateTextureSet(size_t set_slot, uint32_t frame_slot, uint64_t submission,
                                         uint64_t retired_submission,
@@ -327,7 +327,7 @@ struct DrawBindings {
   std::array<VkDescriptorSet, 2> last_texture_set_{};
   std::array<PersistentTextureSet*, 2> last_texture_entry_{};
   std::array<std::vector<std::pair<size_t, uint64_t>>, 2> retired_texture_sets_;
-  std::array<std::array<std::vector<size_t>, 2>, 3> ephemeral_texture_sets_;
+  std::array<std::array<std::vector<size_t>, 2>, kPendingTextureSetSlot + 1> ephemeral_texture_sets_;
 };
 
 // Keyed by {shared buffer count, vertex images, vertex samplers, pixel images,

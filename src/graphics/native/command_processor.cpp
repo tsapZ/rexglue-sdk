@@ -30,6 +30,7 @@
 REXCVAR_DEFINE_STRING(native_frame_timing_path, "", "GPU/Native",
                       "Optional CSV for native Vulkan guest-output frame timing");
 REXCVAR_DECLARE(bool, present_use_actual_aspect);
+REXCVAR_DECLARE(bool, readback_memexport_fast);
 REXCVAR_DECLARE(std::string, resolution);
 
 namespace rex::graphics::native {
@@ -425,6 +426,7 @@ void NativeCommandProcessor::ShutdownContext() {
   const auto& vk = vulkan_device_->functions();
   const VkDevice device = vulkan_device_->device();
   WaitForAllSubmissions();
+  DestroyMemexportReadbacks();
   if (frame_timing_.is_open()) {
     frame_timing_.close();
   }
@@ -940,6 +942,7 @@ void NativeCommandProcessor::ClearCaches() {
     SubmitCommands();
   }
   WaitForAllSubmissions();
+  DestroyMemexportReadbacks();
   pending_.clear();
   pending_passes_.clear();
   deferred_clears_.clear();
@@ -1791,9 +1794,13 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
       texture_cache_->InvalidateTextures(range.base_address_dwords << 2, range.size_bytes);
       texture_cache_->InvalidateResolvedTextures(range.base_address_dwords << 2, range.size_bytes);
     }
-    if (IsReadbackMemexportEnabled(false) && !memexport_ranges.empty() &&
-        !ReadBackMemexport(memexport_ranges)) {
-      return false;
+    if (IsReadbackMemexportEnabled(false) && !memexport_ranges.empty()) {
+      const bool ok = REXCVAR_GET(readback_memexport_fast)
+                          ? ReadBackMemexportFast(memexport_ranges)
+                          : ReadBackMemexport(memexport_ranges);
+      if (!ok) {
+        return false;
+      }
     }
   }
 
@@ -2497,6 +2504,201 @@ bool NativeCommandProcessor::CaptureResolveImage(ColorImage& image, VkOffset2D s
   return true;
 }
 
+uint64_t NativeCommandProcessor::PollCompletedSubmission() const {
+  uint64_t completed = clock_.retired;
+  if (!vulkan_device_) {
+    return completed;
+  }
+  const auto& vk = vulkan_device_->functions();
+  const VkDevice device = vulkan_device_->device();
+  for (const auto& frame : frames_) {
+    if (frame.submitted && frame.submission > completed &&
+        vk.vkGetFenceStatus(device, frame.fence) == VK_SUCCESS) {
+      completed = frame.submission;
+    }
+  }
+  return completed;
+}
+
+void NativeCommandProcessor::DestroyMemexportReadbacks() {
+  if (!vulkan_device_) {
+    memexport_readbacks_.clear();
+    return;
+  }
+  const auto& vk = vulkan_device_->functions();
+  const VkDevice device = vulkan_device_->device();
+  for (auto& [key, entry] : memexport_readbacks_) {
+    for (uint32_t s = 0; s < kMemexportReadbackSlots; ++s) {
+      if (entry.mapped[s] && entry.memories[s] != VK_NULL_HANDLE) {
+        vk.vkUnmapMemory(device, entry.memories[s]);
+      }
+      if (entry.buffers[s] != VK_NULL_HANDLE) {
+        vk.vkDestroyBuffer(device, entry.buffers[s], nullptr);
+      }
+      if (entry.memories[s] != VK_NULL_HANDLE) {
+        vk.vkFreeMemory(device, entry.memories[s], nullptr);
+      }
+    }
+  }
+  memexport_readbacks_.clear();
+}
+
+void NativeCommandProcessor::RecordMemexportCopy(const QueuedMemexportCopy& copy) {
+  const auto& vk = vulkan_device_->functions();
+  vk.vkCmdCopyBuffer(command_buffer_, shared_vertex_->buffer(), copy.dst_buffer,
+                     uint32_t(copy.regions.size()), copy.regions.data());
+  VkBufferMemoryBarrier barrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+  barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+  barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+  barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  barrier.buffer = copy.dst_buffer;
+  barrier.size = VK_WHOLE_SIZE;
+  vk.vkCmdPipelineBarrier(command_buffer_, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                          VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1, &barrier, 0, nullptr);
+}
+
+bool NativeCommandProcessor::ReadBackMemexportFast(
+    std::span<const draw_util::MemExportRange> ranges) {
+  uint64_t total_size = 0;
+  for (const auto& range : ranges) {
+    total_size += range.size_bytes;
+  }
+  if (!total_size) {
+    return true;
+  }
+  const uint64_t key =
+      (uint64_t(ranges.front().base_address_dwords) << 32) | uint32_t(total_size);
+  const auto& vk = vulkan_device_->functions();
+  const VkDevice device = vulkan_device_->device();
+  if (memexport_readbacks_.size() > 64) {
+    for (auto it = memexport_readbacks_.begin(); it != memexport_readbacks_.end();) {
+      if (it->first != key && it->second.last_use_submission + 120 < clock_.next) {
+        bool all_retired = true;
+        for (uint32_t s = 0; s < kMemexportReadbackSlots; ++s) {
+          if (it->second.submission_written[s] > clock_.retired) {
+            all_retired = false;
+            break;
+          }
+        }
+        if (all_retired) {
+          for (uint32_t s = 0; s < kMemexportReadbackSlots; ++s) {
+            if (it->second.mapped[s] && it->second.memories[s] != VK_NULL_HANDLE) {
+              vk.vkUnmapMemory(device, it->second.memories[s]);
+            }
+            if (it->second.buffers[s] != VK_NULL_HANDLE) {
+              vk.vkDestroyBuffer(device, it->second.buffers[s], nullptr);
+            }
+            if (it->second.memories[s] != VK_NULL_HANDLE) {
+              vk.vkFreeMemory(device, it->second.memories[s], nullptr);
+            }
+          }
+          it = memexport_readbacks_.erase(it);
+          continue;
+        }
+      }
+      ++it;
+    }
+  }
+  const uint64_t completed = PollCompletedSubmission();
+  auto& entry = memexport_readbacks_[key];
+  entry.last_use_submission = clock_.next;
+  uint32_t write_slot = UINT32_MAX;
+  for (uint32_t i = 0; i < kMemexportReadbackSlots; ++i) {
+    const uint32_t s = (entry.next_write_slot + i) % kMemexportReadbackSlots;
+    if (entry.submission_written[s] <= completed) {
+      write_slot = s;
+      break;
+    }
+  }
+  if (write_slot == UINT32_MAX) {
+    return ReadBackMemexport(ranges);
+  }
+  if (entry.buffers[write_slot] == VK_NULL_HANDLE || entry.sizes[write_slot] < total_size) {
+    if (entry.mapped[write_slot] && entry.memories[write_slot] != VK_NULL_HANDLE) {
+      vk.vkUnmapMemory(device, entry.memories[write_slot]);
+      entry.mapped[write_slot] = nullptr;
+    }
+    if (entry.buffers[write_slot] != VK_NULL_HANDLE) {
+      vk.vkDestroyBuffer(device, entry.buffers[write_slot], nullptr);
+      entry.buffers[write_slot] = VK_NULL_HANDLE;
+    }
+    if (entry.memories[write_slot] != VK_NULL_HANDLE) {
+      vk.vkFreeMemory(device, entry.memories[write_slot], nullptr);
+      entry.memories[write_slot] = VK_NULL_HANDLE;
+    }
+    entry.sizes[write_slot] = 0;
+    entry.submission_written[write_slot] = 0;
+    entry.written_size[write_slot] = 0;
+    const VkDeviceSize alloc_size = rex::align<VkDeviceSize>(total_size, 4096);
+    VkBuffer buf = VK_NULL_HANDLE;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    uint32_t mem_type = UINT32_MAX;
+    void* mapped = nullptr;
+    if (!ui::vulkan::util::CreateDedicatedAllocationBuffer(
+            vulkan_device_, alloc_size, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            ui::vulkan::util::MemoryPurpose::kReadback, buf, mem, &mem_type) ||
+        vk.vkMapMemory(device, mem, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS) {
+      if (buf != VK_NULL_HANDLE) {
+        vk.vkDestroyBuffer(device, buf, nullptr);
+      }
+      if (mem != VK_NULL_HANDLE) {
+        vk.vkFreeMemory(device, mem, nullptr);
+      }
+      return ReadBackMemexport(ranges);
+    }
+    entry.buffers[write_slot] = buf;
+    entry.memories[write_slot] = mem;
+    entry.mapped[write_slot] = mapped;
+    entry.sizes[write_slot] = alloc_size;
+    entry.host_coherent[write_slot] =
+        mem_type < 32 && (vulkan_device_->memory_types().host_coherent & (UINT32_C(1) << mem_type)) != 0;
+  }
+  std::vector<VkBufferCopy> regions;
+  regions.reserve(ranges.size());
+  VkDeviceSize offset = 0;
+  for (const auto& range : ranges) {
+    regions.push_back({VkDeviceSize(range.base_address_dwords) << 2, offset, range.size_bytes});
+    offset += range.size_bytes;
+  }
+  pending_.emplace_back(QueuedMemexportCopy{entry.buffers[write_slot], std::move(regions)});
+  entry.submission_written[write_slot] = clock_.next;
+  entry.written_size[write_slot] = total_size;
+  entry.next_write_slot = (write_slot + 1) % kMemexportReadbackSlots;
+
+  uint32_t best_read = UINT32_MAX;
+  uint64_t best_sub = 0;
+  for (uint32_t s = 0; s < kMemexportReadbackSlots; ++s) {
+    if (s != write_slot && entry.mapped[s] != nullptr && entry.submission_written[s] != 0 &&
+        entry.submission_written[s] <= completed && entry.written_size[s] == total_size &&
+        entry.submission_written[s] >= best_sub) {
+      best_sub = entry.submission_written[s];
+      best_read = s;
+    }
+  }
+  if (best_read == UINT32_MAX) {
+    return ReadBackMemexport(ranges);
+  }
+  if (!entry.host_coherent[best_read]) {
+    const VkMappedMemoryRange whole{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr,
+                                    entry.memories[best_read], 0, VK_WHOLE_SIZE};
+    vk.vkInvalidateMappedMemoryRanges(device, 1, &whole);
+  }
+  const auto* bytes = static_cast<const uint8_t*>(entry.mapped[best_read]);
+  for (const auto& range : ranges) {
+    const uint32_t address = range.base_address_dwords << 2;
+    const auto access = IsPhysicalRange(address, range.size_bytes)
+                            ? memory_->GetPhysicalHeap()->QueryRangeAccess(
+                                  address, address + range.size_bytes - 1)
+                            : memory::PageAccess::kNoAccess;
+    if (access == memory::PageAccess::kReadWrite ||
+        access == memory::PageAccess::kExecuteReadWrite) {
+      std::memcpy(memory_->TranslatePhysical(address), bytes, range.size_bytes);
+    }
+    bytes += range.size_bytes;
+  }
+  return true;
+}
+
 bool NativeCommandProcessor::ReadBackMemexport(
     std::span<const draw_util::MemExportRange> ranges) {
   uint64_t total_size = 0;
@@ -2510,9 +2712,10 @@ bool NativeCommandProcessor::ReadBackMemexport(
   const VkDevice device = vulkan_device_->device();
   VkBuffer buffer = VK_NULL_HANDLE;
   VkDeviceMemory memory = VK_NULL_HANDLE;
+  uint32_t mem_type = UINT32_MAX;
   if (!ui::vulkan::util::CreateDedicatedAllocationBuffer(
           vulkan_device_, total_size, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-          ui::vulkan::util::MemoryPurpose::kReadback, buffer, memory)) {
+          ui::vulkan::util::MemoryPurpose::kReadback, buffer, memory, &mem_type)) {
     REXLOG_ERROR("Native Vulkan: could not create a {} byte memexport readback buffer",
                  total_size);
     return false;
@@ -2550,7 +2753,9 @@ bool NativeCommandProcessor::ReadBackMemexport(
     release();
     return false;
   }
-  vk.vkInvalidateMappedMemoryRanges(device, 1, &whole);
+  if (mem_type >= 32 || (vulkan_device_->memory_types().host_coherent & (UINT32_C(1) << mem_type)) == 0) {
+    vk.vkInvalidateMappedMemoryRanges(device, 1, &whole);
+  }
   // The CPU writes guest memory directly, bypassing the access watches; the
   // shared vertex buffer already holds the same bytes.
   const auto* bytes = static_cast<const uint8_t*>(mapped);
@@ -2733,11 +2938,11 @@ void NativeCommandProcessor::ExecuteColorClear(ColorImage* target, VkRect2D area
 }
 
 bool NativeCommandProcessor::IsAttachmentDeadAfterRun(ColorImage* target,
-                                                      size_t scan_start) const {
+                                                      size_t scan_start,
+                                                      VkRect2D render_area) const {
   if (!target) {
     return false;
   }
-  const VkRect2D full_extent{{0, 0}, target->extent()};
   for (size_t idx = scan_start; idx < pending_.size(); ++idx) {
     const auto& cmd = pending_[idx];
     if (const auto* d = std::get_if<QueuedDraw>(&cmd)) {
@@ -2773,11 +2978,11 @@ bool NativeCommandProcessor::IsAttachmentDeadAfterRun(ColorImage* target,
       }
       if (r->destination.get() == target) {
         return r->destination_layer == 0 && r->destination->array_layers() == 1 &&
-               RectCoversRect({r->destination_offset, r->extent}, full_extent);
+               RectCoversRect({r->destination_offset, r->extent}, render_area);
       }
     } else if (const auto* c = std::get_if<QueuedDepthClear>(&cmd)) {
       if (c->target.get() == target) {
-        return RectCoversRect(c->area, full_extent);
+        return RectCoversRect(c->area, render_area);
       }
     }
   }
@@ -2792,6 +2997,34 @@ bool NativeCommandProcessor::RecordDraws(std::span<const FrameCommand> commands,
   ColorImage* const candidate_dest = inline_resolve ? inline_resolve->destination.get() : nullptr;
   bool dest_used_as_texture = false;
   VkExtent2D covered{};
+  std::vector<const DrawTextureOp*> upload_ops;
+  std::vector<VkImageMemoryBarrier> upload_barriers;
+  std::vector<ColorImage*> resolved_transitions;
+  auto flush_upload_batch = [&]() {
+    if (upload_ops.empty()) {
+      return;
+    }
+    const uint32_t count = uint32_t(upload_barriers.size());
+    vk.vkCmdPipelineBarrier(command_buffer_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                            VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, count,
+                            upload_barriers.data());
+    for (const DrawTextureOp* op : upload_ops) {
+      const VkImage image = op->cached ? op->cached->image : op->image;
+      vk.vkCmdCopyBufferToImage(command_buffer_, op->copy_buffer, image,
+                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, uint32_t(op->uploads.size()),
+                                op->uploads.data());
+    }
+    for (auto& barrier : upload_barriers) {
+      barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+      barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+      barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+      barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    }
+    vk.vkCmdPipelineBarrier(command_buffer_, VK_PIPELINE_STAGE_TRANSFER_BIT, kAllShaderReadStages,
+                            0, 0, nullptr, 0, nullptr, count, upload_barriers.data());
+    upload_ops.clear();
+    upload_barriers.clear();
+  };
   for (const auto& command : commands) {
     const auto& pass = pending_passes_[std::get<QueuedDraw>(command).pass_index];
     const auto& scissor = pass.scissor();
@@ -2804,8 +3037,12 @@ bool NativeCommandProcessor::RecordDraws(std::span<const FrameCommand> commands,
       if (op.resolved) FlushDeferredClear(op.resolved);
       if (op.crop_source) FlushDeferredClear(op.crop_source);
       if (op.depth_pack_source) FlushDeferredClear(op.depth_pack_source);
+      bool has_resolved_faces = false;
       for (ColorImage* face : op.resolved_cube_faces) {
-        if (face) FlushDeferredClear(face);
+        if (face) {
+          FlushDeferredClear(face);
+          has_resolved_faces = true;
+        }
       }
       if (candidate_dest &&
           (op.resolved == candidate_dest || op.crop_source == candidate_dest ||
@@ -2814,7 +3051,60 @@ bool NativeCommandProcessor::RecordDraws(std::span<const FrameCommand> commands,
                op.resolved_cube_faces.end())) {
         dest_used_as_texture = true;
       }
-      RecordDrawTextureOp(*vulkan_device_, depth_resolve_.get(), command_buffer_, op);
+      if (op.resolved) {
+        resolved_transitions.push_back(op.resolved);
+        continue;
+      }
+      if (op.cached && !op.upload_cached) {
+        continue;
+      }
+      if (op.depth_pack_source || op.crop_source || has_resolved_faces) {
+        flush_upload_batch();
+        RecordDrawTextureOp(*vulkan_device_, depth_resolve_.get(), command_buffer_, op);
+        continue;
+      }
+      const VkImage image = op.cached ? op.cached->image : op.image;
+      for (const VkImageMemoryBarrier& existing : upload_barriers) {
+        if (existing.image == image) {
+          flush_upload_batch();
+          break;
+        }
+      }
+      VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+      barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+      barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+      barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      barrier.image = image;
+      barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, op.level_count, 0, op.array_layers};
+      barrier.srcAccessMask = 0;
+      barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+      upload_ops.push_back(&op);
+      upload_barriers.push_back(barrier);
+    }
+  }
+  flush_upload_batch();
+  if (!resolved_transitions.empty()) {
+    constexpr size_t kInlineResolved = 16;
+    std::array<VkImageMemoryBarrier, kInlineResolved> inline_res_barriers{};
+    std::vector<VkImageMemoryBarrier> heap_res_barriers;
+    VkImageMemoryBarrier* res_barriers = inline_res_barriers.data();
+    if (resolved_transitions.size() > kInlineResolved) {
+      heap_res_barriers.resize(resolved_transitions.size());
+      res_barriers = heap_res_barriers.data();
+    }
+    uint32_t res_count = 0;
+    VkPipelineStageFlags res_src_stages = 0;
+    for (ColorImage* img : resolved_transitions) {
+      VkPipelineStageFlags src_s = 0;
+      if (img->PrepareTransition(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, kAllShaderReadStages,
+                                 VK_ACCESS_SHADER_READ_BIT, res_barriers[res_count], src_s)) {
+        res_src_stages |= src_s;
+        ++res_count;
+      }
+    }
+    if (res_count > 0) {
+      vk.vkCmdPipelineBarrier(command_buffer_, res_src_stages, kAllShaderReadStages, 0, 0, nullptr,
+                              0, nullptr, res_count, res_barriers);
     }
   }
   VkExtent2D attachment_extent{UINT32_MAX, UINT32_MAX};
@@ -2902,6 +3192,12 @@ bool NativeCommandProcessor::RecordDraws(std::span<const FrameCommand> commands,
       att_dst_stages |= kColorStage;
     }
   }
+  bool depth_needs_full_clear = false;
+  if (draw.depth) {
+    const bool depth_deferred = fold_deferred && deferred_clears_.contains(draw.depth);
+    depth_needs_full_clear = !draw.depth->initialized() && !depth_deferred;
+  }
+  const bool any_needs_full_clear = needs_full_clear || depth_needs_full_clear;
   uint32_t inline_slot = UINT32_MAX;
   bool fold_inline = false;
   if (!draw.memexport && inline_resolve && !dest_used_as_texture &&
@@ -2928,9 +3224,21 @@ bool NativeCommandProcessor::RecordDraws(std::span<const FrameCommand> commands,
             inline_resolve->destination->array_layers(), inline_resolve->destination_layer,
             inline_resolve->source_offset, inline_resolve->destination_offset,
             inline_resolve->source->extent(), inline_resolve->destination->extent(),
-            inline_resolve->extent, attachment_extent, fold_deferred, fold_clear_extent)) {
+            inline_resolve->extent, attachment_extent, covered, any_needs_full_clear,
+            fold_deferred, fold_clear_extent)) {
       fold_inline = true;
     }
+  }
+  if (fold_inline) {
+    rendering.renderArea = {{0, 0}, inline_resolve->extent};
+  } else if (fold_deferred) {
+    rendering.renderArea = {{0, 0}, fold_clear_extent};
+  } else if (any_needs_full_clear) {
+    rendering.renderArea = {{0, 0}, attachment_extent};
+  } else {
+    rendering.renderArea = {{0, 0},
+                            {std::min(covered.width, attachment_extent.width),
+                             std::min(covered.height, attachment_extent.height)}};
   }
   const size_t dead_scan_start = fold_inline ? next_command_index + 1 : next_command_index;
   for (uint32_t i = 0; i < draw.color_count; ++i) {
@@ -2942,11 +3250,12 @@ bool NativeCommandProcessor::RecordDraws(std::span<const FrameCommand> commands,
       const bool cleared_after =
           inline_resolve->clear_color &&
           RectCoversRect({inline_resolve->source_offset, inline_resolve->extent},
-                         {{0, 0}, image->extent()});
-      colors[i].storeOp = (cleared_after || IsAttachmentDeadAfterRun(image, dead_scan_start))
-                              ? VK_ATTACHMENT_STORE_OP_DONT_CARE
-                              : VK_ATTACHMENT_STORE_OP_STORE;
-    } else if (IsAttachmentDeadAfterRun(image, dead_scan_start)) {
+                         rendering.renderArea);
+      colors[i].storeOp =
+          (cleared_after || IsAttachmentDeadAfterRun(image, dead_scan_start, rendering.renderArea))
+              ? VK_ATTACHMENT_STORE_OP_DONT_CARE
+              : VK_ATTACHMENT_STORE_OP_STORE;
+    } else if (IsAttachmentDeadAfterRun(image, dead_scan_start, rendering.renderArea)) {
       colors[i].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
     }
   }
@@ -2976,10 +3285,10 @@ bool NativeCommandProcessor::RecordDraws(std::span<const FrameCommand> commands,
         deferred_clears_.erase(it);
       }
     }
-    needs_full_clear |= depth.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR && !fold_deferred;
-    depth.storeOp = IsAttachmentDeadAfterRun(draw.depth, dead_scan_start)
-                        ? VK_ATTACHMENT_STORE_OP_DONT_CARE
-                        : VK_ATTACHMENT_STORE_OP_STORE;
+    depth.storeOp =
+        IsAttachmentDeadAfterRun(draw.depth, dead_scan_start, rendering.renderArea)
+            ? VK_ATTACHMENT_STORE_OP_DONT_CARE
+            : VK_ATTACHMENT_STORE_OP_STORE;
     depth.imageView = draw.depth->view();
     depth.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
     VkPipelineStageFlags src_s = 0;
@@ -3009,16 +3318,6 @@ bool NativeCommandProcessor::RecordDraws(std::span<const FrameCommand> commands,
     barrier.size = VK_WHOLE_SIZE;
     vk.vkCmdPipelineBarrier(command_buffer_, kSharedMemoryShaderStages, kSharedMemoryShaderStages,
                             0, 0, nullptr, 1, &barrier, 0, nullptr);
-  }
-  if (fold_inline) {
-    rendering.renderArea = {{0, 0}, attachment_extent};
-  } else if (fold_deferred) {
-    rendering.renderArea.extent = fold_clear_extent;
-  } else if (needs_full_clear) {
-    rendering.renderArea.extent = attachment_extent;
-  } else {
-    rendering.renderArea.extent = {std::min(covered.width, attachment_extent.width),
-                                   std::min(covered.height, attachment_extent.height)};
   }
   vk.vkCmdBeginRendering(command_buffer_, &rendering);
   DrawRenderState state;
@@ -3565,6 +3864,8 @@ size_t NativeCommandProcessor::RecordPending() {
         RecordResolve(*resolve);
       } else if (const auto* transfer = std::get_if<QueuedTileTransfer>(&command)) {
         RecordTileTransfer(*transfer);
+      } else if (const auto* memexport_copy = std::get_if<QueuedMemexportCopy>(&command)) {
+        RecordMemexportCopy(*memexport_copy);
       } else {
         RecordDepthClear(std::get<QueuedDepthClear>(command));
       }
@@ -3632,7 +3933,7 @@ bool NativeCommandProcessor::FlushPendingIfFull() {
   // buffer, so no mid-frame vkWaitForFences stall is needed. The largest
   // observed scene queues about 5.6K draws and resolves, so 8K leaves headroom
   // while still bounding memory.
-  constexpr size_t kMaxPendingCommands = 8192;
+  constexpr size_t kMaxPendingCommands = 16384;
   if (pending_.size() < kMaxPendingCommands) {
     return true;
   }

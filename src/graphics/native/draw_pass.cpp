@@ -122,7 +122,7 @@ DrawBindings::~DrawBindings() {
       pools[1]->Free(entry.second);
     }
   }
-  for (uint32_t f = 0; f < 3; ++f) {
+  for (uint32_t f = 0; f <= kPendingTextureSetSlot; ++f) {
     ReleaseFrameTextureSets(f);
   }
   for (size_t i = 0; i < empty_set_indices.size(); ++i) {
@@ -273,7 +273,7 @@ VkDescriptorSet DrawBindings::GetOrCreateConstantSet(VkBuffer buffer) {
 }
 
 void DrawBindings::CommitPendingTextureSets(uint32_t frame_slot) {
-  if (frame_slot >= 2) {
+  if (frame_slot >= kPendingTextureSetSlot) {
     return;
   }
   ReleaseFrameTextureSets(frame_slot);
@@ -408,7 +408,7 @@ VkDescriptorSet DrawBindings::GetOrCreateTextureSet(size_t set_slot, uint32_t fr
                                                     std::span<const VkImageView> views,
                                                     std::span<const VkSampler> samplers,
                                                     bool cacheable) {
-  if (set_slot < 2 || set_slot > 3 || frame_slot >= 3) {
+  if (set_slot < 2 || set_slot > 3 || frame_slot > kPendingTextureSetSlot) {
     return VK_NULL_HANDLE;
   }
   const size_t stage = set_slot - 2;

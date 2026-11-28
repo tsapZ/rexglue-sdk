@@ -110,8 +110,13 @@ class NativeCommandProcessor : public CommandProcessor {
     std::shared_ptr<ColorImage> destination;
     std::vector<VkImageCopy> copies;
   };
+  struct QueuedMemexportCopy {
+    VkBuffer dst_buffer = VK_NULL_HANDLE;
+    std::vector<VkBufferCopy> regions;
+  };
   using FrameCommand = std::variant<QueuedDraw, QueuedResolve, QueuedDepthClear,
-                                    QueuedBufferUpload, QueuedIndexUpload, QueuedTileTransfer>;
+                                    QueuedBufferUpload, QueuedIndexUpload, QueuedTileTransfer,
+                                    QueuedMemexportCopy>;
   using PendingFastClear = NativeTargetCache::PendingFastClear;
   using PendingColorFastClear = NativeTargetCache::PendingColorFastClear;
   using CachedResolve = NativeTextureCache::CachedResolve;
@@ -150,7 +155,7 @@ class NativeCommandProcessor : public CommandProcessor {
   size_t RecordPending();
   bool SubmitCommands();
   bool FlushPendingIfFull();
-  bool IsAttachmentDeadAfterRun(ColorImage* target, size_t scan_start) const;
+  bool IsAttachmentDeadAfterRun(ColorImage* target, size_t scan_start, VkRect2D render_area) const;
   bool RecordDraws(std::span<const FrameCommand> commands, size_t next_command_index,
                    const QueuedResolve* inline_resolve = nullptr);
   void RecordBufferUploads(std::span<const FrameCommand> commands);
@@ -158,6 +163,7 @@ class NativeCommandProcessor : public CommandProcessor {
   void RecordResolve(const QueuedResolve& resolve);
   void RecordDepthClear(const QueuedDepthClear& clear);
   void RecordTileTransfer(const QueuedTileTransfer& transfer);
+  void RecordMemexportCopy(const QueuedMemexportCopy& copy);
   bool CaptureResolveImage(ColorImage& image, VkOffset2D src_offset, VkExtent2D src_extent,
                            uint32_t scale_x, uint32_t scale_y, std::vector<uint8_t>& pixels_out);
   bool ReadBackResolve(const draw_util::ResolveInfo& copy, uint32_t address, uint32_t pitch,
@@ -165,6 +171,9 @@ class NativeCommandProcessor : public CommandProcessor {
   // Copies memexported ranges from the shared vertex buffer back to guest
   // memory, waiting for the GPU.
   bool ReadBackMemexport(std::span<const draw_util::MemExportRange> ranges);
+  bool ReadBackMemexportFast(std::span<const draw_util::MemExportRange> ranges);
+  uint64_t PollCompletedSubmission() const;
+  void DestroyMemexportReadbacks();
   bool RenderGuestOutput(ui::Presenter::GuestOutputRefreshContext& context, VkExtent2D extent,
                          uint32_t frontbuffer_address);
 
@@ -174,8 +183,8 @@ class NativeCommandProcessor : public CommandProcessor {
     VkExtent2D extent;
     int64_t ready_ns;
   };
-  // Two submissions in flight: the CPU records one while the GPU runs the other.
-  static constexpr uint32_t kMaxFramesInFlight = 2;
+  // Three submissions in flight: overlap CPU recording, GPU execution, and presentation.
+  static constexpr uint32_t kMaxFramesInFlight = 3;
   struct FrameSlot {
     VkCommandPool command_pool = VK_NULL_HANDLE;
     VkCommandBuffer command_buffer = VK_NULL_HANDLE;
@@ -244,6 +253,19 @@ class NativeCommandProcessor : public CommandProcessor {
   std::unique_ptr<NativeIndexCache> index_cache_;
   std::unique_ptr<NativeTextureCache> texture_cache_;
   std::unique_ptr<NativeTargetCache> target_cache_;
+  static constexpr uint32_t kMemexportReadbackSlots = kMaxFramesInFlight + 1;
+  struct MemexportReadbackEntry {
+    std::array<VkBuffer, kMemexportReadbackSlots> buffers{};
+    std::array<VkDeviceMemory, kMemexportReadbackSlots> memories{};
+    std::array<void*, kMemexportReadbackSlots> mapped{};
+    std::array<VkDeviceSize, kMemexportReadbackSlots> sizes{};
+    std::array<uint64_t, kMemexportReadbackSlots> submission_written{};
+    std::array<uint64_t, kMemexportReadbackSlots> written_size{};
+    std::array<bool, kMemexportReadbackSlots> host_coherent{};
+    uint32_t next_write_slot = 0;
+    uint64_t last_use_submission = 0;
+  };
+  std::unordered_map<uint64_t, MemexportReadbackEntry> memexport_readbacks_;
   static constexpr uint32_t kMaxBuiltinQuadCount = 65536;
   VkBuffer builtin_quad_indices_ = VK_NULL_HANDLE;
   VkDeviceMemory builtin_quad_indices_memory_ = VK_NULL_HANDLE;
