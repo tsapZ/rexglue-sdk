@@ -64,6 +64,12 @@ class ColorImage {
   void set_last_keepalive_submission(uint64_t submission) {
     last_keepalive_submission_ = submission;
   }
+  uint64_t dead_track_epoch() const { return dead_track_epoch_; }
+  uint32_t dead_track_slot() const { return dead_track_slot_; }
+  void set_dead_track(uint64_t epoch, uint32_t slot) {
+    dead_track_epoch_ = epoch;
+    dead_track_slot_ = slot;
+  }
 
   static constexpr VkFormat kFormat = VK_FORMAT_R8G8B8A8_UNORM;
 
@@ -93,6 +99,8 @@ class ColorImage {
   bool storage_enabled_ = false;
   const DrawBindingsViewPurger* view_purger_ = nullptr;
   uint64_t last_keepalive_submission_ = 0;
+  uint64_t dead_track_epoch_ = 0;
+  uint32_t dead_track_slot_ = 0;
 };
 
 struct CachedImage {

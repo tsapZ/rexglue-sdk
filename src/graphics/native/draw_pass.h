@@ -149,6 +149,8 @@ struct DrawInput {
   // `textures` index of each fetch constant's unsigned and signed texture, so
   // both stages share one decode.
   std::array<int, 64> texture_indices = MakeTextureIndices();
+  uint64_t texture_indices_used_ = 0;
+  void MarkTextureIndexUsed(uint32_t idx) { texture_indices_used_ |= UINT64_C(1) << idx; }
   // The draw writes guest memory through the shared vertex buffer.
   bool memexport = false;
   // No attachments: the draw only memexports from the vertex shader.
@@ -184,7 +186,12 @@ struct DrawInput {
     vertex_texture_bindings.clear();
     samplers.clear();
     vertex_samplers.clear();
-    texture_indices = MakeTextureIndices();
+    uint64_t bits = texture_indices_used_;
+    while (bits) {
+      texture_indices[uint32_t(std::countr_zero(bits))] = -1;
+      bits &= bits - 1;
+    }
+    texture_indices_used_ = 0;
     memexport = false;
     rasterizer_discard = false;
     edram_depth_clear_color = false;
@@ -203,34 +210,36 @@ struct DrawInput {
 // DrawPipelineKey and DrawPipelineKeyHash are defined in draw_input.h.
 
 struct DrawPipelines {
+  static constexpr size_t kFastCacheSize = 64;
+  struct FastSlot {
+    uint64_t epoch = 0;
+    DrawPipelineKey key{};
+    VkPipeline pipeline = VK_NULL_HANDLE;
+  };
   std::unordered_map<DrawPipelineKey, VkPipeline, DrawPipelineKeyHash> map;
-  DrawPipelineKey last_key{};
-  VkPipeline last_pipeline = VK_NULL_HANDLE;
-  bool has_last = false;
+  uint64_t fast_epoch_ = 1;
+  std::array<FastSlot, kFastCacheSize> fast_cache_{};
 
   VkPipeline FindOrNull(const DrawPipelineKey& key) {
-    if (has_last && last_key == key) {
-      return last_pipeline;
+    const size_t idx = DrawPipelineKeyHash{}(key) & (kFastCacheSize - 1);
+    auto& slot = fast_cache_[idx];
+    if (slot.epoch == fast_epoch_ && slot.key == key) {
+      return slot.pipeline;
     }
     if (auto it = map.find(key); it != map.end()) {
-      last_key = key;
-      last_pipeline = it->second;
-      has_last = true;
+      slot = {fast_epoch_, key, it->second};
       return it->second;
     }
     return VK_NULL_HANDLE;
   }
   void Insert(const DrawPipelineKey& key, VkPipeline pipeline) {
     map.emplace(key, pipeline);
-    last_key = key;
-    last_pipeline = pipeline;
-    has_last = true;
+    fast_cache_[DrawPipelineKeyHash{}(key) & (kFastCacheSize - 1)] = {fast_epoch_, key, pipeline};
   }
   size_t size() const { return map.size(); }
   void clear() {
     map.clear();
-    last_pipeline = VK_NULL_HANDLE;
-    has_last = false;
+    ++fast_epoch_;
   }
   auto begin() { return map.begin(); }
   auto end() { return map.end(); }
@@ -319,13 +328,19 @@ struct DrawBindings {
                                            TextureSetKeyEqual>;
   void RemoveTextureSetFromViewIndex(size_t stage, const TextureSetKey* key_ptr,
                                      VkImageView skip_view = VK_NULL_HANDLE);
+  static constexpr size_t kFastTextureSetCacheSize = 64;
+  struct FastTextureSetSlot {
+    uint64_t epoch = 0;
+    size_t hash = 0;
+    const TextureSetKey* key = nullptr;
+    PersistentTextureSet* entry = nullptr;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+  };
   std::array<TextureSetMap, 2> persistent_texture_sets_;
   std::array<std::unordered_map<VkImageView, std::vector<const TextureSetKey*>>, 2>
       view_to_texture_keys_;
-  std::array<std::vector<VkImageView>, 2> last_texture_views_;
-  std::array<std::vector<VkSampler>, 2> last_texture_samplers_;
-  std::array<VkDescriptorSet, 2> last_texture_set_{};
-  std::array<PersistentTextureSet*, 2> last_texture_entry_{};
+  std::array<uint64_t, 2> fast_texture_set_epoch_{1, 1};
+  std::array<std::array<FastTextureSetSlot, kFastTextureSetCacheSize>, 2> fast_texture_sets_{};
   std::array<std::vector<std::pair<size_t, uint64_t>>, 2> retired_texture_sets_;
   std::array<std::array<std::vector<size_t>, 2>, kPendingTextureSetSlot + 1> ephemeral_texture_sets_;
 };
@@ -527,6 +542,7 @@ class DrawPass {
   bool edram_depth_clear_color_ = false;
   std::array<uint32_t, 2> edram_clear_constants_{};
   bool rasterizer_discard_ = false;
+  bool has_owned_resources_ = false;
 };
 
 }  // namespace rex::graphics::native

@@ -172,7 +172,7 @@ class NativeTextureCache {
   // Turns a copy of an unsigned texture into its view for signed components.
   bool MakeSignedView(DrawTexture& texture, VkFormat signed_format);
   bool IsLinearFilterable(xenos::TextureFormat guest_format, VkFormat format);
-  VkSampler GetSampler(const DrawSampler& key);
+  VkSampler GetSampler(const DrawSampler& key, uint64_t** last_use_out = nullptr);
   bool InitializeNullTextures();
   void DestroyNullTextures();
   template <typename EntryMap, typename Key, typename OnCreated>
@@ -226,18 +226,30 @@ class NativeTextureCache {
   std::vector<uint64_t> resolved_pages_;
   std::vector<uint64_t> scratch_resolved_pages_;
   std::vector<uint8_t> decode_row_scratch_;
-  struct SamplerMruSlot {
+  static constexpr size_t kSamplerFastCacheSize = 32;
+  struct SamplerFastSlot {
+    uint64_t epoch = 0;
     DrawSampler key{};
     VkSampler sampler = VK_NULL_HANDLE;
     uint64_t* last_use = nullptr;
-    bool valid = false;
   };
+  static constexpr size_t kRawSamplerCacheSize = 256;
+  struct RawSamplerCacheEntry {
+    uint64_t epoch = 0;
+    std::array<uint32_t, 6> dwords{};
+    uint32_t overrides = 0;
+    int32_t aniso_override = 0;
+    VkSampler sampler = VK_NULL_HANDLE;
+    uint64_t* last_use = nullptr;
+  };
+  static constexpr size_t kRawFetchCacheSize = 512;
   struct RawFetchCacheEntry {
     uint64_t epoch = 0;
     std::array<uint32_t, 6> dwords{};
-    uint8_t slot = 0;
+    uint8_t binding_dimension = 0;
+    bool binding_signed = false;
     bool signed_variant = false;
-    bool valid = false;
+    uint32_t swizzle_signs = 0;
     uint32_t width = 0;
     uint32_t height = 0;
     uint32_t depth = 1;
@@ -253,8 +265,10 @@ class NativeTextureCache {
     bool resolution_scaled = false;
   };
   uint64_t cache_epoch_ = 1;
-  std::array<SamplerMruSlot, 4> sampler_mru_{};
-  std::array<RawFetchCacheEntry, 32> raw_fetch_cache_{};
+  uint64_t sampler_epoch_ = 1;
+  std::array<SamplerFastSlot, kSamplerFastCacheSize> sampler_fast_cache_{};
+  std::array<RawSamplerCacheEntry, kRawSamplerCacheSize> raw_sampler_cache_{};
+  std::array<RawFetchCacheEntry, kRawFetchCacheSize> raw_fetch_cache_{};
   KeepAliveTextureFn keep_alive_texture_;
   KeepAliveImageFn keep_alive_image_;
   const DrawBindingsViewPurger* view_purger_ = nullptr;

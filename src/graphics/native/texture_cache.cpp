@@ -92,10 +92,7 @@ void NativeTextureCache::InvalidateAll() {
 }
 
 void NativeTextureCache::ClearSamplers() {
-  for (auto& slot : sampler_mru_) {
-    slot.valid = false;
-    slot.last_use = nullptr;
-  }
+  ++sampler_epoch_;
   for (const auto& entry : samplers_) {
     if (view_purger_) {
       view_purger_->PurgeSampler(entry.second.sampler);
@@ -241,70 +238,16 @@ bool NativeTextureCache::ReadTextures(const SpirvShader& shader, bool vertex, Dr
   auto& texture_bindings = vertex ? input.vertex_texture_bindings : input.texture_bindings;
   auto& sampler_handles = vertex ? input.vertex_samplers : input.samplers;
   const auto read = [&](uint32_t slot, const xenos::xe_gpu_texture_fetch_t& fetch,
-                        uint32_t swizzle_signs, bool signed_variant) {
-    static_assert(sizeof(xenos::xe_gpu_texture_fetch_t) == 6 * sizeof(uint32_t));
-    std::array<uint32_t, 6> dwords{};
-    std::memcpy(dwords.data(), &fetch, sizeof(dwords));
-    const size_t cache_idx =
-        (dwords[0] ^ dwords[1] ^ (slot * 7u) ^ (signed_variant ? 16u : 0u)) & 31u;
-    auto& fast = raw_fetch_cache_[cache_idx];
-    if (fast.valid && fast.epoch == cache_epoch_ && fast.slot == slot &&
-        fast.signed_variant == signed_variant && fast.dwords == dwords) {
-      fast.cached_entry->last_use_submission = clock_.next;
-      fast.cached_entry->texture->last_use_submission = clock_.next;
-      auto& texture = input.textures.emplace_back();
-      texture.width = fast.width;
-      texture.height = fast.height;
-      texture.depth = fast.depth;
-      texture.array_layers = fast.array_layers;
-      texture.level_count = fast.level_count;
-      texture.format = fast.format;
-      texture.mutable_format = fast.mutable_format;
-      texture.view_type = fast.view_type;
-      texture.host_swizzle = fast.host_swizzle;
-      texture.swizzle = fast.swizzle;
-      texture.cached_texture = KeepTextureAlive(fast.cached_entry->texture);
-      texture.cached_view = fast.cached_view;
-      texture.upload_cached = false;
-      texture.resolution_scaled = fast.resolution_scaled;
-      input.system.texture_swizzled_signs[slot / 4] |= swizzle_signs << ((slot % 4) * 8);
-      if (texture.resolution_scaled) {
-        input.system.textures_resolution_scaled |= uint32_t(1) << slot;
-      }
-      if (!properties.imageViewFormatSwizzle) {
-        PackSystemTextureSwizzle(input.system.texture_swizzles, slot, texture.host_swizzle);
-      }
-      return true;
-    }
+                        uint32_t swizzle_signs, bool signed_variant,
+                        CachedTextureEntry** cached_entry_out) {
     auto& texture = input.textures.emplace_back();
-    CachedTextureEntry* cached_entry = nullptr;
-    if (!ReadTexture(fetch, texture, signed_variant, uploads, submission, &cached_entry)) {
+    if (!ReadTexture(fetch, texture, signed_variant, uploads, submission, cached_entry_out)) {
       REXGPU_DEBUG(
           "Native Vulkan texture {} unsupported: format={} dimension={} base={:05X} "
           "flags={:08X}/{:08X}",
           slot, uint32_t(fetch.format), uint32_t(fetch.dimension), uint32_t(fetch.base_address),
           fetch.dword_4, fetch.dword_5);
       return false;
-    }
-    if (!texture.upload_cached && cached_entry != nullptr) {
-      fast.epoch = cache_epoch_;
-      fast.dwords = dwords;
-      fast.slot = uint8_t(slot);
-      fast.signed_variant = signed_variant;
-      fast.valid = true;
-      fast.width = texture.width;
-      fast.height = texture.height;
-      fast.depth = texture.depth;
-      fast.array_layers = texture.array_layers;
-      fast.level_count = texture.level_count;
-      fast.format = texture.format;
-      fast.mutable_format = texture.mutable_format;
-      fast.view_type = texture.view_type;
-      fast.host_swizzle = texture.host_swizzle;
-      fast.swizzle = texture.swizzle;
-      fast.cached_entry = cached_entry;
-      fast.cached_view = texture.cached_view;
-      fast.resolution_scaled = texture.resolution_scaled;
     }
     input.system.texture_swizzled_signs[slot / 4] |= swizzle_signs << ((slot % 4) * 8);
     if (texture.resolution_scaled) {
@@ -344,6 +287,52 @@ bool NativeTextureCache::ReadTextures(const SpirvShader& shader, bool vertex, Dr
 
   for (const auto& binding : textures) {
     const uint32_t slot = binding.fetch_constant;
+    std::array<uint32_t, 6> raw_dwords{};
+    std::memcpy(raw_dwords.data(), &regs_.values[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + slot * 6],
+                sizeof(raw_dwords));
+    uint64_t h = (uint64_t(raw_dwords[0]) | (uint64_t(raw_dwords[1]) << 32)) * 0x9E3779B97F4A7C15ull;
+    h ^= (uint64_t(raw_dwords[2]) | (uint64_t(raw_dwords[3]) << 32)) * 0xBF58476D1CE4E5B9ull;
+    h ^= (uint64_t(raw_dwords[4]) | (uint64_t(raw_dwords[5]) << 32)) * 0x94D049BB133111EBull;
+    h ^= (uint64_t(binding.dimension) << 1) | uint64_t(binding.is_signed);
+    const size_t raw_idx = size_t((h ^ (h >> 32)) & (kRawFetchCacheSize - 1));
+    auto& fast = raw_fetch_cache_[raw_idx];
+    if (fast.epoch == cache_epoch_ &&
+        fast.binding_dimension == uint8_t(binding.dimension) &&
+        fast.binding_signed == binding.is_signed && fast.dwords == raw_dwords) {
+      const uint32_t ti_idx = slot * 2 + (fast.signed_variant ? 1u : 0u);
+      int& index = input.texture_indices[ti_idx];
+      if (index < 0) {
+        fast.cached_entry->last_use_submission = clock_.next;
+        fast.cached_entry->texture->last_use_submission = clock_.next;
+        auto& texture = input.textures.emplace_back();
+        texture.width = fast.width;
+        texture.height = fast.height;
+        texture.depth = fast.depth;
+        texture.array_layers = fast.array_layers;
+        texture.level_count = fast.level_count;
+        texture.format = fast.format;
+        texture.mutable_format = fast.mutable_format;
+        texture.view_type = fast.view_type;
+        texture.host_swizzle = fast.host_swizzle;
+        texture.swizzle = fast.swizzle;
+        texture.cached_texture = KeepTextureAlive(fast.cached_entry->texture);
+        texture.cached_view = fast.cached_view;
+        texture.upload_cached = false;
+        texture.resolution_scaled = fast.resolution_scaled;
+        input.system.texture_swizzled_signs[slot / 4] |= fast.swizzle_signs << ((slot % 4) * 8);
+        if (texture.resolution_scaled) {
+          input.system.textures_resolution_scaled |= uint32_t(1) << slot;
+        }
+        if (!properties.imageViewFormatSwizzle) {
+          PackSystemTextureSwizzle(input.system.texture_swizzles, slot, texture.host_swizzle);
+        }
+        index = int(input.textures.size() - 1);
+        input.MarkTextureIndexUsed(ti_idx);
+      }
+      texture_bindings.push_back(uint32_t(index));
+      continue;
+    }
+
     const auto& slot_info = get_slot_info(slot);
     const auto& fetch = slot_info.fetch;
     const uint32_t base_page = slot_info.base_page;
@@ -373,32 +362,82 @@ bool NativeTextureCache::ReadTextures(const SpirvShader& shader, bool vertex, Dr
       return false;
     }
     const bool signed_variant = sampled_signed && info.signed_format != info.format;
-    int& index = input.texture_indices[slot * 2 + (signed_variant ? 1 : 0)];
+    const uint32_t ti_idx = slot * 2 + (signed_variant ? 1u : 0u);
+    int& index = input.texture_indices[ti_idx];
     if (index < 0) {
+      CachedTextureEntry* cached_entry = nullptr;
       if (signed_variant && !info.unpack_depends_on_sign()) {
         // The unsigned texels, viewed through the SNORM format.
-        int& unsigned_index = input.texture_indices[slot * 2];
+        const uint32_t unsigned_ti_idx = slot * 2;
+        int& unsigned_index = input.texture_indices[unsigned_ti_idx];
         if (unsigned_index < 0) {
-          if (!read(slot, fetch, slot_info.swizzle_signs, false)) {
+          if (!read(slot, fetch, slot_info.swizzle_signs, false, &cached_entry)) {
             return false;
           }
           unsigned_index = int(input.textures.size() - 1);
+          input.MarkTextureIndexUsed(unsigned_ti_idx);
         }
         DrawTexture texture = input.textures[unsigned_index];
         if (!MakeSignedView(texture, info.signed_format)) {
           return false;
         }
         input.textures.push_back(std::move(texture));
-      } else if (!read(slot, fetch, slot_info.swizzle_signs, signed_variant)) {
+      } else if (!read(slot, fetch, slot_info.swizzle_signs, signed_variant, &cached_entry)) {
         return false;
       }
       index = int(input.textures.size() - 1);
+      input.MarkTextureIndexUsed(ti_idx);
+      const auto& populated = input.textures[index];
+      if (!populated.upload_cached && cached_entry != nullptr &&
+          cached_entry->texture->uploaded && populated.cached_view != VK_NULL_HANDLE) {
+        fast.epoch = cache_epoch_;
+        fast.dwords = raw_dwords;
+        fast.binding_dimension = uint8_t(binding.dimension);
+        fast.binding_signed = binding.is_signed;
+        fast.signed_variant = signed_variant;
+        fast.swizzle_signs = slot_info.swizzle_signs;
+        fast.width = populated.width;
+        fast.height = populated.height;
+        fast.depth = populated.depth;
+        fast.array_layers = populated.array_layers;
+        fast.level_count = populated.level_count;
+        fast.format = populated.format;
+        fast.mutable_format = populated.mutable_format;
+        fast.view_type = populated.view_type;
+        fast.host_swizzle = populated.host_swizzle;
+        fast.swizzle = populated.swizzle;
+        fast.cached_entry = cached_entry;
+        fast.cached_view = populated.cached_view;
+        fast.resolution_scaled = populated.resolution_scaled;
+      }
     }
     texture_bindings.push_back(uint32_t(index));
   }
 
+  const int32_t aniso_override = REXCVAR_GET(anisotropic_override);
   for (const auto& sampler : samplers) {
-    const auto& slot_info = get_slot_info(sampler.fetch_constant);
+    const uint32_t slot = sampler.fetch_constant;
+    std::array<uint32_t, 6> raw_dwords{};
+    std::memcpy(raw_dwords.data(), &regs_.values[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + slot * 6],
+                sizeof(raw_dwords));
+    const uint32_t overrides = uint32_t(sampler.min_filter) |
+                               (uint32_t(sampler.mag_filter) << 4) |
+                               (uint32_t(sampler.mip_filter) << 8) |
+                               (uint32_t(sampler.aniso_filter) << 12);
+    uint64_t sh = (uint64_t(raw_dwords[0]) | (uint64_t(raw_dwords[1]) << 32)) * 0x9E3779B97F4A7C15ull;
+    sh ^= (uint64_t(raw_dwords[2]) | (uint64_t(raw_dwords[3]) << 32)) * 0xBF58476D1CE4E5B9ull;
+    sh ^= (uint64_t(raw_dwords[4]) | (uint64_t(raw_dwords[5]) << 32)) * 0x94D049BB133111EBull;
+    sh ^= (uint64_t(overrides) | (uint64_t(uint32_t(aniso_override)) << 32)) * 0x517CC1B727220A95ull;
+    const size_t s_idx = size_t((sh ^ (sh >> 32)) & (kRawSamplerCacheSize - 1));
+    auto& fast_s = raw_sampler_cache_[s_idx];
+    if (fast_s.epoch == sampler_epoch_ && fast_s.overrides == overrides &&
+        fast_s.aniso_override == aniso_override && fast_s.dwords == raw_dwords) {
+      *fast_s.last_use = clock_.next;
+      sampler_handles.push_back(fast_s.sampler);
+      continue;
+    }
+
+    const auto& slot_info = get_slot_info(slot);
     const auto& fetch = slot_info.fetch;
     DrawSampler out;
     out.min_filter =
@@ -432,7 +471,7 @@ bool NativeTextureCache::ReadTextures(const SpirvShader& shader, bool vertex, Dr
         out.mag_filter == VK_FILTER_LINEAR &&
         (mip_filter == xenos::TextureFilter::kPoint || mip_filter == xenos::TextureFilter::kLinear);
     out.max_anisotropy = GetSamplerAnisotropy(
-        aniso, REXCVAR_GET(anisotropic_override), override_eligible,
+        aniso, aniso_override, override_eligible,
         properties.samplerAnisotropy ? properties.maxSamplerAnisotropy : 0.0f);
     const TextureFormatInfo& info = slot_info.info;
     const bool any_signed = texture_util::IsAnySignSigned(slot_info.swizzle_signs);
@@ -440,9 +479,19 @@ bool NativeTextureCache::ReadTextures(const SpirvShader& shader, bool vertex, Dr
         info.format != VK_FORMAT_UNDEFINED && IsLinearFilterable(fetch.format, info.format) &&
         (!any_signed || info.signed_format == VK_FORMAT_UNDEFINED ||
          IsLinearFilterable(fetch.format, info.signed_format));
-    const VkSampler handle = GetSampler(NormalizeDrawSampler(out, linear_filterable));
+    uint64_t* last_use_ptr = nullptr;
+    const VkSampler handle =
+        GetSampler(NormalizeDrawSampler(out, linear_filterable), &last_use_ptr);
     if (handle == VK_NULL_HANDLE) {
       return false;
+    }
+    if (last_use_ptr) {
+      fast_s.epoch = sampler_epoch_;
+      fast_s.dwords = raw_dwords;
+      fast_s.overrides = overrides;
+      fast_s.aniso_override = aniso_override;
+      fast_s.sampler = handle;
+      fast_s.last_use = last_use_ptr;
     }
     sampler_handles.push_back(handle);
   }
@@ -483,27 +532,23 @@ bool NativeTextureCache::IsLinearFilterable(xenos::TextureFormat guest_format, V
   return supported;
 }
 
-VkSampler NativeTextureCache::GetSampler(const DrawSampler& key) {
-  for (size_t i = 0; i < sampler_mru_.size(); ++i) {
-    if (sampler_mru_[i].valid && sampler_mru_[i].key == key) {
-      const SamplerMruSlot hit = sampler_mru_[i];
-      if (i > 0) {
-        for (size_t j = i; j > 0; --j) {
-          sampler_mru_[j] = sampler_mru_[j - 1];
-        }
-        sampler_mru_[0] = hit;
-      }
-      *hit.last_use = clock_.next;
-      return hit.sampler;
+VkSampler NativeTextureCache::GetSampler(const DrawSampler& key, uint64_t** last_use_out) {
+  const size_t fast_idx = DrawSamplerHash{}(key) & (kSamplerFastCacheSize - 1);
+  auto& fast_slot = sampler_fast_cache_[fast_idx];
+  if (fast_slot.epoch == sampler_epoch_ && fast_slot.key == key) {
+    *fast_slot.last_use = clock_.next;
+    if (last_use_out) {
+      *last_use_out = fast_slot.last_use;
     }
+    return fast_slot.sampler;
   }
   auto existing = samplers_.find(key);
   if (existing != samplers_.end()) {
     existing->second.last_use_submission = clock_.next;
-    for (size_t j = sampler_mru_.size() - 1; j > 0; --j) {
-      sampler_mru_[j] = sampler_mru_[j - 1];
+    fast_slot = {sampler_epoch_, key, existing->second.sampler, &existing->second.last_use_submission};
+    if (last_use_out) {
+      *last_use_out = fast_slot.last_use;
     }
-    sampler_mru_[0] = {key, existing->second.sampler, &existing->second.last_use_submission, true};
     return existing->second.sampler;
   }
   const auto& properties = device_.properties();
@@ -515,12 +560,7 @@ VkSampler NativeTextureCache::GetSampler(const DrawSampler& key) {
       return VK_NULL_HANDLE;
     }
     auto victim_it = samplers_.find(*victim);
-    for (auto& slot : sampler_mru_) {
-      if (slot.valid && slot.sampler == victim_it->second.sampler) {
-        slot.valid = false;
-        slot.last_use = nullptr;
-      }
-    }
+    ++sampler_epoch_;
     custom_border_color_samplers_ -= victim_it->second.custom_border_color ? 1 : 0;
     if (view_purger_) {
       view_purger_->PurgeSampler(victim_it->second.sampler);
@@ -581,7 +621,12 @@ VkSampler NativeTextureCache::GetSampler(const DrawSampler& key) {
     return VK_NULL_HANDLE;
   }
   custom_border_color_samplers_ += custom_border_color ? 1 : 0;
-  samplers_.emplace(key, CachedSampler{sampler, clock_.next, custom_border_color});
+  auto [inserted, _] = samplers_.emplace(key, CachedSampler{sampler, clock_.next, custom_border_color});
+  sampler_fast_cache_[fast_idx] = {sampler_epoch_, key, sampler,
+                                    &inserted->second.last_use_submission};
+  if (last_use_out) {
+    *last_use_out = &inserted->second.last_use_submission;
+  }
   return sampler;
 }
 
@@ -1187,17 +1232,17 @@ bool NativeTextureCache::ReadTexture(const xenos::xe_gpu_texture_fetch_t& fetch,
   std::shared_ptr<CachedTexture> entry;
   auto cached = cached_textures_.find(key);
   if (cached != cached_textures_.end()) {
-    entry = cached->second.texture;
+    const auto& entry_ref = cached->second.texture;
     cached->second.last_use_submission = clock_.next;
-    entry->last_use_submission = clock_.next;
-    if (entry->uploaded) {
-      const VkImageView image_view = entry->GetOrCreateView(texture.view_type, texture.format,
-                                                            texture.swizzle, view_layers);
+    entry_ref->last_use_submission = clock_.next;
+    if (entry_ref->uploaded) {
+      const VkImageView image_view = entry_ref->GetOrCreateView(texture.view_type, texture.format,
+                                                                texture.swizzle, view_layers);
       if (image_view == VK_NULL_HANDLE) {
         return false;
       }
-      texture.level_count = entry->level_count;
-      texture.cached_texture = KeepTextureAlive(entry);
+      texture.level_count = entry_ref->level_count;
+      texture.cached_texture = KeepTextureAlive(entry_ref);
       texture.cached_view = image_view;
       texture.upload_cached = false;
       if (cached_entry_out) {
@@ -1205,6 +1250,7 @@ bool NativeTextureCache::ReadTexture(const xenos::xe_gpu_texture_fetch_t& fetch,
       }
       return true;
     }
+    entry = entry_ref;
   }
 
   const bool has_base = base_page != 0;

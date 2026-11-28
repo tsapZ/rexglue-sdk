@@ -169,25 +169,18 @@ bool NativeIndexCache::AllocateInChunks(VkDeviceSize byte_size, size_t& chunk_in
 }
 
 bool NativeIndexCache::Find(const IndexCacheKey& key, IndexBinding& binding_out) {
-  for (size_t i = 0; i < mru_.size(); ++i) {
-    if (mru_[i].valid && mru_[i].key == key) {
-      Entry* entry = mru_[i].entry;
-      if (i > 0) {
-        for (size_t j = i; j > 0; --j) {
-          mru_[j] = mru_[j - 1];
-        }
-        mru_[0] = {key, entry, true};
-      }
-      entry->last_use_submission = clock_.next;
-      chunks_[entry->chunk_index].last_use_submission = clock_.next;
-      binding_out = {true, entry->buffer, entry->offset,
-                     key.use_uint16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32,
-                     key.index_count};
-      return true;
-    }
+  const size_t idx = IndexCacheKeyHash{}(key) & (kFastCacheSize - 1);
+  auto& slot = fast_cache_[idx];
+  if (slot.epoch == fast_cache_epoch_ && slot.key == key) {
+    Entry* entry = slot.entry;
+    entry->last_use_submission = clock_.next;
+    chunks_[entry->chunk_index].last_use_submission = clock_.next;
+    binding_out = {true, entry->buffer, entry->offset,
+                   key.use_uint16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32, key.index_count};
+    return true;
   }
   if (auto found = entries_.find(key); found != entries_.end()) {
-    PromoteMru(key, &found->second);
+    slot = {fast_cache_epoch_, key, &found->second};
     found->second.last_use_submission = clock_.next;
     chunks_[found->second.chunk_index].last_use_submission = clock_.next;
     binding_out = {true, found->second.buffer, found->second.offset,
@@ -244,8 +237,10 @@ bool NativeIndexCache::GetOrCreate(const IndexCacheKey& key, std::span<const uin
                        key.reset_index);
   }
   AtomicSetPageRangeBits(cached_pages_, first_page, page_count);
-  entries_.emplace(key, Entry{chunk_index, dst_buffer, dst_offset, key.guest_base, guest_length,
-                              clock_.next});
+  auto [inserted, _] = entries_.emplace(
+      key, Entry{chunk_index, dst_buffer, dst_offset, key.guest_base, guest_length, clock_.next});
+  fast_cache_[IndexCacheKeyHash{}(key) & (kFastCacheSize - 1)] = {fast_cache_epoch_, key,
+                                                                  &inserted->second};
   binding_out = {true, dst_buffer, dst_offset,
                  key.use_uint16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32, key.index_count};
   upload_out = {src_buffer, src_offset, dst_buffer, dst_offset, host_bytes};

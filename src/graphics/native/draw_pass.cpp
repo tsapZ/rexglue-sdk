@@ -371,8 +371,7 @@ void DrawBindings::PurgeImageViews(std::span<const VkImageView> views) {
       }
     }
     if (purged_any) {
-      last_texture_set_[s] = VK_NULL_HANDLE;
-      last_texture_entry_[s] = nullptr;
+      ++fast_texture_set_epoch_[s];
     }
   }
 }
@@ -396,8 +395,7 @@ void DrawBindings::PurgeSampler(VkSampler sampler) {
       }
     }
     if (purged_any) {
-      last_texture_set_[s] = VK_NULL_HANDLE;
-      last_texture_entry_[s] = nullptr;
+      ++fast_texture_set_epoch_[s];
     }
   }
 }
@@ -413,26 +411,29 @@ VkDescriptorSet DrawBindings::GetOrCreateTextureSet(size_t set_slot, uint32_t fr
   }
   const size_t stage = set_slot - 2;
   auto& cache = persistent_texture_sets_[stage];
+  size_t fast_hash = 0;
+  size_t fast_idx = 0;
   if (cacheable) {
-    if (last_texture_set_[stage] != VK_NULL_HANDLE &&
-        std::ranges::equal(last_texture_views_[stage], views) &&
-        std::ranges::equal(last_texture_samplers_[stage], samplers)) {
-      last_texture_entry_[stage]->last_use_submission = submission;
-      return last_texture_set_[stage];
-    }
     const TextureSetKeyView key_view{views, samplers};
+    fast_hash = TextureSetKeyHash{}(key_view);
+    fast_idx = fast_hash & (kFastTextureSetCacheSize - 1);
+    auto& fast_slot = fast_texture_sets_[stage][fast_idx];
+    if (fast_slot.epoch == fast_texture_set_epoch_[stage] && fast_slot.hash == fast_hash &&
+        TextureSetKeyEqual{}(*fast_slot.key, key_view)) {
+      fast_slot.entry->last_use_submission = submission;
+      return fast_slot.set;
+    }
     if (auto found = cache.find(key_view); found != cache.end()) {
       found->second.last_use_submission = submission;
       const VkDescriptorSet hit_set = pools[set_slot]->Get(found->second.pool_index);
-      last_texture_views_[stage].assign(views.begin(), views.end());
-      last_texture_samplers_[stage].assign(samplers.begin(), samplers.end());
-      last_texture_set_[stage] = hit_set;
-      last_texture_entry_[stage] = &found->second;
+      fast_slot = {fast_texture_set_epoch_[stage], fast_hash, &found->first, &found->second,
+                   hit_set};
       return hit_set;
     }
     if (cache.size() >= kMaxPersistentTextureSets) {
       ReclaimTextureSets(retired_submission);
       // Evict up to 4 retired LRU entries if full.
+      bool evicted_any = false;
       for (size_t pass = 0; pass < 4 && cache.size() >= kMaxPersistentTextureSets; ++pass) {
         auto victim = cache.end();
         uint64_t oldest = UINT64_MAX;
@@ -448,11 +449,11 @@ VkDescriptorSet DrawBindings::GetOrCreateTextureSet(size_t set_slot, uint32_t fr
         }
         pools[set_slot]->Free(victim->second.pool_index);
         RemoveTextureSetFromViewIndex(stage, &victim->first);
-        if (last_texture_entry_[stage] == &victim->second) {
-          last_texture_set_[stage] = VK_NULL_HANDLE;
-          last_texture_entry_[stage] = nullptr;
-        }
         cache.erase(victim);
+        evicted_any = true;
+      }
+      if (evicted_any) {
+        ++fast_texture_set_epoch_[stage];
       }
     }
   }
@@ -530,10 +531,8 @@ VkDescriptorSet DrawBindings::GetOrCreateTextureSet(size_t set_slot, uint32_t fr
           view_to_texture_keys_[stage][v].push_back(key_ptr);
         }
       }
-      last_texture_views_[stage].assign(views.begin(), views.end());
-      last_texture_samplers_[stage].assign(samplers.begin(), samplers.end());
-      last_texture_set_[stage] = set;
-      last_texture_entry_[stage] = &it->second;
+      fast_texture_sets_[stage][fast_idx] = {fast_texture_set_epoch_[stage], fast_hash, key_ptr,
+                                              &it->second, set};
     }
   } else {
     ephemeral_texture_sets_[frame_slot][stage].push_back(index);
@@ -699,12 +698,20 @@ DrawPass& DrawPass::operator=(DrawPass&& other) noexcept {
   edram_depth_clear_color_ = other.edram_depth_clear_color_;
   edram_clear_constants_ = other.edram_clear_constants_;
   rasterizer_discard_ = other.rasterizer_discard_;
+  has_owned_resources_ = std::exchange(other.has_owned_resources_, false);
   return *this;
 }
 
-DrawPass::~DrawPass() { Release(); }
+DrawPass::~DrawPass() {
+  if (has_owned_resources_) {
+    Release();
+  }
+}
 
 void DrawPass::Release() {
+  if (!has_owned_resources_) {
+    return;
+  }
   const auto& vk = device_->functions();
   const VkDevice device = device_->device();
   for (size_t i = 0; i < set_indices_.size(); ++i) {
@@ -727,6 +734,7 @@ void DrawPass::Release() {
     buffer_ = VK_NULL_HANDLE;
     buffer_memory_ = VK_NULL_HANDLE;
   }
+  has_owned_resources_ = false;
 }
 
 bool DrawPass::Initialize(const DrawInput& input, const IndexBinding& index_binding,
@@ -759,9 +767,6 @@ bool DrawPass::Initialize(const DrawInput& input, const IndexBinding& index_bind
     heap_texture_views.assign(input.textures.size(), VK_NULL_HANDLE);
     op_index_for_input = heap_op_index.data();
     texture_views = heap_texture_views.data();
-  } else {
-    std::fill_n(op_index_for_input, input.textures.size(), UINT32_MAX);
-    std::fill_n(texture_views, input.textures.size(), VK_NULL_HANDLE);
   }
   struct OpsGuard {
     const ui::vulkan::VulkanDevice* dev;
@@ -834,64 +839,54 @@ bool DrawPass::Initialize(const DrawInput& input, const IndexBinding& index_bind
     }
     bindings_ = binding_cache.Insert(binding_key, std::move(layout));
   }
-  for (size_t i = 0; i < sets_.size(); ++i) {
-    if (i == 0 && shared_vertex_buffer != VK_NULL_HANDLE) {
-      sets_[0] = (shared_buffer_count == binding_cache.shared_set0_count &&
-                  binding_cache.shared_set0_pool)
-                     ? binding_cache.GetOrCreateSharedVertexSet(shared_vertex_buffer,
-                                                                shared_buffer_count)
-                     : bindings_->GetOrCreateSharedVertexSet(shared_vertex_buffer,
-                                                             shared_buffer_count);
-      if (sets_[0] == VK_NULL_HANDLE) {
-        return false;
-      }
-      continue;
+  if (shared_vertex_buffer != VK_NULL_HANDLE) {
+    sets_[0] = (shared_buffer_count == binding_cache.shared_set0_count &&
+                binding_cache.shared_set0_pool)
+                   ? binding_cache.GetOrCreateSharedVertexSet(shared_vertex_buffer,
+                                                              shared_buffer_count)
+                   : bindings_->GetOrCreateSharedVertexSet(shared_vertex_buffer,
+                                                           shared_buffer_count);
+    if (sets_[0] == VK_NULL_HANDLE) {
+      return false;
     }
-    // The constant set depends on the upload buffer, chosen below.
-    if (i == DrawRenderState::kDynamicSet) {
-      continue;
+  } else if (bindings_->empty_layouts[0]) {
+    sets_[0] = bindings_->GetEmptySet(0);
+    if (sets_[0] == VK_NULL_HANDLE) {
+      return false;
     }
-    if (i >= 2) {
-      // Texture/sampler sets (2 & 3) are cached per frame slot below.
-      continue;
-    }
-    if (bindings_->empty_layouts[i]) {
-      sets_[i] = bindings_->GetEmptySet(i);
-      if (sets_[i] == VK_NULL_HANDLE) {
-        return false;
-      }
-      continue;
-    }
+  } else {
     const bool use_cache_set0 =
-        i == 0 && shared_buffer_count == binding_cache.shared_set0_count &&
+        shared_buffer_count == binding_cache.shared_set0_count &&
         binding_cache.shared_set0_pool;
-    auto& pool = use_cache_set0 ? *binding_cache.shared_set0_pool : *bindings_->pools[i];
-    set_indices_[i] = pool.Allocate();
-    if (set_indices_[i] == SIZE_MAX) {
+    auto& pool = use_cache_set0 ? *binding_cache.shared_set0_pool : *bindings_->pools[0];
+    set_indices_[0] = pool.Allocate();
+    if (set_indices_[0] == SIZE_MAX) {
       return false;
     }
     set0_from_cache_ = use_cache_set0;
-    sets_[i] = pool.Get(set_indices_[i]);
+    has_owned_resources_ = true;
+    sets_[0] = pool.Get(set_indices_[0]);
   }
 
-  const auto props = device_->properties();
+  const auto& props = device_->properties();
   const VkDeviceSize uniform_alignment = props.minUniformBufferOffsetAlignment;
   const bool use_preuploaded_constants = preuploaded_constants != nullptr;
-  const std::array<std::span<const uint8_t>, Translator::kConstantBufferCount> constants{{
-      {reinterpret_cast<const uint8_t*>(&input.system), sizeof(input.system)},
-      {reinterpret_cast<const uint8_t*>(input.float_constants[0].data()),
-       input.float_constants[0].size() * sizeof(uint32_t)},
-      {reinterpret_cast<const uint8_t*>(input.float_constants[1].data()),
-       input.float_constants[1].size() * sizeof(uint32_t)},
-      {reinterpret_cast<const uint8_t*>(input.bool_loop.data()), sizeof(input.bool_loop)},
-      {reinterpret_cast<const uint8_t*>(input.fetch.data()), sizeof(input.fetch)},
-  }};
   const VkDeviceSize vertex_size =
       shared_vertex_buffer != VK_NULL_HANDLE ? 0 : input.vertices.size();
   VkDeviceSize size = vertex_size;
+  std::array<std::span<const uint8_t>, Translator::kConstantBufferCount> constants{};
   std::array<VkDescriptorBufferInfo, Translator::kConstantBufferCount> constant_infos{};
   std::array<uint64_t, Translator::kConstantBufferCount> constant_offsets{};
   if (!use_preuploaded_constants) {
+    constants = {{
+        {reinterpret_cast<const uint8_t*>(&input.system), sizeof(input.system)},
+        {reinterpret_cast<const uint8_t*>(input.float_constants[0].data()),
+         input.float_constants[0].size() * sizeof(uint32_t)},
+        {reinterpret_cast<const uint8_t*>(input.float_constants[1].data()),
+         input.float_constants[1].size() * sizeof(uint32_t)},
+        {reinterpret_cast<const uint8_t*>(input.bool_loop.data()), sizeof(input.bool_loop)},
+        {reinterpret_cast<const uint8_t*>(input.fetch.data()), sizeof(input.fetch)},
+    }};
     for (size_t i = 0; i < constants.size(); ++i) {
       size = rex::align(size, uniform_alignment);
       constant_infos[i].offset = constant_offsets[i] = size;
@@ -906,12 +901,14 @@ bool DrawPass::Initialize(const DrawInput& input, const IndexBinding& index_bind
   for (size_t i = 0; i < input.textures.size(); ++i) {
     const auto& input_texture = input.textures[i];
     if (input_texture.fallback_view != VK_NULL_HANDLE) {
+      op_index_for_input[i] = UINT32_MAX;
       texture_views[i] = input_texture.fallback_view;
       continue;
     }
     if (input_texture.cached_texture) {
       texture_views[i] = input_texture.cached_view;
       if (!input_texture.upload_cached) {
+        op_index_for_input[i] = UINT32_MAX;
         continue;
       }
     }
@@ -968,6 +965,7 @@ bool DrawPass::Initialize(const DrawInput& input, const IndexBinding& index_bind
               buffer_memory_)) {
         return false;
       }
+      has_owned_resources_ = true;
       void* mapped = nullptr;
       if (vk.vkMapMemory(device, buffer_memory_, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS) {
         bytes = static_cast<uint8_t*>(mapped);
@@ -1009,6 +1007,7 @@ bool DrawPass::Initialize(const DrawInput& input, const IndexBinding& index_bind
         return false;
       }
       set1_from_cache_ = use_cache_set1;
+      has_owned_resources_ = true;
       sets_[1] = set1_pool.Get(set_indices_[1]);
       WriteConstantSetDescriptors(*device_, sets_[1], buffer_);
     } else {
@@ -1026,21 +1025,23 @@ bool DrawPass::Initialize(const DrawInput& input, const IndexBinding& index_bind
     index_offset_ += buffer_offset;
     index_type_ = VK_INDEX_TYPE_UINT32;
   }
-  for (size_t i = 0; i < input.textures.size(); ++i) {
-    const uint32_t op_idx = op_index_for_input[i];
-    if (op_idx == UINT32_MAX) {
-      continue;
-    }
-    auto& op = ops[op_idx];
-    op.copy_buffer = op.direct_upload_buffer != VK_NULL_HANDLE ? op.direct_upload_buffer : buffer_;
-    if (op.direct_upload_buffer != VK_NULL_HANDLE) {
-      continue;
-    }
-    for (size_t level = 0; level < op.uploads.size(); ++level) {
-      const auto& pixels = input.textures[i].levels[level];
-      auto& copy = op.uploads[level];
-      std::memcpy(bytes + copy.bufferOffset, pixels.data(), pixels.size());
-      copy.bufferOffset += buffer_offset;
+  if (texture_op_count_ > 0) {
+    for (size_t i = 0; i < input.textures.size(); ++i) {
+      const uint32_t op_idx = op_index_for_input[i];
+      if (op_idx == UINT32_MAX) {
+        continue;
+      }
+      auto& op = ops[op_idx];
+      op.copy_buffer = op.direct_upload_buffer != VK_NULL_HANDLE ? op.direct_upload_buffer : buffer_;
+      if (op.direct_upload_buffer != VK_NULL_HANDLE) {
+        continue;
+      }
+      for (size_t level = 0; level < op.uploads.size(); ++level) {
+        const auto& pixels = input.textures[i].levels[level];
+        auto& copy = op.uploads[level];
+        std::memcpy(bytes + copy.bufferOffset, pixels.data(), pixels.size());
+        copy.bufferOffset += buffer_offset;
+      }
     }
   }
   if (buffer_memory_) {
@@ -1087,60 +1088,62 @@ bool DrawPass::Initialize(const DrawInput& input, const IndexBinding& index_bind
     vk.vkUpdateDescriptorSets(device, write_count, writes.data(), 0, nullptr);
   }
 
-  for (size_t i = 0; i < input.textures.size(); ++i) {
-    const uint32_t op_idx = op_index_for_input[i];
-    if (op_idx == UINT32_MAX) {
-      continue;
-    }
-    const auto& input_texture = input.textures[i];
-    auto& op = ops[op_idx];
-    if (op.cached) {
-      if (op.upload_cached && op.depth_pack_source) {
-        if (!depth_resolve) {
-          return false;
-        }
-        op.cached_storage_view = op.cached->GetOrCreateStorageView(input_texture.format);
-        op.depth_pack_descriptor = depth_resolve->Allocate();
-        if (op.cached_storage_view == VK_NULL_HANDLE || op.depth_pack_descriptor == SIZE_MAX) {
-          return false;
-        }
+  if (texture_op_count_ > 0) {
+    for (size_t i = 0; i < input.textures.size(); ++i) {
+      const uint32_t op_idx = op_index_for_input[i];
+      if (op_idx == UINT32_MAX) {
+        continue;
       }
-      continue;
-    }
-    if (op.resolved) {
-      texture_views[i] = op.resolved->GetSampledView(input_texture.swizzle);
-      if (texture_views[i] == VK_NULL_HANDLE) {
+      const auto& input_texture = input.textures[i];
+      auto& op = ops[op_idx];
+      if (op.cached) {
+        if (op.upload_cached && op.depth_pack_source) {
+          if (!depth_resolve) {
+            return false;
+          }
+          op.cached_storage_view = op.cached->GetOrCreateStorageView(input_texture.format);
+          op.depth_pack_descriptor = depth_resolve->Allocate();
+          if (op.cached_storage_view == VK_NULL_HANDLE || op.depth_pack_descriptor == SIZE_MAX) {
+            return false;
+          }
+        }
+        continue;
+      }
+      if (op.resolved) {
+        texture_views[i] = op.resolved->GetSampledView(input_texture.swizzle);
+        if (texture_views[i] == VK_NULL_HANDLE) {
+          return false;
+        }
+        continue;
+      }
+      const uint32_t level_count = std::max(1u, input_texture.level_count);
+      VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+      info.imageType =
+          input_texture.view_type == VK_IMAGE_VIEW_TYPE_3D ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
+      info.format = input_texture.format;
+      info.extent = {input_texture.width, input_texture.height, input_texture.depth};
+      info.mipLevels = level_count;
+      info.arrayLayers = op.array_layers;
+      info.samples = VK_SAMPLE_COUNT_1_BIT;
+      info.tiling = VK_IMAGE_TILING_OPTIMAL;
+      info.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+      if (input_texture.view_type == VK_IMAGE_VIEW_TYPE_CUBE) {
+        info.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+      }
+      if (!CreateDeviceImage(*device_, allocator_, info, op.image, op.memory, op.allocation)) {
         return false;
       }
-      continue;
+      VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+      view.image = op.image;
+      view.viewType = input_texture.view_type;
+      view.format = input_texture.format;
+      view.components = input_texture.swizzle;
+      view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, level_count, 0, op.array_layers};
+      if (vk.vkCreateImageView(device, &view, nullptr, &op.view) != VK_SUCCESS) {
+        return false;
+      }
+      texture_views[i] = op.view;
     }
-    const uint32_t level_count = std::max(1u, input_texture.level_count);
-    VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-    info.imageType =
-        input_texture.view_type == VK_IMAGE_VIEW_TYPE_3D ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
-    info.format = input_texture.format;
-    info.extent = {input_texture.width, input_texture.height, input_texture.depth};
-    info.mipLevels = level_count;
-    info.arrayLayers = op.array_layers;
-    info.samples = VK_SAMPLE_COUNT_1_BIT;
-    info.tiling = VK_IMAGE_TILING_OPTIMAL;
-    info.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-    if (input_texture.view_type == VK_IMAGE_VIEW_TYPE_CUBE) {
-      info.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
-    }
-    if (!CreateDeviceImage(*device_, allocator_, info, op.image, op.memory, op.allocation)) {
-      return false;
-    }
-    VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-    view.image = op.image;
-    view.viewType = input_texture.view_type;
-    view.format = input_texture.format;
-    view.components = input_texture.swizzle;
-    view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, level_count, 0, op.array_layers};
-    if (vk.vkCreateImageView(device, &view, nullptr, &op.view) != VK_SUCCESS) {
-      return false;
-    }
-    texture_views[i] = op.view;
   }
   // Set 2 holds the vertex shader textures, set 3 the pixel shader ones.
   const auto resolve_texture_set = [&](size_t set_slot, std::span<const uint32_t> bindings,

@@ -124,24 +124,15 @@ class NativeIndexCache {
   WatchRangeFn watch_range_;
   std::vector<Chunk> chunks_;
   std::unordered_map<IndexCacheKey, Entry, IndexCacheKeyHash> entries_;
-  struct MruEntry {
+  static constexpr size_t kFastCacheSize = 256;
+  struct FastCacheSlot {
+    uint64_t epoch = 0;
     IndexCacheKey key{};
     Entry* entry = nullptr;
-    bool valid = false;
   };
-  std::array<MruEntry, 4> mru_{};
-  void PromoteMru(const IndexCacheKey& key, Entry* entry) {
-    for (size_t i = mru_.size() - 1; i > 0; --i) {
-      mru_[i] = mru_[i - 1];
-    }
-    mru_[0] = {key, entry, true};
-  }
-  void InvalidateMru() {
-    for (auto& slot : mru_) {
-      slot.valid = false;
-      slot.entry = nullptr;
-    }
-  }
+  uint64_t fast_cache_epoch_ = 1;
+  std::array<FastCacheSlot, kFastCacheSize> fast_cache_{};
+  void InvalidateMru() { ++fast_cache_epoch_; }
   std::vector<uint64_t> cached_pages_;
   std::vector<uint64_t> scratch_pages_;
   std::vector<uint64_t> recent_invalidated_pages_;

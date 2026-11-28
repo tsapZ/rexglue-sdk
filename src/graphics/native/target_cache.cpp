@@ -154,20 +154,17 @@ std::shared_ptr<ColorImage> NativeTargetCache::FindTarget(uint32_t tile, uint32_
   const uint32_t sx = scaled ? draw_resolution_scale_x_ : 1;
   const uint32_t sy = scaled ? draw_resolution_scale_y_ : 1;
   const TargetKey key{tile, pitch, samples, format, scaled};
-  for (size_t i = 0; i < target_mru_.size(); ++i) {
-    if (target_mru_[i].valid && target_mru_[i].key == key) {
-      CachedTarget* target = target_mru_[i].target;
-      if (i > 0) {
-        PromoteTargetMru(key, target);
-      }
-      target->last_use_submission = clock_.next;
-      ClaimTiles(*target, tile, pitch, samples, format, is_64bpp, used_height, edram_tile_count,
-                 scaled);
-      return target->image;
-    }
+  const size_t fast_idx = TargetKeyHash{}(key) & (kFastTargetCacheSize - 1);
+  auto& fast_slot = target_fast_cache_[fast_idx];
+  if (fast_slot.epoch == target_cache_epoch_ && fast_slot.key == key) {
+    CachedTarget* target = fast_slot.target;
+    target->last_use_submission = clock_.next;
+    ClaimTiles(*target, tile, pitch, samples, format, is_64bpp, used_height, edram_tile_count,
+               scaled);
+    return target->image;
   }
   if (auto existing = targets_.find(key); existing != targets_.end()) {
-    PromoteTargetMru(key, &existing->second);
+    fast_slot = {target_cache_epoch_, key, &existing->second};
     existing->second.last_use_submission = clock_.next;
     ClaimTiles(existing->second, tile, pitch, samples, format, is_64bpp, used_height,
                edram_tile_count, scaled);
@@ -188,7 +185,7 @@ std::shared_ptr<ColorImage> NativeTargetCache::FindTarget(uint32_t tile, uint32_
     }
     if (auto it = targets_.find(*victim); it != targets_.end()) {
       owners_.erase(it->second.owner_id);
-      InvalidateTargetMru(*victim);
+      ++target_cache_epoch_;
       targets_.erase(it);
     }
   }
@@ -214,7 +211,7 @@ std::shared_ptr<ColorImage> NativeTargetCache::FindTarget(uint32_t tile, uint32_
   auto& created =
       targets_.emplace(key, CachedTarget{{image, clock_.next}, owner_id}).first->second;
   owners_.emplace(owner_id, image);
-  PromoteTargetMru(key, &created);
+  target_fast_cache_[fast_idx] = {target_cache_epoch_, key, &created};
   // Inherit the aliased tiles first: a fast clear still pending is newer.
   ClaimTiles(created, tile, pitch, samples, format, is_64bpp, used_height, edram_tile_count,
              scaled);
@@ -238,20 +235,16 @@ ColorImage* NativeTargetCache::FindTargetRaw(uint32_t tile, uint32_t pitch,
   const bool scaled =
       resolution_scaled && (draw_resolution_scale_x_ > 1 || draw_resolution_scale_y_ > 1);
   const TargetKey key{tile, pitch, samples, format, scaled};
-  for (size_t i = 0; i < target_mru_.size(); ++i) {
-    if (target_mru_[i].valid && target_mru_[i].key == key) {
-      CachedTarget* target = target_mru_[i].target;
-      if (i > 0) {
-        PromoteTargetMru(key, target);
-      }
-      target->last_use_submission = clock_.next;
-      ClaimTiles(*target, tile, pitch, samples, format, is_64bpp, used_height, edram_tile_count,
-                 scaled);
-      if (keep_alive_ && target->image->last_keepalive_submission() != clock_.next) {
-        keep_alive_(target->image);
-      }
-      return target->image.get();
+  const auto& fast_slot = target_fast_cache_[TargetKeyHash{}(key) & (kFastTargetCacheSize - 1)];
+  if (fast_slot.epoch == target_cache_epoch_ && fast_slot.key == key) {
+    CachedTarget* target = fast_slot.target;
+    target->last_use_submission = clock_.next;
+    ClaimTiles(*target, tile, pitch, samples, format, is_64bpp, used_height, edram_tile_count,
+               scaled);
+    if (keep_alive_ && target->image->last_keepalive_submission() != clock_.next) {
+      keep_alive_(target->image);
     }
+    return target->image.get();
   }
   auto image = FindTarget(tile, pitch, samples, format, aspects, is_64bpp, edram_tile_count, keep,
                           used_height, resolution_scaled);

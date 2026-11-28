@@ -472,8 +472,21 @@ void NativeCommandProcessor::ShutdownContext() {
   output_gamma_.reset();
   translator_.reset();
   active_vertex_shader_ = active_pixel_shader_ = nullptr;
+  REXGPU_DEBUG(
+      "Native Vulkan stats: passes={} draws={} inline_res={} sep_res={} compute_color_res={} "
+      "depth_res={} dont_care_color={} dont_care_depth={} load_clear_fold={} hoist_blocked={} "
+      "memexport_fast={} memexport_full={}",
+      stat_render_passes_, stat_recorded_draws_, stat_inline_resolves_, stat_separate_resolves_,
+      stat_compute_color_resolves_, stat_depth_resolves_, stat_dont_care_color_,
+      stat_dont_care_depth_, stat_load_clear_folded_, stat_hoist_blocked_, stat_memexport_fast_,
+      stat_memexport_full_);
+  stat_render_passes_ = stat_recorded_draws_ = stat_inline_resolves_ = stat_separate_resolves_ = 0;
+  stat_compute_color_resolves_ = stat_depth_resolves_ = stat_dont_care_color_ =
+      stat_dont_care_depth_ = 0;
+  stat_load_clear_folded_ = stat_hoist_blocked_ = stat_memexport_fast_ = stat_memexport_full_ = 0;
   last_shader_.fill(nullptr);
   last_shader_addr_key_.fill(0);
+  ++fast_shader_epoch_;
   shader_addr_cache_.clear();
   for (auto& bucket : shader_buckets_) {
     bucket.clear();
@@ -699,6 +712,16 @@ Shader* NativeCommandProcessor::LoadShader(xenos::ShaderType shader_type,
     return nullptr;
   }
   const size_t stage = shader_type == xenos::ShaderType::kPixel ? 1 : 0;
+  const uint64_t fast_hash =
+      (uint64_t(uintptr_t(host_address)) * 0x9E3779B97F4A7C15ull) ^
+      (uint64_t(dword_count) * 0xBF58476D1CE4E5B9ull) ^ uint64_t(stage);
+  const size_t fast_idx = size_t((fast_hash ^ (fast_hash >> 32)) & (kFastShaderCacheSize - 1));
+  auto& fast_slot = fast_shader_cache_[fast_idx];
+  if (fast_slot.epoch == fast_shader_epoch_ && fast_slot.host_address == host_address &&
+      fast_slot.guest_address == guest_address && fast_slot.dword_count == dword_count &&
+      fast_slot.type == shader_type) {
+    return fast_slot.shader;
+  }
   const uint32_t byte_count = dword_count * uint32_t(sizeof(uint32_t));
   uint32_t resolved_guest_addr = guest_address;
   bool cacheable_addr =
@@ -738,16 +761,22 @@ Shader* NativeCommandProcessor::LoadShader(xenos::ShaderType shader_type,
     }
     last_shader_addr_key_[stage] = addr_key;
     last_shader_[stage] = shader_ptr;
+    fast_slot = {fast_shader_epoch_, host_address, guest_address, dword_count, shader_type,
+                 shader_ptr};
   };
   if (cacheable_addr) {
     if (last_shader_[stage] && last_shader_addr_key_[stage] == addr_key &&
         last_shader_[stage]->type() == shader_type) {
+      fast_slot = {fast_shader_epoch_, host_address, guest_address, dword_count, shader_type,
+                   last_shader_[stage]};
       return last_shader_[stage];
     }
     if (auto found = shader_addr_cache_.find(addr_key);
         found != shader_addr_cache_.end() && found->second->type() == shader_type) {
       last_shader_addr_key_[stage] = addr_key;
       last_shader_[stage] = found->second;
+      fast_slot = {fast_shader_epoch_, host_address, guest_address, dword_count, shader_type,
+                   found->second};
       return last_shader_[stage];
     }
   }
@@ -840,6 +869,7 @@ void NativeCommandProcessor::DrainMemoryInvalidations() {
                   }
                 }
                 shader_addr_cache_.erase(key);
+                ++fast_shader_epoch_;
                 const auto [s_first_page, s_page_count] = GetPhysicalPageRange(s_addr, s_len);
                 if (s_page_count) {
                   const size_t sb_first = s_first_page >> 6;
@@ -895,6 +925,7 @@ void NativeCommandProcessor::InvalidateGpuMemory() {
   }
   last_shader_.fill(nullptr);
   last_shader_addr_key_.fill(0);
+  ++fast_shader_epoch_;
   shader_addr_cache_.clear();
   for (auto& bucket : shader_buckets_) {
     bucket.clear();
@@ -993,6 +1024,9 @@ bool NativeCommandProcessor::EnsureSharedVertexRange(uint32_t address, uint32_t 
         WatchPhysicalRange(chunk_addr, chunk_size);
         std::memcpy(dst, bytes.data(), chunk_size);
         const bool hoist_safe = !OverlapsCurrentRunVertexReads(chunk_addr, chunk_size);
+        if (!hoist_safe) {
+          ++stat_hoist_blocked_;
+        }
         pending_.emplace_back(
             QueuedBufferUpload{src_buffer, src_offset, chunk_addr, chunk_size, hoist_safe});
         if (!hoist_safe) {
@@ -1623,14 +1657,19 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
     }
   }
 
-  std::array<bool, 96> uploaded{};
+  uint64_t uploaded_lo = 0;
+  uint64_t uploaded_hi = 0;
   std::array<std::pair<uint32_t, uint32_t>, 96> shared_vertex_reads{};
   uint32_t shared_vertex_read_count = 0;
   for (const auto& binding : vs.vertex_bindings()) {
-    if (uploaded[binding.fetch_constant]) {
+    const uint32_t fc = binding.fetch_constant;
+    const bool already_uploaded =
+        fc < 64 ? ((uploaded_lo & (UINT64_C(1) << fc)) != 0)
+                : ((uploaded_hi & (UINT64_C(1) << (fc - 64))) != 0);
+    if (already_uploaded) {
       continue;
     }
-    auto fetch = regs.GetVertexFetch(binding.fetch_constant);
+    auto fetch = regs.GetVertexFetch(fc);
     if (fetch.type != xenos::FetchConstantType::kVertex) {
       return false;
     }
@@ -1647,10 +1686,14 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
         return false;
       }
       fetch.address = uint32_t(input.vertices.size() / sizeof(uint32_t));
-      std::memcpy(&input.fetch[binding.fetch_constant * 2], &fetch, sizeof(fetch));
+      std::memcpy(&input.fetch[fc * 2], &fetch, sizeof(fetch));
       input.vertices.insert(input.vertices.end(), bytes.begin(), bytes.end());
     }
-    uploaded[binding.fetch_constant] = true;
+    if (fc < 64) {
+      uploaded_lo |= UINT64_C(1) << fc;
+    } else {
+      uploaded_hi |= UINT64_C(1) << (fc - 64);
+    }
   }
 
   if (!use_shared_vertices && input.vertices.empty()) {
@@ -2365,12 +2408,19 @@ bool NativeCommandProcessor::IssueCopy() {
   }
   uint32_t guest_start = copy.copy_dest_extent_start;
   uint32_t guest_end = copy.copy_dest_extent_start + copy.copy_dest_extent_length;
-  if (auto prev = resolved_images().find(dest_resolve_address);
-      prev != resolved_images().end() && prev->second.image == destination &&
+  auto prev = resolved_images().find(dest_resolve_address);
+  if (prev != resolved_images().end() && prev->second.image == destination &&
       prev->second.guest_length) {
     guest_start = std::min(guest_start, prev->second.guest_start);
     guest_end = std::max(guest_end, prev->second.guest_start + prev->second.guest_length);
   }
+  const bool same_resolve_slot =
+      !erased_other_resolved && prev != resolved_images().end() &&
+      prev->second.image == destination && prev->second.dest_info == dest_info &&
+      prev->second.dest_pitch == dest_pitch_to_store &&
+      prev->second.resolution_scaled == copy_scaled && prev->second.is_depth == depth &&
+      prev->second.depth_format == depth_format &&
+      prev->second.tiled_destination == tiled_destination;
   const uint32_t guest_length = guest_end - guest_start;
   const bool rgba8_readback_eligible =
       !depth && output_format == ColorImage::kFormat &&
@@ -2399,7 +2449,9 @@ bool NativeCommandProcessor::IssueCopy() {
                               depth,
                               depth_format};
   resolved_images().insert_or_assign(dest_resolve_address, std::move(resolve_entry));
-  texture_cache_->BumpCacheEpoch();
+  if (!same_resolve_slot) {
+    texture_cache_->BumpCacheEpoch();
+  }
   if (erased_other_resolved) {
     texture_cache_->PruneResolvedDependents();
     texture_cache_->RebuildCachedTexturePages();
@@ -2696,11 +2748,13 @@ bool NativeCommandProcessor::ReadBackMemexportFast(
     }
     bytes += range.size_bytes;
   }
+  ++stat_memexport_fast_;
   return true;
 }
 
 bool NativeCommandProcessor::ReadBackMemexport(
     std::span<const draw_util::MemExportRange> ranges) {
+  ++stat_memexport_full_;
   uint64_t total_size = 0;
   for (const auto& range : ranges) {
     total_size += range.size_bytes;
@@ -2937,56 +2991,93 @@ void NativeCommandProcessor::ExecuteColorClear(ColorImage* target, VkRect2D area
   vk.vkCmdEndRendering(command_buffer_);
 }
 
-bool NativeCommandProcessor::IsAttachmentDeadAfterRun(ColorImage* target,
-                                                      size_t scan_start,
-                                                      VkRect2D render_area) const {
-  if (!target) {
-    return false;
+void NativeCommandProcessor::BuildPendingImageEvents() {
+  ++dead_track_epoch_;
+  dead_tracked_count_ = 0;
+  auto track_target = [&](ColorImage* img) {
+    if (!img || img->dead_track_epoch() == dead_track_epoch_) {
+      return;
+    }
+    const uint32_t slot = dead_tracked_count_++;
+    if (slot >= dead_tracked_events_.size()) {
+      dead_tracked_events_.emplace_back();
+    } else {
+      dead_tracked_events_[slot].clear();
+    }
+    img->set_dead_track(dead_track_epoch_, slot);
+  };
+  for (const auto& cmd : pending_) {
+    if (const auto* r = std::get_if<QueuedResolve>(&cmd)) {
+      if (r->destination_layer == 0 && r->destination->array_layers() == 1) {
+        track_target(r->destination.get());
+      }
+    } else if (const auto* c = std::get_if<QueuedDepthClear>(&cmd)) {
+      track_target(c->target.get());
+    }
   }
-  for (size_t idx = scan_start; idx < pending_.size(); ++idx) {
+  if (!dead_tracked_count_) {
+    return;
+  }
+  auto record_event = [&](ColorImage* img, uint32_t idx, bool is_overwrite, VkRect2D rect) {
+    if (!img || img->dead_track_epoch() != dead_track_epoch_) {
+      return;
+    }
+    auto& ev = dead_tracked_events_[img->dead_track_slot()];
+    if (!ev.empty() && ev.back().cmd_idx == idx) {
+      if (!is_overwrite) {
+        ev.back().is_overwrite = false;
+      }
+      return;
+    }
+    ev.push_back({idx, is_overwrite, rect});
+  };
+  for (uint32_t idx = 0; idx < uint32_t(pending_.size()); ++idx) {
     const auto& cmd = pending_[idx];
     if (const auto* d = std::get_if<QueuedDraw>(&cmd)) {
-      if (d->depth == target) {
-        return false;
-      }
+      record_event(d->depth, idx, false, {});
       for (uint32_t i = 0; i < d->color_count; ++i) {
-        if (d->colors[i] == target) {
-          return false;
-        }
+        record_event(d->colors[i], idx, false, {});
       }
       const auto& pass = pending_passes_[d->pass_index];
       const uint32_t first_op = pass.first_texture_op();
       const uint32_t end_op = first_op + pass.texture_op_count();
       for (uint32_t op_idx = first_op; op_idx < end_op; ++op_idx) {
         const auto& op = pending_texture_ops_[op_idx];
-        if (op.resolved == target || op.crop_source == target || op.depth_pack_source == target) {
-          return false;
-        }
+        record_event(op.resolved, idx, false, {});
+        record_event(op.crop_source, idx, false, {});
+        record_event(op.depth_pack_source, idx, false, {});
         for (ColorImage* face : op.resolved_cube_faces) {
-          if (face == target) {
-            return false;
-          }
+          record_event(face, idx, false, {});
         }
       }
     } else if (const auto* t = std::get_if<QueuedTileTransfer>(&cmd)) {
-      if (t->source.get() == target || t->destination.get() == target) {
-        return false;
-      }
+      record_event(t->source.get(), idx, false, {});
+      record_event(t->destination.get(), idx, false, {});
     } else if (const auto* r = std::get_if<QueuedResolve>(&cmd)) {
-      if (r->source.get() == target) {
-        return false;
-      }
-      if (r->destination.get() == target) {
-        return r->destination_layer == 0 && r->destination->array_layers() == 1 &&
-               RectCoversRect({r->destination_offset, r->extent}, render_area);
-      }
+      record_event(r->source.get(), idx, false, {});
+      record_event(r->destination.get(), idx,
+                   r->destination_layer == 0 && r->destination->array_layers() == 1,
+                   {r->destination_offset, r->extent});
     } else if (const auto* c = std::get_if<QueuedDepthClear>(&cmd)) {
-      if (c->target.get() == target) {
-        return RectCoversRect(c->area, render_area);
-      }
+      record_event(c->target.get(), idx, true, c->area);
     }
   }
-  return false;
+}
+
+bool NativeCommandProcessor::IsAttachmentDeadAfterRun(ColorImage* target,
+                                                      size_t scan_start,
+                                                      VkRect2D render_area) const {
+  if (!target || target->dead_track_epoch() != dead_track_epoch_) {
+    return false;
+  }
+  const auto& events = dead_tracked_events_[target->dead_track_slot()];
+  const auto it = std::lower_bound(
+      events.begin(), events.end(), uint32_t(scan_start),
+      [](const PendingImageEvent& ev, uint32_t idx) { return ev.cmd_idx < idx; });
+  if (it == events.end() || !it->is_overwrite) {
+    return false;
+  }
+  return RectCoversRect(it->rect, render_area);
 }
 
 bool NativeCommandProcessor::RecordDraws(std::span<const FrameCommand> commands,
@@ -3143,6 +3234,9 @@ bool NativeCommandProcessor::RecordDraws(std::span<const FrameCommand> commands,
       deferred_count > 0 &&
       CanFoldDeferredClears(std::span<const VkRect2D>(clear_areas.data(), deferred_count),
                             covered, attachment_extent, has_uninitialized_sibling);
+  if (fold_deferred) {
+    ++stat_load_clear_folded_;
+  }
   if (deferred_count > 0 && !fold_deferred) {
     for (uint32_t i = 0; i < draw.color_count; ++i) {
       if (draw.colors[i]) FlushDeferredClear(draw.colors[i]);
@@ -3258,8 +3352,12 @@ bool NativeCommandProcessor::RecordDraws(std::span<const FrameCommand> commands,
     } else if (IsAttachmentDeadAfterRun(image, dead_scan_start, rendering.renderArea)) {
       colors[i].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
     }
+    if (colors[i].storeOp == VK_ATTACHMENT_STORE_OP_DONT_CARE) {
+      ++stat_dont_care_color_;
+    }
   }
   if (fold_inline) {
+    ++stat_inline_resolves_;
     deferred_clears_.erase(inline_resolve->destination.get());
     VkPipelineStageFlags src_s = 0;
     constexpr VkPipelineStageFlags kColorStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
@@ -3289,6 +3387,9 @@ bool NativeCommandProcessor::RecordDraws(std::span<const FrameCommand> commands,
         IsAttachmentDeadAfterRun(draw.depth, dead_scan_start, rendering.renderArea)
             ? VK_ATTACHMENT_STORE_OP_DONT_CARE
             : VK_ATTACHMENT_STORE_OP_STORE;
+    if (depth.storeOp == VK_ATTACHMENT_STORE_OP_DONT_CARE) {
+      ++stat_dont_care_depth_;
+    }
     depth.imageView = draw.depth->view();
     depth.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
     VkPipelineStageFlags src_s = 0;
@@ -3319,6 +3420,8 @@ bool NativeCommandProcessor::RecordDraws(std::span<const FrameCommand> commands,
     vk.vkCmdPipelineBarrier(command_buffer_, kSharedMemoryShaderStages, kSharedMemoryShaderStages,
                             0, 0, nullptr, 1, &barrier, 0, nullptr);
   }
+  ++stat_render_passes_;
+  stat_recorded_draws_ += commands.size();
   vk.vkCmdBeginRendering(command_buffer_, &rendering);
   DrawRenderState state;
   for (const auto& command : commands) {
@@ -3436,9 +3539,11 @@ void NativeCommandProcessor::RecordTileTransfer(const QueuedTileTransfer& transf
 }
 
 void NativeCommandProcessor::RecordResolve(const QueuedResolve& resolve) {
+  ++stat_separate_resolves_;
   FlushDeferredClear(resolve.source.get());
   FlushDeferredClear(resolve.destination.get());
   if (resolve.depth_descriptor != SIZE_MAX) {
+    ++stat_depth_resolves_;
     if (!resolve.source->initialized()) {
       ExecuteDepthClear(resolve.source.get(), {{0, 0}, resolve.source->extent()}, {0.0f, 0});
     }
@@ -3459,6 +3564,7 @@ void NativeCommandProcessor::RecordResolve(const QueuedResolve& resolve) {
     resolve.source->Clear(command_buffer_, {});
   }
   if (resolve.color_descriptor != SIZE_MAX) {
+    ++stat_compute_color_resolves_;
     constexpr auto compute = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
     TransitionTwoImages(command_buffer_, *vulkan_device_, *resolve.source,
                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, compute,
@@ -3783,6 +3889,7 @@ size_t NativeCommandProcessor::RecordPending() {
       builtin_quad_indices_uploaded_ = true;
     }
   }
+  BuildPendingImageEvents();
   size_t drawn = 0;
   for (size_t first = 0; first < pending_.size();) {
     const auto& command = pending_[first];

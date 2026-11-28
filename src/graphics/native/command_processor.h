@@ -154,6 +154,12 @@ class NativeCommandProcessor : public CommandProcessor {
   bool BeginCommands();
   size_t RecordPending();
   bool SubmitCommands();
+  struct PendingImageEvent {
+    uint32_t cmd_idx = 0;
+    bool is_overwrite = false;
+    VkRect2D rect{};
+  };
+  void BuildPendingImageEvents();
   bool FlushPendingIfFull();
   bool IsAttachmentDeadAfterRun(ColorImage* target, size_t scan_start, VkRect2D render_area) const;
   bool RecordDraws(std::span<const FrameCommand> commands, size_t next_command_index,
@@ -239,6 +245,32 @@ class NativeCommandProcessor : public CommandProcessor {
   std::unordered_map<uint64_t, SpirvShader*> shader_addr_cache_;
   std::array<uint64_t, 2> last_shader_addr_key_{};
   std::array<SpirvShader*, 2> last_shader_{};
+  static constexpr size_t kFastShaderCacheSize = 64;
+  struct FastShaderSlot {
+    uint64_t epoch = 0;
+    const uint32_t* host_address = nullptr;
+    uint32_t guest_address = 0;
+    uint32_t dword_count = 0;
+    xenos::ShaderType type = xenos::ShaderType::kVertex;
+    SpirvShader* shader = nullptr;
+  };
+  uint64_t fast_shader_epoch_ = 1;
+  std::array<FastShaderSlot, kFastShaderCacheSize> fast_shader_cache_{};
+  uint64_t dead_track_epoch_ = 0;
+  std::vector<std::vector<PendingImageEvent>> dead_tracked_events_;
+  uint32_t dead_tracked_count_ = 0;
+  uint64_t stat_render_passes_ = 0;
+  uint64_t stat_recorded_draws_ = 0;
+  uint64_t stat_inline_resolves_ = 0;
+  uint64_t stat_separate_resolves_ = 0;
+  uint64_t stat_compute_color_resolves_ = 0;
+  uint64_t stat_depth_resolves_ = 0;
+  uint64_t stat_dont_care_color_ = 0;
+  uint64_t stat_dont_care_depth_ = 0;
+  uint64_t stat_load_clear_folded_ = 0;
+  uint64_t stat_hoist_blocked_ = 0;
+  uint64_t stat_memexport_fast_ = 0;
+  uint64_t stat_memexport_full_ = 0;
   std::vector<uint64_t> shader_pages_;
   static constexpr size_t kShaderBucketCount = (kSharedVertexPageCount + 63) / 64;
   std::array<std::vector<uint64_t>, kShaderBucketCount> shader_buckets_;
