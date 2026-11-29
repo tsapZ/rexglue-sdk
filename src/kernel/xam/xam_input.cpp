@@ -35,7 +35,17 @@ constexpr uint32_t XINPUT_FLAG_GAMEPAD = 0x01;
 constexpr uint32_t XINPUT_FLAG_ANY_USER = 1 << 30;
 
 rex::input::InputSystem* input_system() {
-  return static_cast<rex::input::InputSystem*>(REX_KERNEL_STATE()->emulator()->input_system());
+  auto* is = static_cast<rex::input::InputSystem*>(REX_KERNEL_STATE()->emulator()->input_system());
+  // A controller came or went since the last input call: the game hears it as on the console
+  // (XN_SYS_INPUTDEVICESCHANGED). The SDK sent it only twice at startup (KernelState::
+  // RegisterNotifyListener), so a game that looks for controllers on it (Spyro's Adventure's
+  // "press A to join") never saw a pad plugged in later, nor the co-op add-on's network pad.
+  static std::atomic<uint32_t> told{0};
+  const uint32_t now = is->devices_generation();
+  if (told.exchange(now, std::memory_order_relaxed) != now) {
+    REX_KERNEL_STATE()->BroadcastNotification(0x00000012, 0);
+  }
+  return is;
 }
 
 void XamResetInactivity_entry() {
