@@ -714,6 +714,8 @@ DrawPass& DrawPass::operator=(DrawPass&& other) noexcept {
   edram_depth_clear_color_ = other.edram_depth_clear_color_;
   edram_clear_constants_ = other.edram_clear_constants_;
   rasterizer_discard_ = other.rasterizer_discard_;
+  clip_disable_ = other.clip_disable_;
+  is_point_ = other.is_point_;
   has_owned_resources_ = std::exchange(other.has_owned_resources_, false);
   return *this;
 }
@@ -822,6 +824,8 @@ bool DrawPass::Initialize(const DrawInput& input, const IndexBinding& index_bind
   edram_depth_clear_color_ = input.edram_depth_clear_color;
   edram_clear_constants_ = {input.edram_clear_stencil, input.edram_clear_format};
   rasterizer_discard_ = input.rasterizer_discard;
+  clip_disable_ = input.clip_disable;
+  is_point_ = input.is_point;
 
   const std::array binding_key{shared_buffer_count, uint32_t(input.vertex_texture_bindings.size()),
                                uint32_t(input.vertex_samplers.size()),

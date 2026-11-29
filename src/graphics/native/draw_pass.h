@@ -161,6 +161,8 @@ struct DrawInput {
   bool edram_depth_clear_color = false;
   uint32_t edram_clear_stencil = 0;
   uint32_t edram_clear_format = 0;
+  bool clip_disable = false;
+  bool is_point = false;
 
   // Resets all fields for reuse across draws while keeping vector capacities.
   void Clear() {
@@ -197,6 +199,8 @@ struct DrawInput {
     edram_depth_clear_color = false;
     edram_clear_stencil = 0;
     edram_clear_format = 0;
+    clip_disable = false;
+    is_point = false;
   }
 
  private:
@@ -501,7 +505,10 @@ class DrawPass {
                   std::vector<DrawTextureOp>* texture_ops = nullptr);
   // Records only the binds and dynamic state that differ from `state`.
   void Record(VkCommandBuffer commands, VkExtent2D extent, DrawRenderState& state);
+  const draw_util::ViewportInfo& viewport() const { return viewport_; }
   const draw_util::Scissor& scissor() const { return scissor_; }
+  bool clip_disable() const { return clip_disable_; }
+  bool is_point() const { return is_point_; }
   bool rasterizer_discard() const { return rasterizer_discard_; }
   uint32_t first_texture_op() const { return first_texture_op_; }
   uint32_t texture_op_count() const { return texture_op_count_; }
@@ -542,6 +549,8 @@ class DrawPass {
   bool edram_depth_clear_color_ = false;
   std::array<uint32_t, 2> edram_clear_constants_{};
   bool rasterizer_discard_ = false;
+  bool clip_disable_ = false;
+  bool is_point_ = false;
   bool has_owned_resources_ = false;
 };
 

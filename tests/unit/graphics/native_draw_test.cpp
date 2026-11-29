@@ -1,6 +1,7 @@
 #include <array>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <span>
 #include <unordered_map>
 #include <vector>
@@ -1569,6 +1570,16 @@ TEST_CASE("Native EDRAM tile interval splicing tracks ownership and splits", "[g
   CHECK(runs[0].start == 0);
   CHECK(runs[0].end == 100);
   CHECK(runs[0].owner_id == 1);
+
+  // A skipped clear pass releases its tiles to owner 0 (no image). Owner 2 claiming over them
+  // afterwards only sees owner 0, so nothing older than the clear is copied in.
+  CHECK(claim(30, 70, 2, 30));
+  CHECK(claim(0, 80, 0, 0));
+  CHECK(claim(0, 80, 2, 0));
+  REQUIRE(overwrites.size() == 1);
+  CHECK(overwrites[0].prev_owner == 0);
+  CHECK(overwrites[0].start == 0);
+  CHECK(overwrites[0].end == 80);
 }
 
 TEST_CASE("Native draw_resolution_scale_threshold classifies pitches", "[gpu][native]") {
@@ -1921,4 +1932,193 @@ TEST_CASE("Native Phase 4 rect coverage and inline MSAA resolve eligibility", "[
                     VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT,
                     VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, 0, {0, 0}, {0, 0}, ext, ext, ext, ext, ext,
                     false, true, {640, 360}));
+}
+
+TEST_CASE("Native Wave 4 clipped draw bounds and fast-clear coverage", "[gpu][native]") {
+  // 1. Clipped draw bounds clamp unbounded scissor to viewport unless clip_disable or is_point.
+  draw_util::Scissor unbounded{{0, 0}, {8192, 8192}};
+  draw_util::ViewportInfo vp{};
+  vp.xy_offset[0] = 0;
+  vp.xy_offset[1] = 0;
+  vp.xy_extent[0] = 2048;
+  vp.xy_extent[1] = 2048;
+  CHECK(native::ComputeClippedDrawBounds(unbounded, vp, false, false).width == 2048);
+  CHECK(native::ComputeClippedDrawBounds(unbounded, vp, false, false).height == 2048);
+  CHECK(native::ComputeClippedDrawBounds(unbounded, vp, true, false).width == 8192);
+  CHECK(native::ComputeClippedDrawBounds(unbounded, vp, true, false).height == 8192);
+  CHECK(native::ComputeClippedDrawBounds(unbounded, vp, false, true).width == 8192);
+  CHECK(native::ComputeClippedDrawBounds(unbounded, vp, false, true).height == 8192);
+
+  draw_util::Scissor small_sc{{16, 32}, {256, 128}};
+  CHECK(native::ComputeClippedDrawBounds(small_sc, vp, false, false).width == 272);
+  CHECK(native::ComputeClippedDrawBounds(small_sc, vp, false, false).height == 160);
+
+  // 2. Depth fast-clear coverage checks.
+  VkPipelineDepthStencilStateCreateInfo d_full{
+      VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+  d_full.depthTestEnable = VK_TRUE;
+  d_full.depthWriteEnable = VK_TRUE;
+  d_full.depthCompareOp = VK_COMPARE_OP_ALWAYS;
+  d_full.stencilTestEnable = VK_TRUE;
+  d_full.front.compareOp = VK_COMPARE_OP_ALWAYS;
+  d_full.front.passOp = VK_STENCIL_OP_REPLACE;
+  d_full.front.writeMask = 0xFF;
+  // IssueDraw copies the front face when the guest has no separate back-face state.
+  d_full.back = d_full.front;
+
+  VkPipelineDepthStencilStateCreateInfo d_depth_only{
+      VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+  d_depth_only.depthTestEnable = VK_TRUE;
+  d_depth_only.depthWriteEnable = VK_TRUE;
+  d_depth_only.depthCompareOp = VK_COMPARE_OP_ALWAYS;
+
+  CHECK(native::DoesDepthFastClearCover(d_full, d_full));
+  CHECK(native::DoesDepthFastClearCover(d_full, d_depth_only));
+  CHECK_FALSE(native::DoesDepthFastClearCover(d_depth_only, d_full));
+
+  auto d_less = d_full;
+  d_less.depthCompareOp = VK_COMPARE_OP_LESS;
+  CHECK_FALSE(native::DoesDepthFastClearCover(d_less, d_full));
+
+  auto d_partial_mask = d_full;
+  d_partial_mask.front.writeMask = 0x0F;
+  d_partial_mask.back.writeMask = 0x0F;
+  CHECK_FALSE(native::DoesDepthFastClearCover(d_partial_mask, d_full));
+  CHECK(native::DoesDepthFastClearCover(d_full, d_partial_mask));
+
+  auto d_keep = d_full;
+  d_keep.front.passOp = VK_STENCIL_OP_KEEP;
+  d_keep.back.passOp = VK_STENCIL_OP_KEEP;
+  CHECK_FALSE(native::DoesDepthFastClearCover(d_keep, d_full));
+
+  auto d_zero = d_full;
+  d_zero.front.passOp = VK_STENCIL_OP_ZERO;
+  d_zero.back.passOp = VK_STENCIL_OP_ZERO;
+  CHECK(native::DoesDepthFastClearCover(d_zero, d_full));
+
+  // 3. Color fast-clear coverage checks.
+  CHECK(native::DoesColorFastClearCover(false, 0xF, 0xF));
+  CHECK(native::DoesColorFastClearCover(false, 0xF, 0x7));
+  CHECK_FALSE(native::DoesColorFastClearCover(true, 0xF, 0xF));
+  CHECK_FALSE(native::DoesColorFastClearCover(false, 0x7, 0xF));
+
+  // 4. Fast-clear geometry coverage checks.
+  draw_util::ViewportInfo vp_a{};
+  vp_a.xy_extent[0] = 2560;
+  vp_a.xy_extent[1] = 1440;
+  draw_util::ViewportInfo vp_b = vp_a;
+  vp_b.xy_extent[1] = 720;
+  draw_util::Scissor sc_full{{0, 0}, {2560, 1440}};
+  draw_util::Scissor sc_sub{{0, 0}, {1280, 720}};
+  CHECK(native::DoesFastClearGeometryCover(vp_a, sc_full, vp_a, sc_full));
+  CHECK(native::DoesFastClearGeometryCover(vp_a, sc_full, vp_a, sc_sub));
+  CHECK_FALSE(native::DoesFastClearGeometryCover(vp_a, sc_sub, vp_a, sc_full));
+  CHECK_FALSE(native::DoesFastClearGeometryCover(vp_b, sc_full, vp_a, sc_full));
+}
+
+TEST_CASE("Native clipped draw bounds with a viewport offset", "[gpu][native]") {
+  draw_util::Scissor scissor{{0, 0}, {8192, 8192}};
+  draw_util::ViewportInfo viewport{};
+  viewport.xy_offset[0] = 160;
+  viewport.xy_offset[1] = 90;
+  viewport.xy_extent[0] = 1280;
+  viewport.xy_extent[1] = 720;
+  // The bounds are the far edges, so the offset counts.
+  CHECK(native::ComputeClippedDrawBounds(scissor, viewport, false, false).width == 1440);
+  CHECK(native::ComputeClippedDrawBounds(scissor, viewport, false, false).height == 810);
+  // A scissor inside the viewport still limits.
+  draw_util::Scissor inner{{200, 100}, {300, 200}};
+  CHECK(native::ComputeClippedDrawBounds(inner, viewport, false, false).width == 500);
+  CHECK(native::ComputeClippedDrawBounds(inner, viewport, false, false).height == 300);
+}
+
+TEST_CASE("Native depth fast-clear coverage needs the newer clear to write everywhere",
+          "[gpu][native]") {
+  VkPipelineDepthStencilStateCreateInfo depth_clear{
+      VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+  depth_clear.depthTestEnable = VK_TRUE;
+  depth_clear.depthWriteEnable = VK_TRUE;
+  depth_clear.depthCompareOp = VK_COMPARE_OP_ALWAYS;
+  CHECK(native::DoesDepthFastClearCover(depth_clear, depth_clear));
+
+  // A newer clear whose stencil test can fail skips depth writes there.
+  auto stencil_tested = depth_clear;
+  stencil_tested.stencilTestEnable = VK_TRUE;
+  stencil_tested.front.compareOp = VK_COMPARE_OP_EQUAL;
+  stencil_tested.back.compareOp = VK_COMPARE_OP_EQUAL;
+  CHECK_FALSE(native::DoesDepthFastClearCover(stencil_tested, depth_clear));
+  // Front ALWAYS but back EQUAL: back-facing clear geometry still fails.
+  stencil_tested.front.compareOp = VK_COMPARE_OP_ALWAYS;
+  CHECK_FALSE(native::DoesDepthFastClearCover(stencil_tested, depth_clear));
+  stencil_tested.back.compareOp = VK_COMPARE_OP_ALWAYS;
+  CHECK(native::DoesDepthFastClearCover(stencil_tested, depth_clear));
+
+  // An older clear that writes stencil on the back face needs the newer one to as well.
+  auto older_stencil = depth_clear;
+  older_stencil.stencilTestEnable = VK_TRUE;
+  older_stencil.front = {VK_STENCIL_OP_KEEP, VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_KEEP,
+                         VK_COMPARE_OP_ALWAYS, 0xFF, 0xFF, 0};
+  older_stencil.back = older_stencil.front;
+  auto newer_front_only = older_stencil;
+  newer_front_only.back.writeMask = 0;
+  CHECK_FALSE(native::DoesDepthFastClearCover(newer_front_only, older_stencil));
+  CHECK(native::DoesDepthFastClearCover(older_stencil, older_stencil));
+  // Stencil pass ops need the depth test to pass.
+  auto newer_depth_less = older_stencil;
+  newer_depth_less.depthCompareOp = VK_COMPARE_OP_LESS;
+  CHECK_FALSE(native::DoesDepthFastClearCover(newer_depth_less, older_stencil));
+}
+
+namespace {
+struct FakeImage {};
+struct FakeResolve {
+  std::shared_ptr<FakeImage> source;
+  std::shared_ptr<FakeImage> destination;
+  VkOffset2D source_offset{};
+  VkOffset2D destination_offset{};
+  VkExtent2D extent{64, 64};
+  bool clear_color = false;
+  size_t depth_descriptor = SIZE_MAX;
+  uint32_t depth_sample = 0;
+  float depth_scale = 1.0f;
+  size_t color_descriptor = SIZE_MAX;
+  int32_t color_sample = 0;
+  bool format_convert = false;
+  float exp_bias_scale = 1.0f;
+  uint32_t destination_layer = 0;
+};
+}  // namespace
+
+TEST_CASE("Native duplicate resolve elision", "[gpu][native]") {
+  auto target = std::make_shared<FakeImage>();
+  auto texture = std::make_shared<FakeImage>();
+  auto other = std::make_shared<FakeImage>();
+  native::RecentResolves<FakeResolve> recent;
+  const FakeResolve first{target, texture};
+  CHECK_FALSE(recent.IsDuplicate(first));
+  recent.Recorded(first);
+  // The same copy again reads unchanged pixels.
+  const FakeResolve repeat{target, texture};
+  CHECK(recent.IsDuplicate(repeat));
+  // A different rectangle is a new copy.
+  FakeResolve moved{target, texture};
+  moved.source_offset = {64, 0};
+  CHECK_FALSE(recent.IsDuplicate(moved));
+  // A clearing resolve is never skipped and forgets earlier ones.
+  FakeResolve clearing{target, texture};
+  clearing.clear_color = true;
+  CHECK_FALSE(recent.IsDuplicate(clearing));
+  recent.Recorded(clearing);
+  CHECK(recent.size() == 0);
+
+  // A resolve writing into an earlier resolve's source makes that one stale.
+  recent.Recorded(first);
+  const FakeResolve into_source{other, target};
+  recent.Recorded(into_source);
+  CHECK_FALSE(recent.IsDuplicate(first));
+  CHECK(recent.IsDuplicate(into_source));
+
+  // Draws, tile transfers, clears and memexport copies reset the list.
+  recent.Reset();
+  CHECK_FALSE(recent.IsDuplicate(into_source));
 }

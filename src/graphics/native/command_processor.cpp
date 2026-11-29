@@ -1470,6 +1470,8 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
     return false;
   }
   input.memexport = memexport;
+  input.clip_disable = clip_cntl.clip_disable != 0;
+  input.is_point = point;
   input.rasterizer_discard = !use_color && !use_depth;
   draw_util::GetHostViewportInfo(regs, sx, sy, false, properties.maxViewportDimensions[0],
                                  properties.maxViewportDimensions[1], true, depth_control,
@@ -1734,16 +1736,19 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
     }
   }
 
-  QueuedDraw draw{};
   const auto layout = ActiveEdramLayout();
   // Guest rows the draw may touch, for EDRAM tile ownership.
-  const uint32_t used_height = (input.scissor.offset[1] + input.scissor.extent[1] + sy - 1) / sy;
+  const VkExtent2D draw_bounds =
+      ComputeClippedDrawBounds(input.scissor, input.viewport, input.clip_disable, input.is_point);
+  const uint32_t used_height = (draw_bounds.height + sy - 1) / sy;
   const uint32_t writes =
       use_color ? draw_util::GetNormalizedColorMask(regs, ps->writes_color_targets()) : 0;
   std::array<bool, xenos::kMaxColorRenderTargets> bound_rt{};
   std::array<uint32_t, xenos::kMaxColorRenderTargets> bound_rt_tile{};
   std::array<bool, xenos::kMaxColorRenderTargets> bound_rt_64bpp{};
+  std::array<VkFormat, xenos::kMaxColorRenderTargets> bound_rt_format{};
   bool any_blend_enabled = false;
+  bool all_rt_pitch_valid = true;
   for (uint32_t i = 0; i < xenos::kMaxColorRenderTargets; ++i) {
     const uint32_t mask = (writes >> (i * 4)) & 15;
     if (!mask) {
@@ -1758,21 +1763,24 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
     }
     const uint32_t rt_tile = layout.DecodeBase(target.value);
     const bool rt_is_64bpp = xenos::IsColorRenderTargetFormat64bpp(target.color_format);
-    ColorImage* color_target =
-        FindTargetRaw(rt_tile, dimensions.surface_pitch, dimensions.msaa_samples, format,
-                      VK_IMAGE_ASPECT_COLOR_BIT, rt_is_64bpp, used_height, draw_scaled);
-    if (!color_target) {
-      return false;
+    bool duplicate_rt = false;
+    for (uint32_t j = 0; j < i; ++j) {
+      if (bound_rt[j] && bound_rt_tile[j] == rt_tile && bound_rt_format[j] == format) {
+        duplicate_rt = true;
+        break;
+      }
     }
-    draw.colors[i] = color_target;
-    if (std::find(draw.colors.begin(), draw.colors.begin() + i, draw.colors[i]) !=
-        draw.colors.begin() + i) {
-      draw.colors[i] = nullptr;
+    if (duplicate_rt) {
       continue;
     }
     bound_rt[i] = true;
     bound_rt_tile[i] = rt_tile;
     bound_rt_64bpp[i] = rt_is_64bpp;
+    bound_rt_format[i] = format;
+    if (!xenos::GetSurfacePitchTiles(dimensions.surface_pitch, xenos::MsaaSamples::k4X,
+                                     rt_is_64bpp)) {
+      all_rt_pitch_valid = false;
+    }
     any_blend_enabled |= blend->blendEnable != VK_FALSE;
     input.blend[i] = *blend;
     input.color_formats[i] = format;
@@ -1785,96 +1793,144 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   if (!input.color_count && !use_depth && !memexport) {
     return true;
   }
-  draw.color_count = input.color_count;
-  draw.memexport = memexport;
-  if (use_depth) {
-    ColorImage* depth_target =
-        FindTargetRaw(layout.DecodeBase(depth_info.value), dimensions.surface_pitch,
-                      dimensions.msaa_samples, input.depth_format,
-                      VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, false, used_height,
-                      draw_scaled);
-    if (!depth_target) {
-      return false;
-    }
-    draw.depth = depth_target;
-  }
-  PreuploadedConstants preuploaded_constants{};
-  if (!PreparePreuploadedConstants(input, vs, ps, use_shared_vertices, preuploaded_constants)) {
-    return false;
-  }
-  draw.pass_index =
-      AddPendingPass(input, index_binding, inline_indices, vertex, pixel,
-                     use_shared_vertices ? shared_vertex_->buffer() : VK_NULL_HANDLE,
-                     &preuploaded_constants);
-  if (draw.pass_index == SIZE_MAX) {
-    return false;
-  }
-  const bool draw_memexport = draw.memexport;
-  const auto draw_colors = draw.colors;
-  ColorImage* const draw_depth = draw.depth;
-  pending_.emplace_back(std::move(draw));
-  if (draw_memexport) {
-    ResetCurrentRunVertexReads();
-  } else {
-    if (draw_colors != last_run_colors_ || draw_depth != last_run_depth_) {
-      ClearCurrentRunVertexReadPages();
-      last_run_colors_ = draw_colors;
-      last_run_depth_ = draw_depth;
-    }
-    if (use_shared_vertices) {
-      for (uint32_t i = 0; i < shared_vertex_read_count; ++i) {
-        MarkCurrentRunVertexRead(shared_vertex_reads[i].first, shared_vertex_reads[i].second);
-      }
-    }
-  }
-  // The draw, including its texture uploads, will be recorded, so update cached
-  // texture upload state before later draws in the same batch sample them.
-  for (const auto& texture : input.textures) {
-    if (texture.upload_cached && texture.cached_texture) {
-      texture.cached_texture->uploaded = true;
-      if (texture.resolved_cube_face_versions[0] != 0) {
-        texture.cached_texture->resolved_face_versions = texture.resolved_cube_face_versions;
-      }
-      if (texture.resolved_crop_version != 0) {
-        texture.cached_texture->resolved_crop_version = texture.resolved_crop_version;
-      }
-    }
-  }
-  if (memexport) {
-    // The shared vertex buffer now holds the newest data of these ranges, and
-    // anything decoded from the guest copies is stale. Unknown destinations
-    // (dynamic stream constants) conservatively invalidate every texture.
-    if (memexport_ranges.empty()) {
-      texture_cache_->InvalidateTextures(0, kPhysicalMemorySize);
-      texture_cache_->InvalidateResolvedTextures(0, kPhysicalMemorySize);
-    }
-    for (const auto& range : memexport_ranges) {
-      texture_cache_->InvalidateTextures(range.base_address_dwords << 2, range.size_bytes);
-      texture_cache_->InvalidateResolvedTextures(range.base_address_dwords << 2, range.size_bytes);
-    }
-    if (IsReadbackMemexportEnabled(false) && !memexport_ranges.empty()) {
-      const bool ok = REXCVAR_GET(readback_memexport_fast)
-                          ? ReadBackMemexportFast(memexport_ranges)
-                          : ReadBackMemexport(memexport_ranges);
-      if (!ok) {
-        return false;
-      }
-    }
-  }
 
   // D3D9 clears whole EDRAM tiles of 1x/2x depth and color targets by issuing a
-  // 4x-MSAA depth-only draw at the same tile with half the horizontal pitch.
-  // Replay it on every aliased target that already exists, and remember it so
-  // targets created later start out cleared instead of uninitialized.
+  // 4x-MSAA depth-only (or constant-color) draw at the same tile with half the
+  // horizontal pitch. Defer replaying onto existing aliases until they are used,
+  // and skip the dummy 4x-MSAA pass itself unless a 4x target is actually used.
   const bool aliased_4x_depth_clear =
       !use_color && use_depth && dimensions.msaa_samples == xenos::MsaaSamples::k4X && !raw_has_ps;
   const bool aliased_4x_color_depth_clear = IsAliased4xColorDepthClear(
       use_color, pixel != nullptr, !input.textures.empty(), prim_type, dimensions.msaa_samples,
-      regs.Get<reg::PA_CL_CLIP_CNTL>().clip_disable != 0, any_blend_enabled, use_depth,
-      depth_control);
+      clip_cntl.clip_disable != 0, any_blend_enabled, use_depth, depth_control);
   const uint32_t depth_tile = layout.DecodeBase(depth_info.value);
   const uint32_t pitch_tiles_4x =
       xenos::GetSurfacePitchTiles(dimensions.surface_pitch, xenos::MsaaSamples::k4X, false);
+  const bool defer_4x_depth_clear =
+      !memexport && input.textures.empty() && rectangle && clip_cntl.clip_disable != 0 &&
+      aliased_4x_depth_clear && pitch_tiles_4x != 0 &&
+      (!depth_control.z_enable || depth_control.zfunc == xenos::CompareFunction::kAlways) &&
+      (!depth_control.stencil_enable ||
+       depth_control.stencilfunc == xenos::CompareFunction::kAlways);
+  const bool defer_4x_color_depth_clear =
+      !memexport && aliased_4x_color_depth_clear && (!use_depth || pitch_tiles_4x != 0) &&
+      all_rt_pitch_valid;
+  const bool skip_4x_draw = defer_4x_depth_clear || defer_4x_color_depth_clear;
+
+  if (!skip_4x_draw) {
+    QueuedDraw draw{};
+    for (uint32_t i = 0; i < input.color_count; ++i) {
+      if (!bound_rt[i]) {
+        continue;
+      }
+      ColorImage* color_target =
+          FindTargetRaw(bound_rt_tile[i], dimensions.surface_pitch, dimensions.msaa_samples,
+                        bound_rt_format[i], VK_IMAGE_ASPECT_COLOR_BIT, bound_rt_64bpp[i],
+                        used_height, draw_scaled);
+      if (!color_target) {
+        return false;
+      }
+      if (std::find(draw.colors.begin(), draw.colors.begin() + i, color_target) !=
+          draw.colors.begin() + i) {
+        continue;
+      }
+      draw.colors[i] = color_target;
+    }
+    draw.color_count = input.color_count;
+    draw.memexport = memexport;
+    if (use_depth) {
+      ColorImage* depth_target =
+          FindTargetRaw(depth_tile, dimensions.surface_pitch, dimensions.msaa_samples,
+                        input.depth_format, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+                        false, used_height, draw_scaled);
+      if (!depth_target) {
+        return false;
+      }
+      draw.depth = depth_target;
+    }
+    PreuploadedConstants preuploaded_constants{};
+    if (!PreparePreuploadedConstants(input, vs, ps, use_shared_vertices, preuploaded_constants)) {
+      return false;
+    }
+    draw.pass_index =
+        AddPendingPass(input, index_binding, inline_indices, vertex, pixel,
+                       use_shared_vertices ? shared_vertex_->buffer() : VK_NULL_HANDLE,
+                       &preuploaded_constants);
+    if (draw.pass_index == SIZE_MAX) {
+      return false;
+    }
+    const bool draw_memexport = draw.memexport;
+    const auto draw_colors = draw.colors;
+    ColorImage* const draw_depth = draw.depth;
+    pending_.emplace_back(std::move(draw));
+    if (draw_memexport) {
+      ResetCurrentRunVertexReads();
+    } else {
+      if (draw_colors != last_run_colors_ || draw_depth != last_run_depth_) {
+        ClearCurrentRunVertexReadPages();
+        last_run_colors_ = draw_colors;
+        last_run_depth_ = draw_depth;
+      }
+      if (use_shared_vertices) {
+        for (uint32_t i = 0; i < shared_vertex_read_count; ++i) {
+          MarkCurrentRunVertexRead(shared_vertex_reads[i].first, shared_vertex_reads[i].second);
+        }
+      }
+    }
+    // The draw, including its texture uploads, will be recorded, so update cached
+    // texture upload state before later draws in the same batch sample them.
+    for (const auto& texture : input.textures) {
+      if (texture.upload_cached && texture.cached_texture) {
+        texture.cached_texture->uploaded = true;
+        if (texture.resolved_cube_face_versions[0] != 0) {
+          texture.cached_texture->resolved_face_versions = texture.resolved_cube_face_versions;
+        }
+        if (texture.resolved_crop_version != 0) {
+          texture.cached_texture->resolved_crop_version = texture.resolved_crop_version;
+        }
+      }
+    }
+    if (memexport) {
+      // The shared vertex buffer now holds the newest data of these ranges, and
+      // anything decoded from the guest copies is stale. Unknown destinations
+      // (dynamic stream constants) conservatively invalidate every texture.
+      if (memexport_ranges.empty()) {
+        texture_cache_->InvalidateTextures(0, kPhysicalMemorySize);
+        texture_cache_->InvalidateResolvedTextures(0, kPhysicalMemorySize);
+      }
+      for (const auto& range : memexport_ranges) {
+        texture_cache_->InvalidateTextures(range.base_address_dwords << 2, range.size_bytes);
+        texture_cache_->InvalidateResolvedTextures(range.base_address_dwords << 2,
+                                                   range.size_bytes);
+      }
+      if (IsReadbackMemexportEnabled(false) && !memexport_ranges.empty()) {
+        const bool ok = REXCVAR_GET(readback_memexport_fast)
+                            ? ReadBackMemexportFast(memexport_ranges)
+                            : ReadBackMemexport(memexport_ranges);
+        if (!ok) {
+          return false;
+        }
+      }
+    }
+  }
+
+  if (skip_4x_draw) {
+    // The skipped 4x pass would have claimed its tiles. They now hold the clear, so no older
+    // contents of another target there may be copied over the replayed clear later.
+    const uint32_t edram_tile_count = layout.tile_count;
+    for (uint32_t i = 0; i < input.color_count; ++i) {
+      if (bound_rt[i]) {
+        target_cache_->ReleaseTiles(bound_rt_tile[i], dimensions.surface_pitch,
+                                    dimensions.msaa_samples, bound_rt_64bpp[i], used_height,
+                                    edram_tile_count, draw_scaled);
+      }
+    }
+    if (use_depth) {
+      target_cache_->ReleaseTiles(depth_tile, dimensions.surface_pitch, dimensions.msaa_samples,
+                                  false, used_height, edram_tile_count, draw_scaled);
+    }
+  }
+
   auto fill_clear_indices = [&](std::vector<uint32_t>& out) {
     if (!inline_indices.empty()) {
       out.assign(inline_indices.begin(), inline_indices.end());
@@ -1886,37 +1942,19 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
     }
   };
   if (aliased_4x_depth_clear && pitch_tiles_4x) {
-    PendingFastClear clear;
-    clear.input = input;
-    fill_clear_indices(clear.indices);
-    clear.vertex = &vertex;
-    clear.depth_format = depth_info.depth_format;
-    clear.color_clear_capable =
+    auto clear = std::make_shared<PendingFastClear>();
+    clear->input = input;
+    fill_clear_indices(clear->indices);
+    clear->vertex = &vertex;
+    clear->depth_format = depth_info.depth_format;
+    clear->color_clear_capable =
         IsEdramDepthClearToColor(depth_info.depth_format, depth_control, front.stencilwritemask);
-    clear.clear_stencil =
+    clear->clear_stencil =
         depth_control.stencilzpass == xenos::StencilOp::kReplace ? front.stencilref : 0u;
-    clear.resolution_scaled = draw_scaled;
-    const auto aliases = target_cache_->CollectAliases([&](uint32_t tile, uint32_t pitch,
-                                             xenos::MsaaSamples samples, VkFormat,
-                                             const ColorImage& img) {
-      if (tile != depth_tile ||
-          xenos::GetSurfacePitchTiles(pitch, samples, false) != pitch_tiles_4x) {
-        return false;
-      }
-      const bool depth_target =
-          (img.aspects() & VK_IMAGE_ASPECT_DEPTH_BIT) != 0 && img.format() == input.depth_format;
-      const bool color_target = (img.aspects() & VK_IMAGE_ASPECT_COLOR_BIT) != 0 &&
-                                clear.color_clear_capable &&
-                                GetEdramClearColorFormatMode(img.format()).has_value();
-      return depth_target || color_target;
-    });
-    for (const auto& [image, samples, alias_scaled] : aliases) {
-      target_cache_->ReplayAliasedFastClear(clear, image, samples, alias_scaled);
-    }
-    target_cache_->pending_fast_clears().insert_or_assign({depth_tile, pitch_tiles_4x}, std::move(clear));
-    if (clear.color_clear_capable) {
-      target_cache_->ErasePendingColorFastClears(depth_tile, pitch_tiles_4x);
-    }
+    clear->resolution_scaled = draw_scaled;
+    clear->apply_to_4x = skip_4x_draw;
+    target_cache_->DeferAliasedFastClear(depth_tile, pitch_tiles_4x, std::move(clear),
+                                         skip_4x_draw);
   } else if (aliased_4x_color_depth_clear) {
     if (use_depth && pitch_tiles_4x) {
       const Shader::Translation* depth_vs = &vertex;
@@ -1931,31 +1969,22 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
           depth_vs = candidate_depth_vs;
         }
       }
-      PendingFastClear clear;
-      clear.input = input;
-      clear.input.color_count = 0;
-      clear.input.color_formats.fill(VK_FORMAT_UNDEFINED);
-      clear.input.blend = {};
-      clear.input.float_constants[1].clear();
-      clear.input.system.flags &= ~(uint32_t(0xF) << Translator::kSysFlag_ConvertColor0ToGamma_Shift);
-      fill_clear_indices(clear.indices);
-      clear.vertex = depth_vs;
-      clear.depth_format = depth_info.depth_format;
-      clear.color_clear_capable = false;
-      clear.clear_stencil = 0;
-      clear.resolution_scaled = draw_scaled;
-      const auto depth_aliases = target_cache_->CollectAliases([&](uint32_t tile, uint32_t pitch,
-                                                     xenos::MsaaSamples samples, VkFormat,
-                                                     const ColorImage& img) {
-        return tile == depth_tile &&
-               xenos::GetSurfacePitchTiles(pitch, samples, false) == pitch_tiles_4x &&
-               (img.aspects() & VK_IMAGE_ASPECT_DEPTH_BIT) != 0 &&
-               img.format() == input.depth_format;
-      });
-      for (const auto& [image, samples, alias_scaled] : depth_aliases) {
-        target_cache_->ReplayAliasedFastClear(clear, image, samples, alias_scaled);
-      }
-      target_cache_->pending_fast_clears().insert_or_assign({depth_tile, pitch_tiles_4x}, std::move(clear));
+      auto clear = std::make_shared<PendingFastClear>();
+      clear->input = input;
+      clear->input.color_count = 0;
+      clear->input.color_formats.fill(VK_FORMAT_UNDEFINED);
+      clear->input.blend = {};
+      clear->input.float_constants[1].clear();
+      clear->input.system.flags &= ~(uint32_t(0xF) << Translator::kSysFlag_ConvertColor0ToGamma_Shift);
+      fill_clear_indices(clear->indices);
+      clear->vertex = depth_vs;
+      clear->depth_format = depth_info.depth_format;
+      clear->color_clear_capable = false;
+      clear->clear_stencil = 0;
+      clear->resolution_scaled = draw_scaled;
+      clear->apply_to_4x = skip_4x_draw;
+      target_cache_->DeferAliasedFastClear(depth_tile, pitch_tiles_4x, std::move(clear),
+                                           skip_4x_draw);
     }
     for (uint32_t i = 0; i < xenos::kMaxColorRenderTargets; ++i) {
       if (!bound_rt[i]) {
@@ -1963,27 +1992,27 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
       }
       const uint32_t rt_tile = bound_rt_tile[i];
       const bool rt_is_64bpp = bound_rt_64bpp[i];
-      const VkFormat rt_format = input.color_formats[i];
+      const VkFormat rt_format = bound_rt_format[i];
       const uint32_t rt_pitch_tiles_4x =
           xenos::GetSurfacePitchTiles(dimensions.surface_pitch, xenos::MsaaSamples::k4X, rt_is_64bpp);
       if (!rt_pitch_tiles_4x) {
         continue;
       }
-      PendingColorFastClear color_clear;
-      color_clear.input = input;
-      color_clear.input.depth_format = VK_FORMAT_UNDEFINED;
-      color_clear.input.depth_stencil = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
-      color_clear.input.color_count = i + 1;
+      auto color_clear = std::make_shared<PendingColorFastClear>();
+      color_clear->input = input;
+      color_clear->input.depth_format = VK_FORMAT_UNDEFINED;
+      color_clear->input.depth_stencil = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+      color_clear->input.color_count = i + 1;
       for (uint32_t j = 0; j < xenos::kMaxColorRenderTargets; ++j) {
         if (j != i) {
-          color_clear.input.color_formats[j] = VK_FORMAT_UNDEFINED;
-          color_clear.input.blend[j] = {};
+          color_clear->input.color_formats[j] = VK_FORMAT_UNDEFINED;
+          color_clear->input.blend[j] = {};
         }
       }
-      fill_clear_indices(color_clear.indices);
-      color_clear.vertex = &vertex;
-      color_clear.pixel = pixel;
-      color_clear.pixel_scaled = pixel;
+      fill_clear_indices(color_clear->indices);
+      color_clear->vertex = &vertex;
+      color_clear->pixel = pixel;
+      color_clear->pixel_scaled = pixel;
       if (!draw_scaled && (draw_resolution_scale_x_ > 1 || draw_resolution_scale_y_ > 1) && ps) {
         Translator::Modification scaled_ps_mod(translator_->GetDefaultPixelShaderModification(
             ps->GetDynamicAddressableRegisterCount(program.ps_num_reg)));
@@ -2007,29 +2036,14 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
             (candidate_ps->is_translated() ||
              translator_->TranslateAnalyzedShader(*candidate_ps)) &&
             candidate_ps->is_valid()) {
-          color_clear.pixel_scaled = candidate_ps;
+          color_clear->pixel_scaled = candidate_ps;
         }
       }
-      color_clear.rt_index = i;
-      color_clear.resolution_scaled = draw_scaled;
-      const auto color_aliases = target_cache_->CollectAliases([&](uint32_t tile, uint32_t pitch,
-                                                     xenos::MsaaSamples samples, VkFormat fmt,
-                                                     const ColorImage& img) {
-        return tile == rt_tile && fmt == rt_format &&
-               (img.aspects() & VK_IMAGE_ASPECT_COLOR_BIT) != 0 &&
-               xenos::GetSurfacePitchTiles(pitch, samples, rt_is_64bpp) == rt_pitch_tiles_4x;
-      });
-      for (const auto& [image, samples, alias_scaled] : color_aliases) {
-        target_cache_->ReplayAliasedColorFastClear(color_clear, image, samples, alias_scaled);
-      }
-      target_cache_->pending_color_fast_clears().insert_or_assign({rt_tile, rt_pitch_tiles_4x, rt_format},
-                                                  std::move(color_clear));
-      if (!rt_is_64bpp) {
-        if (auto fc = target_cache_->pending_fast_clears().find({rt_tile, rt_pitch_tiles_4x});
-            fc != target_cache_->pending_fast_clears().end()) {
-          fc->second.color_clear_capable = false;
-        }
-      }
+      color_clear->rt_index = i;
+      color_clear->resolution_scaled = draw_scaled;
+      color_clear->apply_to_4x = skip_4x_draw;
+      target_cache_->DeferAliasedColorFastClear(rt_tile, rt_pitch_tiles_4x, rt_format, rt_is_64bpp,
+                                                std::move(color_clear), skip_4x_draw);
     }
   } else if (!aliased_4x_depth_clear && !aliased_4x_color_depth_clear) {
     // Any ordinary draw at a tile consumes its pending fast clear.
@@ -3138,9 +3152,10 @@ bool NativeCommandProcessor::RecordDraws(std::span<const FrameCommand> commands,
   };
   for (const auto& command : commands) {
     const auto& pass = pending_passes_[std::get<QueuedDraw>(command).pass_index];
-    const auto& scissor = pass.scissor();
-    covered.width = std::max(covered.width, scissor.offset[0] + scissor.extent[0]);
-    covered.height = std::max(covered.height, scissor.offset[1] + scissor.extent[1]);
+    const VkExtent2D bounds = ComputeClippedDrawBounds(pass.scissor(), pass.viewport(),
+                                                       pass.clip_disable(), pass.is_point());
+    covered.width = std::max(covered.width, bounds.width);
+    covered.height = std::max(covered.height, bounds.height);
     const uint32_t first_op = pass.first_texture_op();
     const uint32_t end_op = first_op + pass.texture_op_count();
     for (uint32_t op_idx = first_op; op_idx < end_op; ++op_idx) {
@@ -3217,6 +3232,40 @@ bool NativeCommandProcessor::RecordDraws(std::span<const FrameCommand> commands,
       vk.vkCmdPipelineBarrier(command_buffer_, res_src_stages, kAllShaderReadStages, 0, 0, nullptr,
                               0, nullptr, res_count, res_barriers);
     }
+  }
+  {
+    // The render area is limited to the smallest attachment (a 64bpp color target is half as
+    // tall as 32bpp depth at the same pitch). A larger attachment that holds nothing yet would
+    // leave UNDEFINED with only that part written, so it is cleared to its own extent first.
+    VkExtent2D smallest{UINT32_MAX, UINT32_MAX};
+    auto take_extent = [&](ColorImage* image) {
+      if (image) {
+        smallest.width = std::min(smallest.width, image->extent().width);
+        smallest.height = std::min(smallest.height, image->extent().height);
+      }
+    };
+    for (uint32_t i = 0; i < draw.color_count; ++i) {
+      take_extent(draw.colors[i]);
+    }
+    take_extent(draw.depth);
+    auto clear_if_larger = [&](ColorImage* image, bool depth) {
+      if (!image || image->initialized() || deferred_clears_.contains(image)) {
+        return;
+      }
+      const VkExtent2D ext = image->extent();
+      if (ext.width <= smallest.width && ext.height <= smallest.height) {
+        return;
+      }
+      if (depth) {
+        ExecuteDepthClear(image, {{0, 0}, ext}, {0.0f, 0});
+      } else {
+        ExecuteColorClear(image, {{0, 0}, ext}, VkClearColorValue{});
+      }
+    };
+    for (uint32_t i = 0; i < draw.color_count; ++i) {
+      clear_if_larger(draw.colors[i], false);
+    }
+    clear_if_larger(draw.depth, true);
   }
   VkExtent2D attachment_extent{UINT32_MAX, UINT32_MAX};
   std::array<VkRect2D, xenos::kMaxColorRenderTargets + 1> clear_areas{};
@@ -3350,9 +3399,11 @@ bool NativeCommandProcessor::RecordDraws(std::span<const FrameCommand> commands,
   } else if (any_needs_full_clear) {
     rendering.renderArea = {{0, 0}, attachment_extent};
   } else {
+    // At least 1x1: an empty render area is invalid, and IssueDraw already dropped draws that
+    // cover nothing.
     rendering.renderArea = {{0, 0},
-                            {std::min(covered.width, attachment_extent.width),
-                             std::min(covered.height, attachment_extent.height)}};
+                            {std::max(1u, std::min(covered.width, attachment_extent.width)),
+                             std::max(1u, std::min(covered.height, attachment_extent.height))}};
   }
   const size_t dead_scan_start = fold_inline ? next_command_index + 1 : next_command_index;
   for (uint32_t i = 0; i < draw.color_count; ++i) {
@@ -3921,9 +3972,11 @@ size_t NativeCommandProcessor::RecordPending() {
   }
   BuildPendingImageEvents();
   size_t drawn = 0;
+  RecentResolves<QueuedResolve> recent_resolves;
   for (size_t first = 0; first < pending_.size();) {
     const auto& command = pending_[first];
     if (const auto* draw = std::get_if<QueuedDraw>(&command)) {
+      recent_resolves.Reset();
       size_t end = first + 1;
       size_t last_draw_end = first + 1;
       bool has_interleaved_upload = false;
@@ -3998,13 +4051,19 @@ size_t NativeCommandProcessor::RecordPending() {
       first = end;
     } else {
       if (const auto* resolve = std::get_if<QueuedResolve>(&command)) {
-        RecordResolve(*resolve);
-      } else if (const auto* transfer = std::get_if<QueuedTileTransfer>(&command)) {
-        RecordTileTransfer(*transfer);
-      } else if (const auto* memexport_copy = std::get_if<QueuedMemexportCopy>(&command)) {
-        RecordMemexportCopy(*memexport_copy);
+        if (!recent_resolves.IsDuplicate(*resolve)) {
+          RecordResolve(*resolve);
+          recent_resolves.Recorded(*resolve);
+        }
       } else {
-        RecordDepthClear(std::get<QueuedDepthClear>(command));
+        recent_resolves.Reset();
+        if (const auto* transfer = std::get_if<QueuedTileTransfer>(&command)) {
+          RecordTileTransfer(*transfer);
+        } else if (const auto* memexport_copy = std::get_if<QueuedMemexportCopy>(&command)) {
+          RecordMemexportCopy(*memexport_copy);
+        } else {
+          RecordDepthClear(std::get<QueuedDepthClear>(command));
+        }
       }
       ++first;
     }

@@ -2335,4 +2335,115 @@ constexpr bool CanFoldDeferredClears(std::span<const VkRect2D> clear_areas, VkEx
   return true;
 }
 
+constexpr VkExtent2D ComputeClippedDrawBounds(const draw_util::Scissor& scissor,
+                                              const draw_util::ViewportInfo& viewport,
+                                              bool clip_disable, bool is_point) {
+  uint32_t right = scissor.offset[0] + scissor.extent[0];
+  uint32_t bottom = scissor.offset[1] + scissor.extent[1];
+  if (!clip_disable && !is_point) {
+    right = std::min(right, viewport.xy_offset[0] + viewport.xy_extent[0]);
+    bottom = std::min(bottom, viewport.xy_offset[1] + viewport.xy_extent[1]);
+  }
+  return {right, bottom};
+}
+
+// Whether a newer depth fast clear with the same geometry writes every depth and stencil value
+// the older one wrote, so the older one can be dropped. Both faces count: the clear geometry
+// can be drawn back-facing.
+constexpr bool DoesDepthFastClearCover(const VkPipelineDepthStencilStateCreateInfo& newer,
+                                       const VkPipelineDepthStencilStateCreateInfo& older) {
+  // Fragments failing the newer stencil test write neither depth nor stencil.
+  const bool newer_stencil_passes =
+      !newer.stencilTestEnable || (newer.front.compareOp == VK_COMPARE_OP_ALWAYS &&
+                                   newer.back.compareOp == VK_COMPARE_OP_ALWAYS);
+  // Fragments failing the newer depth test do not get the stencil pass operation.
+  const bool newer_depth_passes =
+      !newer.depthTestEnable || newer.depthCompareOp == VK_COMPARE_OP_ALWAYS;
+  if (older.depthWriteEnable) {
+    if (!newer.depthWriteEnable || !newer.depthTestEnable ||
+        newer.depthCompareOp != VK_COMPARE_OP_ALWAYS || !newer_stencil_passes) {
+      return false;
+    }
+  }
+  const auto stencil_face_covers = [&](const VkStencilOpState& newer_face,
+                                       const VkStencilOpState& older_face) {
+    return older_face.writeMask == 0 ||
+           ((newer_face.writeMask & older_face.writeMask) == older_face.writeMask &&
+            (newer_face.passOp == VK_STENCIL_OP_REPLACE ||
+             newer_face.passOp == VK_STENCIL_OP_ZERO));
+  };
+  if (older.stencilTestEnable && (older.front.writeMask != 0 || older.back.writeMask != 0)) {
+    if (!newer.stencilTestEnable || !newer_stencil_passes || !newer_depth_passes ||
+        !stencil_face_covers(newer.front, older.front) ||
+        !stencil_face_covers(newer.back, older.back)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+constexpr bool DoesColorFastClearCover(bool newer_blend_enable, uint32_t newer_write_mask,
+                                       uint32_t older_write_mask) {
+  return !newer_blend_enable && (newer_write_mask & older_write_mask) == older_write_mask;
+}
+
+constexpr bool DoesFastClearGeometryCover(const draw_util::ViewportInfo& newer_vp,
+                                          const draw_util::Scissor& newer_sc,
+                                          const draw_util::ViewportInfo& older_vp,
+                                          const draw_util::Scissor& older_sc) {
+  if (newer_vp.xy_offset[0] != older_vp.xy_offset[0] ||
+      newer_vp.xy_offset[1] != older_vp.xy_offset[1] ||
+      newer_vp.xy_extent[0] != older_vp.xy_extent[0] ||
+      newer_vp.xy_extent[1] != older_vp.xy_extent[1]) {
+    return false;
+  }
+  return RectCoversRect(
+      {{int32_t(newer_sc.offset[0]), int32_t(newer_sc.offset[1])},
+       {newer_sc.extent[0], newer_sc.extent[1]}},
+      {{int32_t(older_sc.offset[0]), int32_t(older_sc.offset[1])},
+       {older_sc.extent[0], older_sc.extent[1]}});
+}
+
+// Resolves recorded since the last draw, tile transfer, clear or memexport copy. A resolve equal
+// to one of them copies the same unchanged pixels again and can be skipped. Resolve is
+// NativeCommandProcessor::QueuedResolve (a template so the rule can be unit tested).
+template <typename Resolve>
+class RecentResolves {
+ public:
+  static bool Same(const Resolve& a, const Resolve& b) {
+    return a.source.get() == b.source.get() && a.destination.get() == b.destination.get() &&
+           a.source_offset.x == b.source_offset.x && a.source_offset.y == b.source_offset.y &&
+           a.destination_offset.x == b.destination_offset.x &&
+           a.destination_offset.y == b.destination_offset.y &&
+           a.extent.width == b.extent.width && a.extent.height == b.extent.height &&
+           (a.depth_descriptor != SIZE_MAX) == (b.depth_descriptor != SIZE_MAX) &&
+           a.depth_sample == b.depth_sample && a.depth_scale == b.depth_scale &&
+           (a.color_descriptor != SIZE_MAX) == (b.color_descriptor != SIZE_MAX) &&
+           a.color_sample == b.color_sample && a.format_convert == b.format_convert &&
+           a.exp_bias_scale == b.exp_bias_scale && a.destination_layer == b.destination_layer;
+  }
+  // A resolve that also clears the source changes what a repeat would copy.
+  bool IsDuplicate(const Resolve& resolve) const {
+    return !resolve.clear_color &&
+           std::ranges::any_of(recent_, [&](const Resolve* prev) { return Same(*prev, resolve); });
+  }
+  void Recorded(const Resolve& resolve) {
+    if (resolve.clear_color) {
+      recent_.clear();
+      return;
+    }
+    // Its destination changed: earlier resolves reading or writing it are no longer repeats.
+    const auto* destination = resolve.destination.get();
+    std::erase_if(recent_, [destination](const Resolve* prev) {
+      return prev->source.get() == destination || prev->destination.get() == destination;
+    });
+    recent_.push_back(&resolve);
+  }
+  void Reset() { recent_.clear(); }
+  size_t size() const { return recent_.size(); }
+
+ private:
+  std::vector<const Resolve*> recent_;
+};
+
 }  // namespace rex::graphics::native

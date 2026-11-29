@@ -31,6 +31,7 @@ class NativeTargetCache {
     bool color_clear_capable = false;
     uint32_t clear_stencil = 0;
     bool resolution_scaled = false;
+    bool apply_to_4x = false;
   };
   struct PendingColorFastClear {
     DrawInput input;
@@ -40,6 +41,7 @@ class NativeTargetCache {
     const Shader::Translation* pixel_scaled = nullptr;
     uint32_t rt_index = 0;
     bool resolution_scaled = false;
+    bool apply_to_4x = false;
   };
   // Queues a replayed clear draw on `image`: color attachment `rt_index` of a
   // color image, or the depth attachment of a depth image.
@@ -112,29 +114,21 @@ class NativeTargetCache {
                                    const std::shared_ptr<ColorImage>& image,
                                    xenos::MsaaSamples samples, bool target_scaled);
   void ErasePendingColorFastClears(uint32_t tile, uint32_t pitch_tiles);
-  // The 1x/2x targets matching predicate(tile, pitch, samples, format, image),
-  // marked used; collected first so replaying never mutates targets_ while
-  // iterating it.
-  template <typename Predicate>
-  std::vector<std::tuple<std::shared_ptr<ColorImage>, xenos::MsaaSamples, bool>> CollectAliases(
-      Predicate&& predicate) {
-    std::vector<std::tuple<std::shared_ptr<ColorImage>, xenos::MsaaSamples, bool>> aliases;
-    for (auto& [target_key, entry] : targets_) {
-      if (target_key.samples >= xenos::MsaaSamples::k4X ||
-          !predicate(target_key.tile, target_key.pitch, target_key.samples, target_key.format,
-                     *entry.image)) {
-        continue;
-      }
-      entry.last_use_submission = clock_.next;
-      aliases.emplace_back(entry.image, target_key.samples, target_key.resolution_scaled);
-    }
-    return aliases;
-  }
+  // Marks the tiles a draw at (tile, pitch, samples) would claim as owned by no target, for a
+  // skipped clear pass: later claims then copy nothing older over them.
+  void ReleaseTiles(uint32_t tile, uint32_t pitch, xenos::MsaaSamples samples, bool is_64bpp,
+                    uint32_t used_height, uint32_t edram_tile_count, bool resolution_scaled);
+  void DeferAliasedFastClear(uint32_t tile, uint32_t pitch_tiles_4x,
+                             std::shared_ptr<const PendingFastClear> clear, bool include_4x);
+  void DeferAliasedColorFastClear(uint32_t tile, uint32_t pitch_tiles_4x, VkFormat format,
+                                  bool is_64bpp, std::shared_ptr<const PendingColorFastClear> clear,
+                                  bool include_4x);
 
-  std::map<std::pair<uint32_t, uint32_t>, PendingFastClear>& pending_fast_clears() {
+  std::map<std::pair<uint32_t, uint32_t>, std::shared_ptr<const PendingFastClear>>&
+  pending_fast_clears() {
     return pending_fast_clears_;
   }
-  std::map<std::tuple<uint32_t, uint32_t, VkFormat>, PendingColorFastClear>&
+  std::map<std::tuple<uint32_t, uint32_t, VkFormat>, std::shared_ptr<const PendingColorFastClear>>&
   pending_color_fast_clears() {
     return pending_color_fast_clears_;
   }
@@ -152,12 +146,28 @@ class NativeTargetCache {
  private:
   static constexpr size_t kMaxTargets = 64;
 
+  struct DeferredTargetClear {
+    std::shared_ptr<const PendingFastClear> depth_clear;
+    std::shared_ptr<const PendingColorFastClear> color_clear;
+  };
   struct CachedTarget : CachedImage {
+    TargetKey key{};
     uint64_t owner_id = 0;
     // The tiles up to claimed_end were owned by this target at claimed_epoch.
     uint64_t claimed_epoch = 0;
     uint32_t claimed_end = 0;
+    uint64_t clear_ownership_epoch = 0;
+    std::vector<DeferredTargetClear> deferred_clears;
   };
+  void AttachDeferredClear(CachedTarget& entry, DeferredTargetClear op);
+  void FlushDeferredClears(CachedTarget& target);
+  void PrepareExistingTarget(CachedTarget& target, uint32_t tile, uint32_t pitch,
+                             xenos::MsaaSamples samples, VkFormat format, bool is_64bpp,
+                             uint32_t used_height, uint32_t edram_tile_count, bool scaled);
+  // One past the last EDRAM tile a draw `used_height` guest rows tall claims; `tile` if none.
+  uint32_t GetClaimEnd(uint32_t tile, uint32_t pitch, xenos::MsaaSamples samples, bool is_64bpp,
+                       uint32_t used_height, uint32_t edram_tile_count,
+                       bool resolution_scaled) const;
   void ClaimTiles(CachedTarget& target, uint32_t tile, uint32_t pitch, xenos::MsaaSamples samples,
                   VkFormat format, bool is_64bpp, uint32_t used_height,
                   uint32_t edram_tile_count, bool resolution_scaled);
@@ -183,7 +193,7 @@ class NativeTargetCache {
   QueueDraw queue_draw_;
   QueueTransfer queue_transfer_;
   std::unordered_map<TargetKey, CachedTarget, TargetKeyHash> targets_;
-  std::unordered_map<uint64_t, std::shared_ptr<ColorImage>> owners_;
+  std::unordered_map<uint64_t, CachedTarget*> owners_;
   std::vector<TileRun> tile_runs_;
   uint64_t next_owner_id_ = 1;
   static constexpr size_t kFastTargetCacheSize = 32;
@@ -197,8 +207,9 @@ class NativeTargetCache {
   // Advances whenever a tile changes owner, so targets whose tiles are all
   // still their own skip the ownership scan.
   uint64_t ownership_epoch_ = 1;
-  std::map<std::pair<uint32_t, uint32_t>, PendingFastClear> pending_fast_clears_;
-  std::map<std::tuple<uint32_t, uint32_t, VkFormat>, PendingColorFastClear>
+  std::map<std::pair<uint32_t, uint32_t>, std::shared_ptr<const PendingFastClear>>
+      pending_fast_clears_;
+  std::map<std::tuple<uint32_t, uint32_t, VkFormat>, std::shared_ptr<const PendingColorFastClear>>
       pending_color_fast_clears_;
   KeepAliveImageFn keep_alive_;
   const DrawBindingsViewPurger* view_purger_ = nullptr;
