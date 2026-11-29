@@ -389,6 +389,7 @@ bool NativeCommandProcessor::SetupContext() {
   texture_cache_->set_keep_alive_image(
       [this](const std::shared_ptr<ColorImage>& img) { KeepAliveImage(img); });
   shader_pages_.assign((kSharedVertexPageCount + 63) / 64, 0);
+  shader_volatile_pages_.assign((kSharedVertexPageCount + 63) / 64, 0);
   watched_pages_.assign((kSharedVertexPageCount + 63) / 64, 0);
   current_run_vertex_read_pages_.assign((kSharedVertexPageCount + 63) / 64, 0);
   if (!texture_cache_->Initialize(shared_vertex_ != nullptr)) {
@@ -764,6 +765,12 @@ Shader* NativeCommandProcessor::LoadShader(xenos::ShaderType shader_type,
       }
     }
   }
+  if (cacheable_addr && !shader_volatile_pages_.empty()) {
+    const auto [first_page, page_count] = GetPhysicalPageRange(resolved_guest_addr, byte_count);
+    if (HasAnyPageBitSet(shader_volatile_pages_, first_page, page_count)) {
+      cacheable_addr = false;
+    }
+  }
   const uint64_t addr_key = (uint64_t(resolved_guest_addr) << 32) | dword_count;
   auto register_cached_shader = [&](SpirvShader* shader_ptr) {
     const auto [first_page, page_count] = GetPhysicalPageRange(resolved_guest_addr, byte_count);
@@ -897,6 +904,9 @@ void NativeCommandProcessor::DrainMemoryInvalidations() {
                 shader_addr_cache_.erase(key);
                 ++fast_shader_epoch_;
                 const auto [s_first_page, s_page_count] = GetPhysicalPageRange(s_addr, s_len);
+                if (!shader_volatile_pages_.empty()) {
+                  SetPageRangeBits(shader_volatile_pages_, s_first_page, s_page_count);
+                }
                 if (s_page_count) {
                   const size_t sb_first = s_first_page >> 6;
                   const size_t sb_last = std::min((s_first_page + s_page_count - 1) >> 6,
@@ -4286,6 +4296,9 @@ void NativeCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t width,
   const bool fresh = ready && presented_ && presented_->TakeResolvedOutput();
   if (index_cache_ && (guest_frame_count() % 60) == 0) {
     index_cache_->ClearRecentInvalidations();
+  }
+  if (guest_frame_count() % kShaderVolatileFrames == 0) {
+    std::fill(shader_volatile_pages_.begin(), shader_volatile_pages_.end(), 0);
   }
   if (guest_frame_count() > 0 && (guest_frame_count() % 300) == 0) {
     REXGPU_DEBUG(

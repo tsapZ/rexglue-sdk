@@ -314,6 +314,12 @@ class NativeCommandProcessor : public CommandProcessor {
   uint64_t stat_watch_arms_ = 0;
   uint64_t stat_watch_arm_pages_ = 0;
   std::vector<uint64_t> shader_pages_;
+  // Pages whose address-cached shaders were invalidated by guest writes (microcode next to data the
+  // game rewrites, such as command buffers). Shaders there are looked up by microcode hash and not
+  // watched: re-arming a watch every frame costs a protection change and a TLB shootdown on every
+  // core. Cleared every kShaderVolatileFrames frames.
+  std::vector<uint64_t> shader_volatile_pages_;
+  static constexpr uint32_t kShaderVolatileFrames = 1800;
   static constexpr size_t kShaderBucketCount = (kSharedVertexPageCount + 63) / 64;
   std::array<std::vector<uint64_t>, kShaderBucketCount> shader_buckets_;
   std::vector<uint64_t> watched_pages_;
