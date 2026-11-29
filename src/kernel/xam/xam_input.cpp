@@ -134,25 +134,9 @@ u32 XamInputSetState_entry(u32 user_index, u32 unk, ppc_ptr_t<X_INPUT_VIBRATION>
   return is->SetState(actual_user_index, vibration);
 }
 
-// A keystroke from any player's controllers (XUSER_INDEX_ANY / XINPUT_FLAG_ANY_USER), as the console gives it: the
-// players in turn, starting after the one that gave the last keystroke so a busy pad doesn't hide another; the
-// keystroke's user_index says whose it is (InputSystem::GetKeystroke sets it). It read player 1's only, so a game
-// waiting for any pad's A (Spyro's Adventure's "press A to join" for player 2) never saw anyone else.
-static X_RESULT GetKeystrokeAnyUser(rex::input::InputSystem* is, uint32_t flags, X_INPUT_KEYSTROKE* keystroke) {
-  static std::atomic<uint32_t> next_user{0};
-  const uint32_t first = next_user.load(std::memory_order_relaxed);
-  bool any_connected = false;
-  for (uint32_t i = 0; i < rex::input::kMaxGuestUsers; ++i) {
-    const uint32_t user = (first + i) % rex::input::kMaxGuestUsers;
-    const X_RESULT result = is->GetKeystroke(user, flags, keystroke);
-    if (result == X_ERROR_SUCCESS) {
-      next_user.store((user + 1) % rex::input::kMaxGuestUsers, std::memory_order_relaxed);
-      return result;
-    }
-    if (result != X_ERROR_DEVICE_NOT_CONNECTED) any_connected = true;
-  }
-  return any_connected ? X_ERROR_EMPTY : X_ERROR_DEVICE_NOT_CONNECTED;
-}
+// A keystroke from any player's controllers (XUSER_INDEX_ANY / XINPUT_FLAG_ANY_USER), as the console gives it,
+// with its user_index (InputSystem::GetKeystrokeAnyUser). It read player 1's only, so a game waiting for any
+// pad's A (Spyro's Adventure's "press A to join" for player 2) never saw anyone else.
 
 // https://msdn.microsoft.com/en-us/library/windows/desktop/microsoft.directx_sdk.reference.xinputgetkeystroke(v=vs.85).aspx
 u32 XamInputGetKeystroke_entry(u32 user_index, u32 flags, ppc_ptr_t<X_INPUT_KEYSTROKE> keystroke) {
@@ -171,7 +155,7 @@ u32 XamInputGetKeystroke_entry(u32 user_index, u32 flags, ppc_ptr_t<X_INPUT_KEYS
 
   auto* is = input_system();
   if ((user_index & 0xFF) == 0xFF || (flags & XINPUT_FLAG_ANY_USER)) {
-    return GetKeystrokeAnyUser(is, flags, keystroke);
+    return is->GetKeystrokeAnyUser(flags, keystroke);
   }
   return is->GetKeystroke(user_index, flags, keystroke);
 }
@@ -191,7 +175,7 @@ u32 XamInputGetKeystrokeEx_entry(mapped_u32 user_index_ptr, u32 flags,
   uint32_t user_index = *user_index_ptr;
   auto* is = input_system();
   auto result = ((user_index & 0xFF) == 0xFF || (flags & XINPUT_FLAG_ANY_USER))
-                    ? GetKeystrokeAnyUser(is, flags, keystroke)
+                    ? is->GetKeystrokeAnyUser(flags, keystroke)
                     : is->GetKeystroke(user_index, flags, keystroke);
   if (XSUCCEEDED(result)) {
     *user_index_ptr = keystroke->user_index;

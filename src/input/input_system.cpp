@@ -321,6 +321,38 @@ X_RESULT InputSystem::GetKeystroke(uint32_t user_index, uint32_t flags,
   return any_connected ? X_ERROR_EMPTY : X_ERROR_DEVICE_NOT_CONNECTED;
 }
 
+X_RESULT InputSystem::GetKeystrokeAnyUser(uint32_t flags, X_INPUT_KEYSTROKE* out_keystroke) {
+  SCOPE_profile_cpu_f("hid");
+  if (!assignment_) {
+    return X_ERROR_DEVICE_NOT_CONNECTED;
+  }
+  RefreshDevices();
+  // From the player after the one that gave the last keystroke, so a busy pad doesn't hide another.
+  const uint32_t first = any_user_next_;
+  bool any_connected = false;
+  std::vector<DeviceId> ids;
+  for (uint32_t i = 0; i < kMaxGuestUsers; ++i) {
+    const uint32_t user = (first + i) % kMaxGuestUsers;
+    assignment_->DevicesForUser(user, ids);
+    for (DeviceId id : ids) {
+      auto* driver = DriverForDevice(id);
+      if (!driver) {
+        continue;
+      }
+      const X_RESULT result = driver->GetDeviceKeystroke(id, flags, out_keystroke);
+      if (result == X_ERROR_SUCCESS) {
+        out_keystroke->user_index = static_cast<uint8_t>(user);
+        any_user_next_ = (user + 1) % kMaxGuestUsers;
+        return result;
+      }
+      if (result != X_ERROR_DEVICE_NOT_CONNECTED) {
+        any_connected = true;
+      }
+    }
+  }
+  return any_connected ? X_ERROR_EMPTY : X_ERROR_DEVICE_NOT_CONNECTED;
+}
+
 std::unique_ptr<InputSystem> CreateDefaultInputSystem(bool tool_mode) {
   auto input = std::make_unique<InputSystem>(nullptr);
 

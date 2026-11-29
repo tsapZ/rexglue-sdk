@@ -46,6 +46,9 @@ class InputSystem : public system::IInputSystem {
   X_RESULT GetState(uint32_t user_index, X_INPUT_STATE* out_state);
   X_RESULT SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration);
   X_RESULT GetKeystroke(uint32_t user_index, uint32_t flags, X_INPUT_KEYSTROKE* out_keystroke);
+  /// A keystroke from any player's devices (XUSER_INDEX_ANY), the players in turn from the one after the last
+  /// keystroke's; its user_index says whose. One device refresh for all of them.
+  X_RESULT GetKeystrokeAnyUser(uint32_t flags, X_INPUT_KEYSTROKE* out_keystroke);
 
  private:
   /// Re-enumerates every driver and notifies the assignment when the set
@@ -65,6 +68,7 @@ class InputSystem : public system::IInputSystem {
   // does not renumber pad two.
   std::vector<DeviceInfo> devices_;
   std::vector<InputDriver*> device_owners_;
+  uint32_t any_user_next_ = 0;  // GetKeystrokeAnyUser's next first player
 };
 
 /// Create a default InputSystem with SDL + NOP drivers.
