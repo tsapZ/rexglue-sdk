@@ -710,8 +710,37 @@ void NativeTextureCache::InvalidateResolvedTextures(uint32_t start, uint32_t len
   InvalidateRanges({&range, 1}, InvalidationTarget::kResolves);
 }
 
-void NativeTextureCache::InvalidateWrittenRanges(std::span<const PhysicalRange> ranges) {
-  InvalidateRanges(ranges, InvalidationTarget::kBoth);
+void NativeTextureCache::InvalidateWrittenRanges(std::span<const PhysicalRange> ranges,
+                                                 std::span<const SequencedRange> writes) {
+  InvalidateRanges(ranges, InvalidationTarget::kTextures);
+  if (writes.empty()) {
+    return;
+  }
+  const bool check_resolves =
+      resolved_pages_.empty() ||
+      std::any_of(ranges.begin(), ranges.end(), [&](const PhysicalRange& range) {
+        const auto [first, count] = GetPhysicalPageRange(range.first, range.second);
+        return AtomicHasAnyPageBitSet(resolved_pages_, first, count);
+      });
+  if (!check_resolves) {
+    return;
+  }
+  const bool resolves_erased =
+      std::erase_if(resolved_images_, [&](const auto& entry) {
+        if (!OverlapsRangeWrittenAfter(writes, entry.second.guest_start,
+                                       entry.second.guest_length, entry.second.arm_seq)) {
+          return false;
+        }
+        if (presented_resolve_address_ == entry.first) {
+          presented_resolve_address_.reset();
+        }
+        return true;
+      }) != 0;
+  if (resolves_erased) {
+    PruneResolvedDependents();
+    RecomputeResolvedPages();
+    ++cache_epoch_;
+  }
 }
 
 void NativeTextureCache::AddTextureToBuckets(const GuestTextureKey& key,

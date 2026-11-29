@@ -371,7 +371,9 @@ class NativeCommandProcessor : public CommandProcessor {
   // Written from guest threads while the global critical region is held, so it
   // only guards the pending list - never call into memory_ or Vulkan here.
   std::mutex invalidation_mutex_;
-  std::vector<PhysicalRange> pending_invalidations_;
+  std::vector<SequencedRange> pending_invalidations_;
+  // Numbers guest writes; incremented by the write callback under the global critical region.
+  std::atomic<uint64_t> invalidation_seq_{0};
   std::atomic<bool> has_pending_invalidations_{false};
   void* memory_invalidation_handle_ = nullptr;
   void KeepAliveTexture(const std::shared_ptr<CachedTexture>& texture) {

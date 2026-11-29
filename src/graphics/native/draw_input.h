@@ -759,6 +759,24 @@ inline void CoalescePhysicalRanges(std::vector<PhysicalRange>& ranges) {
   ranges.resize(count);
 }
 
+// A guest write reported by the physical memory watch. seq numbers the writes in the order their
+// callbacks ran (under the global critical region), so they can be ordered against a resolve
+// numbered under the same lock.
+struct SequencedRange {
+  uint32_t start = 0;
+  uint32_t length = 0;
+  uint64_t seq = 0;
+};
+
+// Whether a write numbered after `after_seq` overlaps [start, start + length). Writes numbered up
+// to `after_seq` happened before the resolve that took that number and are older than its output.
+inline bool OverlapsRangeWrittenAfter(std::span<const SequencedRange> writes, uint32_t start,
+                                      uint32_t length, uint64_t after_seq) {
+  return std::any_of(writes.begin(), writes.end(), [&](const SequencedRange& write) {
+    return write.seq > after_seq && RangesOverlap(write.start, write.length, start, length);
+  });
+}
+
 // The ranges must be sorted and coalesced so their endpoints are ordered too.
 inline bool OverlapsPhysicalRanges(std::span<const PhysicalRange> ranges, uint32_t start,
                                     uint32_t length) {

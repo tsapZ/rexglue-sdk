@@ -51,6 +51,8 @@ class NativeTextureCache {
     bool resolution_scaled = true;
     bool is_depth = false;
     xenos::DepthRenderTargetFormat depth_format = xenos::DepthRenderTargetFormat::kD24S8;
+    // Writes numbered up to this happened before the resolve; only later ones invalidate it.
+    uint64_t arm_seq = 0;
   };
   static constexpr size_t kMaxResolvedImages = 256;
 
@@ -87,7 +89,10 @@ class NativeTextureCache {
   void InvalidateTextures(uint32_t start, uint32_t length);
   void InvalidateResolvedTextures(uint32_t start, uint32_t length);
   // Invalidates both caches in a single walk for sorted, coalesced write ranges.
-  void InvalidateWrittenRanges(std::span<const PhysicalRange> ranges);
+  // Guest writes: `ranges` (sorted and coalesced) invalidate decoded textures; `writes` erase
+  // the resolves they overlap that were armed before them.
+  void InvalidateWrittenRanges(std::span<const PhysicalRange> ranges,
+                               std::span<const SequencedRange> writes);
   // Drops every texture and resolve, keeping samplers.
   void InvalidateAll();
   void ClearSamplers();

@@ -2211,3 +2211,20 @@ TEST_CASE("Native resolve clear values unpack RB_DEPTH_CLEAR and RB_COLOR_CLEAR"
   CHECK(rgba16.float32[2] == 0.5f);
   CHECK(rgba16.float32[3] == 1.0f);
 }
+
+TEST_CASE("Native resolves are invalidated only by writes after they were armed",
+          "[gpu][native]") {
+  // The resolve of [0x10000, 0x12000) took sequence number 5 while publishing its pages.
+  const std::vector<native::SequencedRange> writes{
+      {0x10000, 0x1000, 3},   // An older write, queued before the resolve (or widened over it).
+      {0x20000, 0x1000, 7},   // A later write elsewhere.
+  };
+  CHECK_FALSE(native::OverlapsRangeWrittenAfter(writes, 0x10000, 0x2000, 5));
+  const std::vector<native::SequencedRange> later{{0x11800, 4, 6}};
+  CHECK(native::OverlapsRangeWrittenAfter(later, 0x10000, 0x2000, 5));
+  // Adjacent, not overlapping.
+  const std::vector<native::SequencedRange> adjacent{{0x12000, 0x1000, 9}};
+  CHECK_FALSE(native::OverlapsRangeWrittenAfter(adjacent, 0x10000, 0x2000, 5));
+  // A resolve created by another path (arm_seq 0) is invalidated by any overlapping write.
+  CHECK(native::OverlapsRangeWrittenAfter(writes, 0x10000, 0x2000, 0));
+}

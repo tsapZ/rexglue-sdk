@@ -831,13 +831,18 @@ void NativeCommandProcessor::DrainMemoryInvalidations() {
   if (!has_pending_invalidations_.load(std::memory_order_acquire)) {
     return;
   }
-  std::vector<PhysicalRange> invalidations;
+  std::vector<SequencedRange> writes;
   {
     std::lock_guard<std::mutex> lock(invalidation_mutex_);
-    invalidations.swap(pending_invalidations_);
+    writes.swap(pending_invalidations_);
     has_pending_invalidations_.store(false, std::memory_order_release);
   }
-  if (invalidations.empty()) return;
+  if (writes.empty()) return;
+  std::vector<PhysicalRange> invalidations;
+  invalidations.reserve(writes.size());
+  for (const auto& write : writes) {
+    invalidations.emplace_back(write.start, write.length);
+  }
   for (const auto& [start, length] : invalidations) {
     if (index_cache_) {
       index_cache_->Invalidate(start, length);
@@ -930,7 +935,7 @@ void NativeCommandProcessor::DrainMemoryInvalidations() {
   // Keep the other caches' notification order. The texture cache only needs
   // the union of written bytes and can process it once before the next draw.
   CoalescePhysicalRanges(invalidations);
-  texture_cache_->InvalidateWrittenRanges(invalidations);
+  texture_cache_->InvalidateWrittenRanges(invalidations, writes);
 }
 
 void NativeCommandProcessor::InvalidateGpuMemory() {
@@ -1113,7 +1118,9 @@ std::pair<uint32_t, uint32_t> NativeCommandProcessor::MemoryInvalidationCallback
       AtomicClearPageRangeBits(watched_pages_, w_first, w_count);
     }
     std::lock_guard<std::mutex> lock(invalidation_mutex_);
-    pending_invalidations_.emplace_back(physical_address_start, length);
+    pending_invalidations_.push_back(
+        {physical_address_start, length,
+         invalidation_seq_.fetch_add(1, std::memory_order_acq_rel) + 1});
     has_pending_invalidations_.store(true, std::memory_order_release);
   }
   return {physical_address_start, length};
@@ -2641,17 +2648,27 @@ bool NativeCommandProcessor::IssueCopy() {
                               copy_scaled,
                               depth,
                               depth_format};
-  resolved_images().insert_or_assign(dest_resolve_address, std::move(resolve_entry));
+  auto& published = resolved_images()
+                        .insert_or_assign(dest_resolve_address, std::move(resolve_entry))
+                        .first->second;
   if (!same_resolve_slot) {
     texture_cache_->BumpCacheEpoch();
   }
-  if (erased_other_resolved) {
-    texture_cache_->PruneResolvedDependents();
-    texture_cache_->RebuildCachedTexturePages();
-  } else {
-    texture_cache_->MarkCachedPages(guest_start, guest_length);
+  {
+    // Write callbacks run under the global critical region. Publishing the resolved pages,
+    // numbering the resolve and arming the watch under it orders every guest write before or
+    // after the resolve: earlier writes (even ones widened over these pages before they were
+    // published) must not erase it, later ones must.
+    auto global_lock = rex::thread::global_critical_region::AcquireDirect();
+    if (erased_other_resolved) {
+      texture_cache_->PruneResolvedDependents();
+      texture_cache_->RebuildCachedTexturePages();
+    } else {
+      texture_cache_->MarkCachedPages(guest_start, guest_length);
+    }
+    published.arm_seq = invalidation_seq_.load(std::memory_order_acquire);
+    WatchPhysicalRange(copy.copy_dest_extent_start, copy.copy_dest_extent_length);
   }
-  WatchPhysicalRange(copy.copy_dest_extent_start, copy.copy_dest_extent_length);
   const size_t resolve_index = pending_.size();
   const uint32_t depth_sample = depth ? GetResolveSampleIndex(samples, selection) : 0;
   pending_.emplace_back(
