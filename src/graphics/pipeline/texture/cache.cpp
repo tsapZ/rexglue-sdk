@@ -802,19 +802,32 @@ TextureCache::Texture::~Texture() {
 void TextureCache::Texture::MakeUpToDateAndWatch(
     const std::unique_lock<std::recursive_mutex>& global_lock) {
   SharedMemory& shared_memory = texture_cache().shared_memory();
+  // The CPU may have written the texture's memory after it was loaded and before it is watched
+  // here: then no watch would ever fire for that write and the texture would stay stale. Such a
+  // range is no longer valid in shared memory, so the texture stays outdated and loads again
+  // (the global lock, held by the caller, keeps the check and the watch together). As upstream
+  // rexglue-sdk 36cd208e ("keep a texture outdated when the CPU writes it before it is watched").
   if (base_outdated_) {
     assert_not_zero(GetGuestBaseSize());
-    base_outdated_ = false;
-    base_watch_handle_ = shared_memory.WatchMemoryRange(
-        key().base_page << 12, GetGuestBaseSize(), TextureCache::WatchCallback, this, nullptr, 0);
-    outdated_mask_.fetch_and(~kOutdatedBitBase, std::memory_order_release);
+    if (shared_memory.IsRangeValid(key().base_page << 12, GetGuestBaseSize())) {
+      base_outdated_ = false;
+      base_watch_handle_ = shared_memory.WatchMemoryRange(
+          key().base_page << 12, GetGuestBaseSize(), TextureCache::WatchCallback, this, nullptr, 0);
+      outdated_mask_.fetch_and(~kOutdatedBitBase, std::memory_order_release);
+    } else {
+      texture_cache_.texture_became_outdated_.store(true, std::memory_order_release);
+    }
   }
   if (mips_outdated_) {
     assert_not_zero(GetGuestMipsSize());
-    mips_outdated_ = false;
-    mips_watch_handle_ = shared_memory.WatchMemoryRange(
-        key().mip_page << 12, GetGuestMipsSize(), TextureCache::WatchCallback, this, nullptr, 1);
-    outdated_mask_.fetch_and(~kOutdatedBitMips, std::memory_order_release);
+    if (shared_memory.IsRangeValid(key().mip_page << 12, GetGuestMipsSize())) {
+      mips_outdated_ = false;
+      mips_watch_handle_ = shared_memory.WatchMemoryRange(
+          key().mip_page << 12, GetGuestMipsSize(), TextureCache::WatchCallback, this, nullptr, 1);
+      outdated_mask_.fetch_and(~kOutdatedBitMips, std::memory_order_release);
+    } else {
+      texture_cache_.texture_became_outdated_.store(true, std::memory_order_release);
+    }
   }
 }
 
