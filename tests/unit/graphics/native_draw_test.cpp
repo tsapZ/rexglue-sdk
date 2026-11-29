@@ -2128,13 +2128,18 @@ TEST_CASE("Native memexport tracker keeps the newest source per byte", "[gpu][na
   using Tracker = native::MemexportTracker;
   Tracker tracker;
   CHECK(tracker.empty());
-  tracker.Add(0x1000, 0x100, {1, 0, 0});
+  // Shadow bytes: guest RAM when the output was tracked; byte i of [0x1000, 0x1100) is i.
+  std::vector<uint8_t> guest(0x100);
+  for (size_t i = 0; i < guest.size(); ++i) {
+    guest[i] = uint8_t(i);
+  }
+  tracker.Add(0x1000, 0x100, {1, 0, 0}, guest);
   CHECK(tracker.Overlaps(0x10FF, 1));
   CHECK_FALSE(tracker.Overlaps(0x1100, 0x10));
   CHECK_FALSE(tracker.Overlaps(0x0F00, 0x100));
 
   // A newer export over the middle splits the older one; offsets follow the bytes.
-  tracker.Add(0x1040, 0x40, {2, 1, 0x200});
+  tracker.Add(0x1040, 0x40, {2, 1, 0x200}, std::span(guest).subspan(0x40, 0x40));
   std::vector<Tracker::Segment> seen;
   tracker.ForEachOverlap(0x1000, 0x100, [&](const Tracker::Segment& s) { seen.push_back(s); });
   REQUIRE(seen.size() == 3);
@@ -2154,6 +2159,7 @@ TEST_CASE("Native memexport tracker keeps the newest source per byte", "[gpu][na
   REQUIRE(seen.size() == 1);
   CHECK(seen[0].start == 0x1090);
   CHECK(seen[0].source.offset == 0x90);
+  CHECK(seen[0].shadow[0] == 0x90);
 
   // Guest RAM catching up on part of a segment keeps the rest tracked.
   tracker.Erase(0x1020, 0x30);
@@ -2166,6 +2172,18 @@ TEST_CASE("Native memexport tracker keeps the newest source per byte", "[gpu][na
   CHECK(seen[1].start == 0x1080);
   CHECK(seen[0].start == 0x1050);
   CHECK(seen[0].source == Tracker::Source{2, 1, 0x210});
+  // Shadows follow their bytes through splits.
+  CHECK(seen[0].shadow[0] == 0x50);
+  CHECK(seen[1].shadow[0] == 0x80);
+
+  // The command processor wrote older output into guest RAM for tracked bytes: their shadow
+  // becomes that output, the source stays.
+  const std::array<uint8_t, 4> written{0xAA, 0xAB, 0xAC, 0xAD};
+  tracker.UpdateShadow(0x1052, 4, written.data());
+  const auto owned = tracker.CopyOverlaps(0x1050, 8);
+  REQUIRE(owned.size() == 1);
+  CHECK(owned[0].source == Tracker::Source{2, 1, 0x210});
+  CHECK(owned[0].shadow == std::vector<uint8_t>{0x50, 0x51, 0xAA, 0xAB, 0xAC, 0xAD, 0x56, 0x57});
 
   // Dropping one readback slot's segments leaves the others.
   tracker.EraseIf([](const Tracker::Source& s) { return s.key == 1; });
@@ -2227,4 +2245,29 @@ TEST_CASE("Native resolves are invalidated only by writes after they were armed"
   CHECK_FALSE(native::OverlapsRangeWrittenAfter(adjacent, 0x10000, 0x2000, 5));
   // A resolve created by another path (arm_seq 0) is invalidated by any overlapping write.
   CHECK(native::OverlapsRangeWrittenAfter(writes, 0x10000, 0x2000, 0));
+}
+
+TEST_CASE("Native memexport merge keeps bytes the guest CPU wrote", "[gpu][native]") {
+  // Guest RAM against the shadow taken with the GPU output: bytes 2-3 and 6 were written by
+  // the CPU since and are kept; the other runs take the GPU output.
+  const std::array<uint8_t, 8> shadow{0, 1, 2, 3, 4, 5, 6, 7};
+  const std::array<uint8_t, 8> guest{0, 1, 9, 9, 4, 5, 9, 7};
+  struct Run {
+    uint32_t offset, length;
+    bool cpu_written;
+    bool operator==(const Run&) const = default;
+  };
+  std::vector<Run> runs;
+  native::ForEachGuestWriteRun(guest.data(), shadow.data(), 8,
+                               [&](uint32_t offset, uint32_t length, bool cpu_written) {
+                                 runs.push_back({offset, length, cpu_written});
+                               });
+  CHECK(runs == std::vector<Run>{{0, 2, false}, {2, 2, true}, {4, 2, false}, {6, 1, true},
+                                 {7, 1, false}});
+  runs.clear();
+  native::ForEachGuestWriteRun(guest.data(), shadow.data(), 0,
+                               [&](uint32_t offset, uint32_t length, bool cpu_written) {
+                                 runs.push_back({offset, length, cpu_written});
+                               });
+  CHECK(runs.empty());
 }

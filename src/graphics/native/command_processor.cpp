@@ -1065,23 +1065,33 @@ bool NativeCommandProcessor::EnsureSharedVertexRange(uint32_t address, uint32_t 
         }
         // Guest RAM is older than the GPU's memexport output in these bytes: put the output
         // back over the refill from the slot that holds it.
+        // Bytes the guest CPU wrote after the output (guest differs from the shadow) are the
+        // CPU's: the refill already has them, and they stop being tracked.
         std::unordered_map<VkBuffer, std::vector<VkBufferCopy>> restores;
-        memexport_gpu_newer_.ForEachOverlap(
-            chunk_addr, chunk_size, [&](const MemexportTracker::Segment& segment) {
-              const auto it = memexport_readbacks_.find(segment.source.key);
-              if (it == memexport_readbacks_.end() ||
-                  segment.source.slot >= it->second.slots.size()) {
-                return;
-              }
-              auto& slot = it->second.slots[segment.source.slot];
-              if (slot.buffer == VK_NULL_HANDLE ||
-                  segment.source.offset + segment.length > slot.size) {
-                return;
-              }
-              slot.last_read = clock_.next;
-              restores[slot.buffer].push_back(
-                  {segment.source.offset, VkDeviceSize(segment.start), segment.length});
-            });
+        for (const auto& segment : memexport_gpu_newer_.CopyOverlaps(chunk_addr, chunk_size)) {
+          const auto it = memexport_readbacks_.find(segment.source.key);
+          if (it == memexport_readbacks_.end() ||
+              segment.source.slot >= it->second.slots.size()) {
+            continue;
+          }
+          auto& slot = it->second.slots[segment.source.slot];
+          if (slot.buffer == VK_NULL_HANDLE ||
+              segment.source.offset + segment.length > slot.size) {
+            continue;
+          }
+          ForEachGuestWriteRun(
+              bytes.data() + (segment.start - chunk_addr), segment.shadow.data(), segment.length,
+              [&](uint32_t run_offset, uint32_t run_length, bool cpu_written) {
+                if (cpu_written) {
+                  memexport_gpu_newer_.Erase(segment.start + run_offset, run_length);
+                  return;
+                }
+                slot.last_read = clock_.next;
+                restores[slot.buffer].push_back({segment.source.offset + run_offset,
+                                                 VkDeviceSize(segment.start + run_offset),
+                                                 run_length});
+              });
+        }
         for (auto& [buffer, regions] : restores) {
           pending_.emplace_back(QueuedSharedVertexRestore{buffer, std::move(regions)});
         }
@@ -1367,10 +1377,21 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
     string::StringBuffer disassembly;
     ps->AnalyzeUcode(disassembly);
   }
-  if (!SyncMemexportForDraw(vs, ps, index_buffer_info)) {
+  const bool raw_has_ps = ps != nullptr;
+  // A 4x-MSAA draw shaped like a D3D9 fast clear keeps a copy of its vertices so the clear can be
+  // replayed later. A memexport draw is never one: its output goes to the shared vertex buffer.
+  const bool may_memexport =
+      vs.memexport_eM_written() != 0 || (ps && ps->memexport_eM_written() != 0);
+  const bool may_snapshot_fast_clear =
+      !may_memexport && dimensions.msaa_samples == xenos::MsaaSamples::k4X &&
+      ((!use_color && use_depth && !raw_has_ps) || rectangle);
+  const bool use_shared_vertices = shared_vertex_ && !may_snapshot_fast_clear;
+  // Expanded draws on the shared path load their indices from the shared vertex buffer too.
+  const IndexBufferInfo* guest_indices =
+      expanded && use_shared_vertices ? nullptr : index_buffer_info;
+  if (!SyncMemexportForDraw(vs, ps, !use_shared_vertices, guest_indices)) {
     return false;
   }
-  const bool raw_has_ps = ps != nullptr;
   if (ps && !draw_util::IsPixelShaderNeededWithRasterization(*ps, regs)) {
     ps = nullptr;
   }
@@ -1570,9 +1591,15 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
     input.system.flags |= Translator::kSysFlag_ZDividedByW;
   if (transform.vtx_w0_fmt)
     input.system.flags |= Translator::kSysFlag_WNotReciprocal;
+  std::optional<std::pair<uint32_t, uint32_t>> shared_index_read;
   if (expanded && index_buffer_info) {
-    input.system.flags |= Translator::kSysFlag_ComputeOrPrimitiveVertexIndexLoad |
-                          Translator::kSysFlag_ComputeOrPrimitiveVertexIndexLoad32Bit;
+    // The vertex shader loads each primitive's guest index itself: from the shared vertex
+    // buffer at the guest address (any width and endianness, and GPU-newer memexport output
+    // included), or decoded to 32 bits into the draw's own vertex data.
+    input.system.flags |= Translator::kSysFlag_ComputeOrPrimitiveVertexIndexLoad;
+    if (!use_shared_vertices || index_buffer_info->format == xenos::IndexFormat::kInt32) {
+      input.system.flags |= Translator::kSysFlag_ComputeOrPrimitiveVertexIndexLoad32Bit;
+    }
     if (raster.multi_prim_ib_ena) {
       const uint32_t mask = index_buffer_info->format == xenos::IndexFormat::kInt16
                                 ? uint32_t(UINT16_MAX)
@@ -1585,21 +1612,26 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
     const size_t index_bytes =
         size_t(index_count) *
         (index.format == xenos::IndexFormat::kInt32 ? sizeof(uint32_t) : sizeof(uint16_t));
-    const auto src_bytes =
-        index_bytes <= index.length ? ReadPhysical(index.guest_base, index_bytes)
-                                    : std::span<const uint8_t>{};
-    if (src_bytes.empty()) {
+    if (index_bytes > index.length || !IsPhysicalRange(index.guest_base, uint32_t(index_bytes))) {
       return false;
     }
-    input.vertices.resize(size_t(index_count) * sizeof(uint32_t));
-    DecodeDmaIndices32(src_bytes, index.format, index.endianness,
-                       reinterpret_cast<uint32_t*>(input.vertices.data()), index_count);
+    if (use_shared_vertices) {
+      if (!EnsureSharedVertexRange(index.guest_base, uint32_t(index_bytes))) {
+        return false;
+      }
+      input.system.vertex_index_load_address = index.guest_base;
+      input.system.vertex_index_endian = index.endianness;
+      shared_index_read.emplace(index.guest_base, uint32_t(index_bytes));
+    } else {
+      const auto src_bytes = ReadPhysical(index.guest_base, index_bytes);
+      if (src_bytes.empty()) {
+        return false;
+      }
+      input.vertices.resize(size_t(index_count) * sizeof(uint32_t));
+      DecodeDmaIndices32(src_bytes, index.format, index.endianness,
+                         reinterpret_cast<uint32_t*>(input.vertices.data()), index_count);
+    }
   }
-  const bool may_snapshot_fast_clear =
-      dimensions.msaa_samples == xenos::MsaaSamples::k4X &&
-      ((!use_color && use_depth && !raw_has_ps) || rectangle);
-  const bool use_shared_vertices =
-      shared_vertex_ && !(expanded && index_buffer_info) && !may_snapshot_fast_clear;
   IndexBinding index_binding{};
   std::span<const uint32_t> inline_indices{};
   if (expanded) {
@@ -1737,8 +1769,11 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
 
   uint64_t uploaded_lo = 0;
   uint64_t uploaded_hi = 0;
-  std::array<std::pair<uint32_t, uint32_t>, 96> shared_vertex_reads{};
+  std::array<std::pair<uint32_t, uint32_t>, 97> shared_vertex_reads{};
   uint32_t shared_vertex_read_count = 0;
+  if (shared_index_read) {
+    shared_vertex_reads[shared_vertex_read_count++] = *shared_index_read;
+  }
   for (const auto& binding : vs.vertex_bindings()) {
     const uint32_t fc = binding.fetch_constant;
     const bool already_uploaded =
@@ -1896,11 +1931,14 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   // 4x-MSAA depth-only (or constant-color) draw at the same tile with half the
   // horizontal pitch. Defer replaying onto existing aliases until they are used,
   // and skip the dummy 4x-MSAA pass itself unless a 4x target is actually used.
-  const bool aliased_4x_depth_clear =
-      !use_color && use_depth && dimensions.msaa_samples == xenos::MsaaSamples::k4X && !raw_has_ps;
-  const bool aliased_4x_color_depth_clear = IsAliased4xColorDepthClear(
-      use_color, pixel != nullptr, !input.textures.empty(), prim_type, dimensions.msaa_samples,
-      clip_cntl.clip_disable != 0, any_blend_enabled, use_depth, depth_control);
+  const bool aliased_4x_depth_clear = !may_memexport && !use_color && use_depth &&
+                                      dimensions.msaa_samples == xenos::MsaaSamples::k4X &&
+                                      !raw_has_ps;
+  const bool aliased_4x_color_depth_clear =
+      !may_memexport &&
+      IsAliased4xColorDepthClear(use_color, pixel != nullptr, !input.textures.empty(), prim_type,
+                                 dimensions.msaa_samples, clip_cntl.clip_disable != 0,
+                                 any_blend_enabled, use_depth, depth_control);
   const uint32_t depth_tile = layout.DecodeBase(depth_info.value);
   const uint32_t pitch_tiles_4x =
       xenos::GetSurfacePitchTiles(dimensions.surface_pitch, xenos::MsaaSamples::k4X, false);
@@ -2811,17 +2849,33 @@ void NativeCommandProcessor::DestroyMemexportSlot(MemexportReadbackSlot& slot) {
   slot = {};
 }
 
-void NativeCommandProcessor::CopyToGuest(uint32_t address, const uint8_t* bytes,
+bool NativeCommandProcessor::CopyToGuest(uint32_t address, const uint8_t* bytes,
                                          uint32_t length) {
   if (!length || !IsPhysicalRange(address, length)) {
-    return;
+    return false;
   }
   const auto access =
       memory_->GetPhysicalHeap()->QueryRangeAccess(address, address + length - 1);
-  if (access == memory::PageAccess::kReadWrite ||
-      access == memory::PageAccess::kExecuteReadWrite) {
-    std::memcpy(memory_->TranslatePhysical(address), bytes, length);
+  if (access != memory::PageAccess::kReadWrite &&
+      access != memory::PageAccess::kExecuteReadWrite) {
+    return false;
   }
+  std::memcpy(memory_->TranslatePhysical(address), bytes, length);
+  return true;
+}
+
+void NativeCommandProcessor::MergeSegmentToGuest(const MemexportTracker::OwnedSegment& segment,
+                                                 const uint8_t* gpu) {
+  const auto guest = ReadPhysical(segment.start, segment.length);
+  if (guest.size() == segment.length) {
+    ForEachGuestWriteRun(guest.data(), segment.shadow.data(), segment.length,
+                         [&](uint32_t offset, uint32_t length, bool cpu_written) {
+                           if (!cpu_written) {
+                             CopyToGuest(segment.start + offset, gpu + offset, length);
+                           }
+                         });
+  }
+  memexport_gpu_newer_.Erase(segment.start, segment.length);
 }
 
 void NativeCommandProcessor::DestroyMemexportReadbacks() {
@@ -2846,9 +2900,7 @@ bool NativeCommandProcessor::MakeGuestCurrent(uint32_t address, uint32_t length,
   if (memexport_gpu_newer_.empty() || !memexport_gpu_newer_.Overlaps(address, length)) {
     return true;
   }
-  std::vector<MemexportTracker::Segment> segments;
-  memexport_gpu_newer_.ForEachOverlap(
-      address, length, [&](const MemexportTracker::Segment& segment) { segments.push_back(segment); });
+  const auto segments = memexport_gpu_newer_.CopyOverlaps(address, length);
   uint64_t completed = PollCompletedSubmission();
   const auto find_slot = [this](const MemexportTracker::Source& source) -> MemexportReadbackSlot* {
     const auto it = memexport_readbacks_.find(source.key);
@@ -2857,7 +2909,7 @@ bool NativeCommandProcessor::MakeGuestCurrent(uint32_t address, uint32_t length,
     }
     return &it->second.slots[source.slot];
   };
-  if (wait && std::ranges::any_of(segments, [&](const MemexportTracker::Segment& segment) {
+  if (wait && std::ranges::any_of(segments, [&](const MemexportTracker::OwnedSegment& segment) {
         const auto* slot = find_slot(segment.source);
         return slot && slot->submission_written > completed;
       })) {
@@ -2887,15 +2939,14 @@ bool NativeCommandProcessor::MakeGuestCurrent(uint32_t address, uint32_t length,
                                       slot->memory, 0, VK_WHOLE_SIZE};
       vk.vkInvalidateMappedMemoryRanges(vulkan_device_->device(), 1, &whole);
     }
-    CopyToGuest(segment.start,
-                static_cast<const uint8_t*>(slot->mapped) + segment.source.offset,
-                segment.length);
-    memexport_gpu_newer_.Erase(segment.start, segment.length);
+    MergeSegmentToGuest(segment,
+                        static_cast<const uint8_t*>(slot->mapped) + segment.source.offset);
   }
   return true;
 }
 
 bool NativeCommandProcessor::SyncMemexportForDraw(const SpirvShader& vs, const SpirvShader* ps,
+                                                  bool vertices_from_guest,
                                                   const IndexBufferInfo* index_buffer_info) {
   if (memexport_gpu_newer_.empty()) {
     return true;
@@ -2933,6 +2984,17 @@ bool NativeCommandProcessor::SyncMemexportForDraw(const SpirvShader& vs, const S
   if (index_buffer_info && index_buffer_info->length &&
       memexport_gpu_newer_.Overlaps(index_buffer_info->guest_base, index_buffer_info->length)) {
     overlaps = true;
+  }
+  if (vertices_from_guest) {
+    // Vertices copied from guest RAM (instead of read from the shared vertex buffer, where
+    // newer memexport output is restored from the readback slots).
+    for (const auto& binding : vs.vertex_bindings()) {
+      const auto fetch = regs.GetVertexFetch(binding.fetch_constant);
+      if (fetch.type == xenos::FetchConstantType::kVertex &&
+          memexport_gpu_newer_.Overlaps(fetch.address << 2, fetch.size << 2)) {
+        overlaps = true;
+      }
+    }
   }
   if (!overlaps) {
     return true;
@@ -3084,7 +3146,8 @@ bool NativeCommandProcessor::ReadBackMemexportFast(
     const uint32_t address = range.base_address_dwords << 2;
     regions.push_back({VkDeviceSize(address), offset, range.size_bytes});
     // Until guest RAM gets these bytes, the slot holds the newest copy of them.
-    memexport_gpu_newer_.Add(address, range.size_bytes, {key, write_slot, offset});
+    const auto guest_now = ReadPhysical(address, range.size_bytes);
+    memexport_gpu_newer_.Add(address, range.size_bytes, {key, write_slot, offset}, guest_now);
     offset += range.size_bytes;
   }
   pending_.emplace_back(QueuedMemexportCopy{slot.buffer, std::move(regions)});
@@ -3116,9 +3179,36 @@ bool NativeCommandProcessor::ReadBackMemexportFast(
   }
   // Older than the slot just queued, which the tracker keeps pointing at: the shared vertex
   // buffer restores from that one after a guest-RAM refill, and decoders wait for it.
+  // Only tracked bytes are written: untracked ones already hold newer output (an earlier
+  // MakeGuestCurrent) or bytes the guest CPU wrote, and bytes the CPU wrote since their output
+  // (guest differs from the shadow) stay the CPU's.
   const auto* bytes = static_cast<const uint8_t*>(read_slot.mapped);
   for (const auto& range : ranges) {
-    CopyToGuest(range.base_address_dwords << 2, bytes, range.size_bytes);
+    const uint32_t address = range.base_address_dwords << 2;
+    for (const auto& segment : memexport_gpu_newer_.CopyOverlaps(address, range.size_bytes)) {
+      const auto guest = ReadPhysical(segment.start, segment.length);
+      if (guest.size() != segment.length) {
+        continue;
+      }
+      const uint8_t* gpu = bytes + (segment.start - address);
+      const bool from_read_slot =
+          segment.source.key == key && segment.source.slot == best_read;
+      ForEachGuestWriteRun(
+          guest.data(), segment.shadow.data(), segment.length,
+          [&](uint32_t run_offset, uint32_t run_length, bool cpu_written) {
+            const uint32_t run_address = segment.start + run_offset;
+            if (cpu_written) {
+              memexport_gpu_newer_.Erase(run_address, run_length);
+            } else if (CopyToGuest(run_address, gpu + run_offset, run_length)) {
+              if (from_read_slot) {
+                memexport_gpu_newer_.Erase(run_address, run_length);
+              } else {
+                // Still newer on the GPU (a later slot), but guest RAM now has this output.
+                memexport_gpu_newer_.UpdateShadow(run_address, run_length, gpu + run_offset);
+              }
+            }
+          });
+    }
     bytes += range.size_bytes;
   }
   memexport_gpu_newer_.EraseIf([key, best_read](const MemexportTracker::Source& source) {

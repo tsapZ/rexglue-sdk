@@ -348,9 +348,13 @@ class NativeCommandProcessor : public CommandProcessor {
   // work is submitted and awaited first, so every overlapping byte becomes current.
   bool MakeGuestCurrent(uint32_t address, uint32_t length, bool wait);
   // Before a draw decodes textures or indices from guest RAM that memexport output covers.
-  bool SyncMemexportForDraw(const SpirvShader& vs, const SpirvShader* ps,
+  bool SyncMemexportForDraw(const SpirvShader& vs, const SpirvShader* ps, bool vertices_from_guest,
                             const IndexBufferInfo* index_buffer_info);
-  void CopyToGuest(uint32_t address, const uint8_t* bytes, uint32_t length);
+  // Returns whether the guest pages are writable and got the bytes.
+  bool CopyToGuest(uint32_t address, const uint8_t* bytes, uint32_t length);
+  // Writes GPU output for a tracked segment into guest RAM except where the guest CPU wrote the
+  // bytes after the output (guest no longer matches the shadow), then stops tracking it.
+  void MergeSegmentToGuest(const MemexportTracker::OwnedSegment& segment, const uint8_t* gpu);
   static constexpr uint32_t kMaxBuiltinQuadCount = 65536;
   VkBuffer builtin_quad_indices_ = VK_NULL_HANDLE;
   VkDeviceMemory builtin_quad_indices_memory_ = VK_NULL_HANDLE;
