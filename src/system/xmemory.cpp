@@ -907,6 +907,14 @@ bool Memory::HasAnyFunctionTable() const {
   return !function_tables_.empty();
 }
 
+// The raw physical view: the kGuestPhysical heap at base 0 that the alias heaps (A0000000, C0000000, E0000000)
+// forward to. Only host code reads and writes it, so its host pages stay read-write whatever protection an alias
+// sets (upstream rexglue-sdk 5b8e119e, #613: an alias page made read-only also made host writes through the
+// physical view fault).
+static bool IsRawPhysicalView(const BaseHeap& heap) {
+  return heap.heap_type() == memory::HeapType::kGuestPhysical && heap.heap_base() == 0;
+}
+
 rex::memory::PageAccess ToPageAccess(uint32_t protect) {
   bool is_writable =
       (protect & memory::kMemoryProtectWrite) || (protect & memory::kMemoryProtectWriteCombine);
@@ -954,7 +962,7 @@ std::unique_lock<std::recursive_mutex> BaseHeap::AcquireHostPageReconcileLock() 
 
 bool BaseHeap::SyncHostPageAccess(uint32_t start_page_number, uint32_t end_page_number) {
   const uint32_t host_page_size = memory_->system_page_size_;
-  if (page_size_ >= host_page_size) {
+  if (page_size_ >= host_page_size || IsRawPhysicalView(*this)) {
     return true;
   }
 
@@ -1243,7 +1251,9 @@ bool BaseHeap::Restore(stream::ByteStream* stream) {
       // TODO(DrChat): read compressed with snappy.
       rex::memory::Protect(addr, page_size_, memory::PageAccess::kReadWrite, nullptr);
       stream->Read(addr, page_size_);
-      rex::memory::Protect(addr, page_size_, page_access, nullptr);
+      // The raw physical view stays read-write (IsRawPhysicalView; review of 5b8e119e's port).
+      rex::memory::Protect(addr, page_size_,
+                           IsRawPhysicalView(*this) ? memory::PageAccess::kReadWrite : page_access, nullptr);
       continue;
     }
 
@@ -1385,9 +1395,10 @@ bool BaseHeap::AllocFixed(uint32_t base_address, uint32_t size, uint32_t alignme
     auto alloc_type = (allocation_type & memory::kMemoryAllocationCommit)
                           ? rex::memory::AllocationType::kCommit
                           : rex::memory::AllocationType::kReserve;
-    void* result =
-        rex::memory::AllocFixed(TranslateRelative(start_page_number << page_size_shift_),
-                                page_count << page_size_shift_, alloc_type, ToPageAccess(protect));
+    void* result = rex::memory::AllocFixed(
+        TranslateRelative(start_page_number << page_size_shift_), page_count << page_size_shift_,
+        alloc_type,
+        IsRawPhysicalView(*this) ? rex::memory::PageAccess::kReadWrite : ToPageAccess(protect));
     if (!result) {
       REXSYS_ERROR("BaseHeap::AllocFixed failed to alloc range from host");
       return false;
@@ -1548,9 +1559,10 @@ bool BaseHeap::AllocRange(uint32_t low_address, uint32_t high_address, uint32_t 
     auto alloc_type = (allocation_type & memory::kMemoryAllocationCommit)
                           ? rex::memory::AllocationType::kCommit
                           : rex::memory::AllocationType::kReserve;
-    void* result =
-        rex::memory::AllocFixed(TranslateRelative(start_page_number << page_size_shift_),
-                                page_count << page_size_shift_, alloc_type, ToPageAccess(protect));
+    void* result = rex::memory::AllocFixed(
+        TranslateRelative(start_page_number << page_size_shift_), page_count << page_size_shift_,
+        alloc_type,
+        IsRawPhysicalView(*this) ? rex::memory::PageAccess::kReadWrite : ToPageAccess(protect));
     if (!result) {
       REXSYS_ERROR("BaseHeap::Alloc failed to alloc range from host");
       return false;
@@ -1658,7 +1670,7 @@ bool BaseHeap::Release(uint32_t base_address, uint32_t* out_region_size) {
     // TODO(benvanik): figure out why games are using memory after releasing
     // it. It's possible this is some virtual/physical stuff where the GPU
     // still can access it.
-    if (REXCVAR_GET(protect_on_release)) {
+    if (REXCVAR_GET(protect_on_release) && !IsRawPhysicalView(*this)) {
       if (!rex::memory::Protect(TranslateRelative(base_page_number << page_size_shift_),
                                 base_page_entry.region_page_count << page_size_shift_,
                                 rex::memory::PageAccess::kNoAccess, nullptr)) {
@@ -1738,7 +1750,8 @@ bool BaseHeap::Protect(uint32_t address, uint32_t size, uint32_t protect, uint32
 
   // Change host protection directly when guest pages are at least as large as
   // host pages. Smaller guest pages are reconciled after the page table update.
-  if (page_size_ >= memory_->system_page_size_) {
+  // The raw physical view's host pages stay read-write (IsRawPhysicalView).
+  if (page_size_ >= memory_->system_page_size_ && !IsRawPhysicalView(*this)) {
     const uint32_t page_count = end_page_number - start_page_number + 1;
     memory::PageAccess old_protect_access;
     if (!rex::memory::Protect(TranslateRelative(start_page_number << page_size_shift_),
