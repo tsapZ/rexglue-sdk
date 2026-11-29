@@ -42,6 +42,8 @@
 REXCVAR_DECLARE(bool, present_use_actual_aspect);
 // Defined in ui/window.cpp.
 REXCVAR_DECLARE(std::string, resolution);
+// Defined in d3d12/pipeline_cache.cpp.
+REXCVAR_DECLARE(bool, d3d12_await_pipelines_at_submission_end);
 
 REXCVAR_DEFINE_BOOL(d3d12_bindless, true, "GPU/D3D12", "Use bindless resources where available")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
@@ -3942,7 +3944,12 @@ void D3D12CommandProcessor::ShutdownSubmitThread() {
 }
 
 bool D3D12CommandProcessor::CanEndSubmissionImmediately() const {
-  return !submission_open_ || !pipeline_cache_->IsCreatingPipelines();
+  // With async shader compilation the end of a submission doesn't wait for the pipelines still being
+  // created (PipelineCache::EndSubmission; draws whose pipeline isn't there yet are skipped), so it can
+  // end at once (upstream rexglue-sdk 55b0e8cc, #557).
+  return !submission_open_ || !pipeline_cache_->IsCreatingPipelines() ||
+         (REXCVAR_GET(async_shader_compilation) &&
+          !REXCVAR_GET(d3d12_await_pipelines_at_submission_end));
 }
 
 void D3D12CommandProcessor::ClearCommandAllocatorCache() {
