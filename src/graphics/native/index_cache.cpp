@@ -39,7 +39,11 @@ void NativeIndexCache::InvalidateAll() {
   InvalidateMru();
   entries_.clear();
   for (auto& chunk : chunks_) {
-    chunk.used = 0;
+    // A chunk that queued or in-flight draws still read keeps its contents; new indices go
+    // after them, and the chunk is recycled once its submission retires.
+    if (chunk.last_use_submission <= clock_.retired) {
+      chunk.used = 0;
+    }
   }
   for (auto& w : cached_pages_) {
     std::atomic_ref<uint64_t>(w).store(0, std::memory_order_relaxed);

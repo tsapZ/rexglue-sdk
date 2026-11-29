@@ -101,21 +101,23 @@ class NativeTextureCache {
   void BumpCacheEpoch() { ++cache_epoch_; }
   // Lock-free atomic read of a 256 KiB block's GPU-resolved-page mask.
   uint64_t ResolvedPagesWord(uint32_t block) const {
+    // Acquire pairs with the release in MarkCachedPages (AtomicSetPageRangeBits), so invalidation
+    // widening on a guest thread never runs over a resolve it has seen published.
     return block < resolved_pages_.size()
-               ? std::atomic_ref<const uint64_t>(resolved_pages_[block])
-                     .load(std::memory_order_relaxed)
+               ? std::atomic_ref<uint64_t>(const_cast<uint64_t&>(resolved_pages_[block]))
+                     .load(std::memory_order_acquire)
                : 0;
   }
   // Lock-free atomic read of a 256 KiB block's protected-page mask (textures | resolves).
   uint64_t ProtectedPagesWord(uint32_t block) const {
     uint64_t word = 0;
     if (block < cached_only_pages_.size()) {
-      word |= std::atomic_ref<const uint64_t>(cached_only_pages_[block])
+      word |= std::atomic_ref<uint64_t>(const_cast<uint64_t&>(cached_only_pages_[block]))
                   .load(std::memory_order_relaxed);
     }
     if (block < resolved_pages_.size()) {
       word |=
-          std::atomic_ref<const uint64_t>(resolved_pages_[block]).load(std::memory_order_relaxed);
+          std::atomic_ref<uint64_t>(const_cast<uint64_t&>(resolved_pages_[block])).load(std::memory_order_relaxed);
     }
     return word;
   }

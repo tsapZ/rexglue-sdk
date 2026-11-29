@@ -251,6 +251,24 @@ bool NativeCommandProcessor::SetupContext() {
                                                &depth_unorm24_properties);
   const bool depth_unorm24_supported = (depth_unorm24_properties.optimalTilingFeatures &
                                          kUsedDepthFormatFeatures) == kUsedDepthFormatFeatures;
+  // D32_SFLOAT_S8_UINT backs kD24FS8 and is the fallback for kD24S8, so it must work.
+  VkFormatProperties depth_float32_properties{};
+  instance.vkGetPhysicalDeviceFormatProperties(vulkan_device_->physical_device(),
+                                               VK_FORMAT_D32_SFLOAT_S8_UINT,
+                                               &depth_float32_properties);
+  if ((depth_float32_properties.optimalTilingFeatures & kUsedDepthFormatFeatures) !=
+      kUsedDepthFormatFeatures) {
+    REXLOG_ERROR("Native Vulkan requires sampled D32_SFLOAT_S8_UINT depth/stencil attachments");
+    return false;
+  }
+  {
+    const auto& limits = vulkan_device_->properties();
+    msaa_2x_supported_ = (limits.framebufferColorSampleCounts & limits.framebufferDepthSampleCounts &
+                          limits.framebufferStencilSampleCounts &
+                          limits.sampledImageColorSampleCounts &
+                          limits.sampledImageDepthSampleCounts & VK_SAMPLE_COUNT_2_BIT) != 0;
+  }
+  color_format_blendable_.clear();
   // Images are sub-allocated; without VMA they fall back to dedicated allocations.
   vma_allocator_ = ui::vulkan::CreateVmaAllocator(vulkan_device_, true);
   get_pipeline_cache_data_ = reinterpret_cast<PFN_vkGetPipelineCacheData>(
@@ -464,9 +482,14 @@ void NativeCommandProcessor::ShutdownContext() {
   target_cache_.reset();
   texture_cache_.reset();
   SavePipelineCache();
-  pipeline_cache_path_.clear();
-  vk.vkDestroyPipelineCache(device, pipeline_cache_, nullptr);
-  pipeline_cache_ = VK_NULL_HANDLE;
+  {
+    std::lock_guard<std::timed_mutex> lock(pipeline_cache_mutex_);
+    pipeline_cache_path_.clear();
+    vk.vkDestroyPipelineCache(device, pipeline_cache_, nullptr);
+    pipeline_cache_ = VK_NULL_HANDLE;
+  }
+  pipeline_count_ = 0;
+  saved_pipeline_count_ = 0;
   color_resolve_.reset();
   depth_resolve_.reset();
   output_gamma_.reset();
@@ -580,6 +603,8 @@ void NativeCommandProcessor::SavePipelineCache() {
     return;
   }
   const VkDevice device = vulkan_device_->device();
+  // Taken first: pipelines created while the data is copied are saved next time.
+  const size_t pipeline_count = pipeline_count_.load(std::memory_order_acquire);
   size_t size = 0;
   if (get_pipeline_cache_data_(device, pipeline_cache_, &size, nullptr) != VK_SUCCESS || !size) {
     return;
@@ -613,7 +638,7 @@ void NativeCommandProcessor::SavePipelineCache() {
     std::filesystem::remove(temporary, error);
     return;
   }
-  saved_pipeline_count_ = pipelines_.size();
+  saved_pipeline_count_.store(pipeline_count, std::memory_order_release);
 }
 
 void NativeCommandProcessor::FlushShaderStorage() {
@@ -622,7 +647,8 @@ void NativeCommandProcessor::FlushShaderStorage() {
       pipeline_cache_ == VK_NULL_HANDLE || !get_pipeline_cache_data_) {
     return;
   }
-  if (pipelines_.size() <= saved_pipeline_count_) {
+  if (pipeline_count_.load(std::memory_order_acquire) <=
+      saved_pipeline_count_.load(std::memory_order_acquire)) {
     return;
   }
   lock.unlock();
@@ -986,6 +1012,7 @@ void NativeCommandProcessor::ClearCaches() {
   }
   WaitForAllSubmissions();
   DestroyMemexportReadbacks();
+  FreeResolveDescriptors(pending_);
   pending_.clear();
   pending_passes_.clear();
   deferred_clears_.clear();
@@ -1002,6 +1029,8 @@ void NativeCommandProcessor::ClearCaches() {
     vk.vkDestroyPipeline(device, entry.second, nullptr);
   }
   pipelines_.clear();
+  pipeline_count_ = 0;
+  saved_pipeline_count_ = 0;
   draw_bindings_.clear();
   texture_cache_->ClearSamplers();
   target_cache_->Clear();
@@ -1481,16 +1510,22 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   input.scissor.offset[1] *= sy;
   input.scissor.extent[0] *= sx;
   input.scissor.extent[1] *= sy;
+  if (!input.rasterizer_discard &&
+      (!input.viewport.xy_extent[0] || !input.viewport.xy_extent[1] ||
+       !input.scissor.extent[0] || !input.scissor.extent[1])) {
+    if (!memexport) {
+      return true;
+    }
+    // No pixel is covered, but the vertex shader's memexport still runs. DrawPass::Record skips
+    // empty viewports, and an empty scissor would make an empty render area.
+    input.rasterizer_discard = true;
+  }
   if (input.rasterizer_discard) {
     // Only the vertex shader's memexport runs; keep valid dynamic state.
     input.viewport.xy_offset[0] = input.viewport.xy_offset[1] = 0;
     input.viewport.xy_extent[0] = input.viewport.xy_extent[1] = 1;
     input.scissor = {};
     input.scissor.extent[0] = input.scissor.extent[1] = 1;
-  } else if (!memexport &&
-             (!input.viewport.xy_extent[0] || !input.viewport.xy_extent[1] ||
-              !input.scissor.extent[0] || !input.scissor.extent[1])) {
-    return true;
   }
   const auto transform = regs.Get<reg::PA_CL_VTE_CNTL>();
   const auto color = regs.Get<reg::RB_COLORCONTROL>();
@@ -1755,11 +1790,34 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
       continue;
     }
     const auto target = regs.Get<reg::RB_COLOR_INFO>(reg::RB_COLOR_INFO::rt_register_indices[i]);
-    const auto blend = GetBlend(regs, i, mask);
+    auto blend = GetBlend(regs, i, mask);
     const VkFormat format = ColorTargetFormat(target.color_format);
-    if (!blend || format == VK_FORMAT_UNDEFINED ||
-        (!vulkan_device_->properties().independentBlend && i != 0)) {
+    if (!blend || format == VK_FORMAT_UNDEFINED) {
       return false;
+    }
+    if (blend->blendEnable && !ColorFormatBlendable(format)) {
+      blend->blendEnable = VK_FALSE;
+    }
+    if (!vulkan_device_->properties().independentBlend && i != 0) {
+      // Without independentBlend every attachment must have the same blend state.
+      bool same_as_first = true;
+      for (uint32_t j = 0; j < i; ++j) {
+        if (input.color_formats[j] == VK_FORMAT_UNDEFINED) {
+          continue;
+        }
+        const auto& other = input.blend[j];
+        same_as_first &= other.blendEnable == blend->blendEnable &&
+                         other.srcColorBlendFactor == blend->srcColorBlendFactor &&
+                         other.dstColorBlendFactor == blend->dstColorBlendFactor &&
+                         other.colorBlendOp == blend->colorBlendOp &&
+                         other.srcAlphaBlendFactor == blend->srcAlphaBlendFactor &&
+                         other.dstAlphaBlendFactor == blend->dstAlphaBlendFactor &&
+                         other.alphaBlendOp == blend->alphaBlendOp &&
+                         other.colorWriteMask == blend->colorWriteMask;
+      }
+      if (!same_as_first) {
+        return false;
+      }
     }
     const uint32_t rt_tile = layout.DecodeBase(target.value);
     const bool rt_is_64bpp = xenos::IsColorRenderTargetFormat64bpp(target.color_format);
@@ -1792,6 +1850,20 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   }
   if (!input.color_count && !use_depth && !memexport) {
     return true;
+  }
+  if (!vulkan_device_->properties().independentBlend) {
+    // All blend attachment states must be identical; unbound slots (UNDEFINED, ignored) copy the
+    // state of the bound ones.
+    for (uint32_t i = 0; i < input.color_count; ++i) {
+      if (input.color_formats[i] != VK_FORMAT_UNDEFINED) {
+        for (uint32_t j = 0; j < input.color_count; ++j) {
+          if (input.color_formats[j] == VK_FORMAT_UNDEFINED) {
+            input.blend[j] = input.blend[i];
+          }
+        }
+        break;
+      }
+    }
   }
 
   // D3D9 clears whole EDRAM tiles of 1x/2x depth and color targets by issuing a
@@ -1941,7 +2013,12 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
       std::iota(out.begin(), out.end(), 0u);
     }
   };
-  if (aliased_4x_depth_clear && pitch_tiles_4x) {
+  if (aliased_4x_depth_clear && pitch_tiles_4x && !input.textures.empty()) {
+    // The stored input is replayed frames later, when the texture pointers, views and upload
+    // offsets it holds are gone. A textured draw is not a clear: it just supersedes the tiles.
+    target_cache_->pending_fast_clears().erase({depth_tile, pitch_tiles_4x});
+    target_cache_->ErasePendingColorFastClears(depth_tile, pitch_tiles_4x);
+  } else if (aliased_4x_depth_clear && pitch_tiles_4x) {
     auto clear = std::make_shared<PendingFastClear>();
     clear->input = input;
     fill_clear_indices(clear->indices);
@@ -2078,6 +2155,19 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   return true;
 }
 
+bool NativeCommandProcessor::ColorFormatBlendable(VkFormat format) {
+  if (const auto it = color_format_blendable_.find(format); it != color_format_blendable_.end()) {
+    return it->second;
+  }
+  VkFormatProperties properties{};
+  vulkan_device_->vulkan_instance()->functions().vkGetPhysicalDeviceFormatProperties(
+      vulkan_device_->physical_device(), format, &properties);
+  const bool blendable =
+      (properties.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT) != 0;
+  color_format_blendable_.emplace(format, blendable);
+  return blendable;
+}
+
 std::shared_ptr<ColorImage> NativeCommandProcessor::FindTarget(uint32_t tile, uint32_t pitch,
                                                                xenos::MsaaSamples samples,
                                                                VkFormat format,
@@ -2085,6 +2175,13 @@ std::shared_ptr<ColorImage> NativeCommandProcessor::FindTarget(uint32_t tile, ui
                                                                bool is_64bpp,
                                                                uint32_t used_height,
                                                                bool resolution_scaled) {
+  if (samples == xenos::MsaaSamples::k2X && !msaa_2x_supported_) {
+    if (!msaa_2x_unsupported_logged_) {
+      msaa_2x_unsupported_logged_ = true;
+      REXGPU_WARN("Native Vulkan: this GPU has no 2x MSAA targets; 2x MSAA draws are skipped");
+    }
+    return nullptr;
+  }
   return target_cache_->FindTarget(tile, pitch, samples, format, aspects, is_64bpp,
                                    ActiveEdramLayout().tile_count, presented_, used_height,
                                    resolution_scaled);
@@ -2094,6 +2191,13 @@ ColorImage* NativeCommandProcessor::FindTargetRaw(uint32_t tile, uint32_t pitch,
                                                   xenos::MsaaSamples samples, VkFormat format,
                                                   VkImageAspectFlags aspects, bool is_64bpp,
                                                   uint32_t used_height, bool resolution_scaled) {
+  if (samples == xenos::MsaaSamples::k2X && !msaa_2x_supported_) {
+    if (!msaa_2x_unsupported_logged_) {
+      msaa_2x_unsupported_logged_ = true;
+      REXGPU_WARN("Native Vulkan: this GPU has no 2x MSAA targets; 2x MSAA draws are skipped");
+    }
+    return nullptr;
+  }
   return target_cache_->FindTargetRaw(tile, pitch, samples, format, aspects, is_64bpp,
                                       ActiveEdramLayout().tile_count, presented_, used_height,
                                       resolution_scaled);
@@ -2154,6 +2258,7 @@ size_t NativeCommandProcessor::AddPendingPass(const DrawInput& input,
   }
   if (pipelines_.size() > pipelines_before) {
     last_pipeline_created_swap_ = guest_frame_count();
+    pipeline_count_.store(pipelines_.size(), std::memory_order_release);
   }
   return pending_passes_.size() - 1;
 }
@@ -2180,21 +2285,20 @@ bool NativeCommandProcessor::IssueCopy() {
   if (!copy.coordinate_info.width_div_8 || !copy.height_div_8) {
     return true;
   }
-  std::optional<QueuedDepthClear> depth_clear;
+  std::optional<QueuedTargetClear> depth_clear;
+  bool depth_clear_failed = false;
   if (copy.IsClearingDepth()) {
     const auto depth_format = xenos::DepthRenderTargetFormat(copy.depth_edram_info.format);
     auto depth = FindTarget(copy.depth_original_base, surface_info.surface_pitch,
                             surface_info.msaa_samples, target_cache_->GetDepthFormat(depth_format),
                             VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, false, 0,
                             copy_scaled);
-    if (!depth) {
-      return false;
-    }
-    const auto extent = depth->extent();
-    const auto rect = GetResolveRectangle(copy, layout, extent.width, extent.height, true, sx, sy);
-    if (!rect) {
-      return false;
-    }
+    const auto rect =
+        depth ? GetResolveRectangle(copy, layout, depth->extent().width, depth->extent().height,
+                                    true, sx, sy)
+              : std::nullopt;
+    depth_clear_failed = !rect;
+    if (rect) {
     // Claims the cleared rows (a hit now, so only the ownership is updated).
     FindTarget(copy.depth_original_base, surface_info.surface_pitch, surface_info.msaa_samples,
                target_cache_->GetDepthFormat(depth_format),
@@ -2204,10 +2308,77 @@ bool NativeCommandProcessor::IssueCopy() {
     const float depth_value = depth_format == xenos::DepthRenderTargetFormat::kD24FS8
                                   ? xenos::Float20e4To32(packed_depth) * 0.5f
                                   : float(packed_depth) / 16777215.0f;
-    depth_clear =
-        QueuedDepthClear{std::move(depth),
-                         {{int32_t(rect->x), int32_t(rect->y)}, {rect->width, rect->height}},
-                         {depth_value, copy.rb_depth_clear & 255}};
+    VkClearValue depth_clear_value{};
+    depth_clear_value.depthStencil = {depth_value, copy.rb_depth_clear & 255};
+    depth_clear = QueuedTargetClear{
+        std::move(depth),
+        {{int32_t(rect->x), int32_t(rect->y)}, {rect->width, rect->height}},
+        depth_clear_value,
+        true};
+    }
+  }
+  const VkFormat color_format =
+      ColorTargetFormat(xenos::ColorRenderTargetFormat(copy.color_edram_info.format));
+  const bool color_is_64bpp =
+      xenos::IsColorRenderTargetFormat64bpp(
+          xenos::ColorRenderTargetFormat(copy.color_edram_info.format));
+  const uint32_t clear_pitch_tiles =
+      xenos::GetSurfacePitchTiles(surface_info.surface_pitch, surface_info.msaa_samples, false);
+  const uint32_t color_clear_pitch_tiles = xenos::GetSurfacePitchTiles(
+      surface_info.surface_pitch, surface_info.msaa_samples, color_is_64bpp);
+  // A newer clear or copy of these tiles supersedes the fast clears waiting to be replayed
+  // into aliasing targets.
+  auto erase_fast_clears = [&](bool depth_tiles, bool color_tiles) {
+    if (!clear_pitch_tiles) {
+      return;
+    }
+    if (depth_tiles) {
+      target_cache_->pending_fast_clears().erase({copy.depth_original_base, clear_pitch_tiles});
+    }
+    if (color_tiles) {
+      target_cache_->pending_fast_clears().erase({copy.color_original_base, clear_pitch_tiles});
+      if (color_clear_pitch_tiles) {
+        target_cache_->ErasePendingColorFastClears(copy.color_original_base,
+                                                   color_clear_pitch_tiles);
+      }
+    }
+  };
+  // The guest clears EDRAM even when the copy cannot be done here; without the clears the next
+  // frame would draw over stale contents. The color clear normally travels in QueuedResolve.
+  auto fail_keeping_clears = [&]() {
+    if (depth_clear) {
+      pending_.emplace_back(std::move(*depth_clear));
+      depth_clear.reset();
+      erase_fast_clears(true, false);
+    }
+    if (copy.IsClearingColor() && color_format != VK_FORMAT_UNDEFINED) {
+      auto color = FindTarget(copy.color_original_base, surface_info.surface_pitch,
+                              surface_info.msaa_samples, color_format, VK_IMAGE_ASPECT_COLOR_BIT,
+                              color_is_64bpp, 0, copy_scaled);
+      if (color) {
+        const auto color_extent = color->extent();
+        const auto rect = GetResolveRectangle(copy, layout, color_extent.width,
+                                              color_extent.height, false, sx, sy);
+        if (rect) {
+          FindTarget(copy.color_original_base, surface_info.surface_pitch,
+                     surface_info.msaa_samples, color_format, VK_IMAGE_ASPECT_COLOR_BIT,
+                     color_is_64bpp, (rect->y + rect->height + sy - 1) / sy, copy_scaled);
+          VkClearValue color_clear_value{};
+          color_clear_value.color =
+              UnpackColor(color_format, copy.rb_color_clear, copy.rb_color_clear_lo);
+          pending_.emplace_back(QueuedTargetClear{
+              std::move(color),
+              {{int32_t(rect->x), int32_t(rect->y)}, {rect->width, rect->height}},
+              color_clear_value,
+              false});
+          erase_fast_clears(false, true);
+        }
+      }
+    }
+    return false;
+  };
+  if (depth_clear_failed) {
+    return fail_keeping_clears();
   }
   const auto samples = surface_info.msaa_samples;
   const auto selection = copy.copy_dest_coordinate_info.copy_sample_select;
@@ -2216,8 +2387,6 @@ bool NativeCommandProcessor::IssueCopy() {
       (samples == xenos::MsaaSamples::k4X && selection == xenos::CopySampleSelect::k0123);
   const bool average_all = cmd_resolve_image_ && average_selection;
   const bool depth = copy.IsCopyingDepth();
-  const VkFormat color_format =
-      ColorTargetFormat(xenos::ColorRenderTargetFormat(copy.color_edram_info.format));
   const bool single_sample = !depth && samples != xenos::MsaaSamples::k1X &&
                              xenos::IsSingleCopySampleSelected(selection);
   // Slices of an array destination are layers of one cached resolve image.
@@ -2247,14 +2416,9 @@ bool NativeCommandProcessor::IssueCopy() {
       (depth && dest_array) || !IsPhysicalRange(resolve_address, 1) ||
       copy.copy_dest_extent_start < resolve_address ||
       !IsPhysicalRange(copy.copy_dest_extent_start, copy.copy_dest_extent_length)) {
-    if (depth_clear) {
-      pending_.emplace_back(std::move(*depth_clear));
-    }
-    return false;
+    return fail_keeping_clears();
   }
   const auto depth_format = xenos::DepthRenderTargetFormat(copy.depth_edram_info.format);
-  const bool color_is_64bpp = !depth && xenos::IsColorRenderTargetFormat64bpp(
-                                            xenos::ColorRenderTargetFormat(copy.color_edram_info.format));
   auto source = depth ? FindTarget(copy.depth_original_base, surface_info.surface_pitch, samples,
                                    target_cache_->GetDepthFormat(depth_format),
                                    VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, false,
@@ -2263,29 +2427,15 @@ bool NativeCommandProcessor::IssueCopy() {
                                    color_format, VK_IMAGE_ASPECT_COLOR_BIT, color_is_64bpp, 0,
                                    copy_scaled);
   if (!source) {
-    return false;
-  }
-  const uint32_t copy_pitch_tiles =
-      xenos::GetSurfacePitchTiles(surface_info.surface_pitch, samples, false);
-  if (copy_pitch_tiles) {
-    if (copy.IsClearingDepth() || depth) {
-      target_cache_->pending_fast_clears().erase({copy.depth_original_base, copy_pitch_tiles});
-    }
-    if (copy.IsClearingColor() || !depth) {
-      target_cache_->pending_fast_clears().erase({copy.color_original_base, copy_pitch_tiles});
-      const uint32_t color_copy_pitch_tiles =
-          xenos::GetSurfacePitchTiles(surface_info.surface_pitch, samples, color_is_64bpp);
-      if (color_copy_pitch_tiles) {
-        target_cache_->ErasePendingColorFastClears(copy.color_original_base, color_copy_pitch_tiles);
-      }
-    }
+    return fail_keeping_clears();
   }
   const auto source_extent = source->extent();
   const auto rect =
       GetResolveRectangle(copy, layout, source_extent.width, source_extent.height, depth, sx, sy);
   if (!rect) {
-    return false;
+    return fail_keeping_clears();
   }
+  erase_fast_clears(copy.IsClearingDepth() || depth, copy.IsClearingColor() || !depth);
   // Claims the resolved rows (a hit now, so only the ownership is updated).
   const uint32_t resolve_height = (rect->y + rect->height + sy - 1) / sy;
   if (depth) {
@@ -2386,10 +2536,7 @@ bool NativeCommandProcessor::IssueCopy() {
     if (has_offset) {
       // A sub-rectangle that cannot be placed in an existing resolve would need
       // guest writeback, which this path does not provide.
-      if (depth_clear) {
-        pending_.emplace_back(std::move(*depth_clear));
-      }
-      return false;
+      return fail_keeping_clears();
     }
     if (existing == resolved_images().end() && resolved_images().size() >= NativeTextureCache::kMaxResolvedImages) {
       // Drop the least recently used resolve whose GPU work has completed. Only
@@ -2401,7 +2548,7 @@ bool NativeCommandProcessor::IssueCopy() {
                                                          address != presented_resolve_address();
                                                 });
       if (!victim) {
-        return false;
+        return fail_keeping_clears();
       }
       resolved_images().erase(*victim);
       texture_cache_->BumpCacheEpoch();
@@ -2412,14 +2559,23 @@ bool NativeCommandProcessor::IssueCopy() {
     destination->set_view_purger(&view_purger_);
     if (!destination->Initialize(target_extent, output_format, VK_SAMPLE_COUNT_1_BIT,
                                  VK_IMAGE_ASPECT_COLOR_BIT, dest_layers,
-                                 depth || compute_resolve)) {
-      return false;
+                                 depth || compute_resolve) ||
+        (need_storage && !destination->storage_enabled())) {
+      // Initialize drops storage usage for formats without storage support, and the depth and
+      // compute resolves write the destination as a storage image.
+      return fail_keeping_clears();
     }
   }
   const size_t depth_descriptor = depth ? depth_resolve_->Allocate() : SIZE_MAX;
   const size_t color_descriptor = compute_resolve ? color_resolve_->Allocate() : SIZE_MAX;
   if ((depth && depth_descriptor == SIZE_MAX) || (compute_resolve && color_descriptor == SIZE_MAX)) {
-    return false;
+    if (depth_descriptor != SIZE_MAX) {
+      depth_resolve_->Free(depth_descriptor);
+    }
+    if (color_descriptor != SIZE_MAX) {
+      color_resolve_->Free(color_descriptor);
+    }
+    return fail_keeping_clears();
   }
   texture_cache_->InvalidateTextures(copy.copy_dest_extent_start, copy.copy_dest_extent_length);
   bool erased_other_resolved = false;
@@ -3041,7 +3197,7 @@ void NativeCommandProcessor::BuildPendingImageEvents() {
       if (r->destination_layer == 0 && r->destination->array_layers() == 1) {
         track_target(r->destination.get());
       }
-    } else if (const auto* c = std::get_if<QueuedDepthClear>(&cmd)) {
+    } else if (const auto* c = std::get_if<QueuedTargetClear>(&cmd)) {
       track_target(c->target.get());
     }
   }
@@ -3092,7 +3248,7 @@ void NativeCommandProcessor::BuildPendingImageEvents() {
       record_event(r->destination.get(), idx,
                    r->destination_layer == 0 && r->destination->array_layers() == 1,
                    {r->destination_offset, r->extent});
-    } else if (const auto* c = std::get_if<QueuedDepthClear>(&cmd)) {
+    } else if (const auto* c = std::get_if<QueuedTargetClear>(&cmd)) {
       record_event(c->target.get(), idx, true, c->area);
     }
   }
@@ -3534,19 +3690,25 @@ bool NativeCommandProcessor::RecordDraws(std::span<const FrameCommand> commands,
   return fold_inline;
 }
 
-void NativeCommandProcessor::RecordDepthClear(const QueuedDepthClear& clear) {
+void NativeCommandProcessor::RecordTargetClear(const QueuedTargetClear& clear) {
   const auto full_extent = clear.target->extent();
   if (!clear.target->initialized() && !CoversFullExtent(clear.area, full_extent)) {
-    ExecuteDepthClear(clear.target.get(), {{0, 0}, full_extent}, {0.0f, 0});
+    if (clear.depth) {
+      ExecuteDepthClear(clear.target.get(), {{0, 0}, full_extent}, {0.0f, 0});
+    } else {
+      ExecuteColorClear(clear.target.get(), {{0, 0}, full_extent}, VkClearColorValue{});
+    }
   }
   if (clear.area.offset.x == 0 && clear.area.offset.y == 0 && clear.target->initialized()) {
-    VkClearValue cv{};
-    cv.depthStencil = clear.value;
-    DeferClear(clear.target.get(), clear.area, cv, true);
+    DeferClear(clear.target.get(), clear.area, clear.value, clear.depth);
     return;
   }
   FlushDeferredClear(clear.target.get());
-  ExecuteDepthClear(clear.target.get(), clear.area, clear.value);
+  if (clear.depth) {
+    ExecuteDepthClear(clear.target.get(), clear.area, clear.value.depthStencil);
+  } else {
+    ExecuteColorClear(clear.target.get(), clear.area, clear.value.color);
+  }
 }
 
 static void TransitionTwoImages(VkCommandBuffer cmd, const ui::vulkan::VulkanDevice& dev,
@@ -3722,18 +3884,7 @@ bool NativeCommandProcessor::RetireFrame(FrameSlot& frame) {
     LogFrameTiming(*frame.frame, result == VK_SUCCESS ? "rendered" : "gpu_failed");
     frame.frame.reset();
   }
-  for (const auto& command : frame.commands) {
-    const auto* resolve = std::get_if<QueuedResolve>(&command);
-    if (!resolve) {
-      continue;
-    }
-    if (resolve->depth_descriptor != SIZE_MAX) {
-      depth_resolve_->Free(resolve->depth_descriptor);
-    }
-    if (resolve->color_descriptor != SIZE_MAX) {
-      color_resolve_->Free(resolve->color_descriptor);
-    }
-  }
+  FreeResolveDescriptors(frame.commands);
   // A fence also waits for every earlier submission to the queue; advance
   // clock_.retired BEFORE clearing kept_textures / kept_images so purges and
   // descriptor-set reclamation see the updated retired submission.
@@ -3774,6 +3925,7 @@ void NativeCommandProcessor::WaitForAllSubmissions() {
     vulkan_device_->functions().vkQueueWaitIdle(queue.queue());
   }
   for (auto& frame : frames_) {
+    FreeResolveDescriptors(frame.commands);
     frame.commands.clear();
     frame.passes.clear();
     ReleaseTextureOps(frame.texture_ops);
@@ -3842,9 +3994,10 @@ void NativeCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t width,
         stat_dont_care_color_, stat_dont_care_depth_, stat_load_clear_folded_,
         stat_hoist_blocked_, stat_memexport_fast_, stat_memexport_full_);
   }
-  if (pipelines_.size() > saved_pipeline_count_ &&
+  const size_t saved_pipelines = saved_pipeline_count_.load(std::memory_order_acquire);
+  if (pipelines_.size() > saved_pipelines &&
       (guest_frame_count() >= last_pipeline_created_swap_ + 120 ||
-       pipelines_.size() - saved_pipeline_count_ >= 128)) {
+       pipelines_.size() - saved_pipelines >= 128)) {
     SavePipelineCache();
   }
   if (!frame_timing_.is_open()) {
@@ -4062,7 +4215,7 @@ size_t NativeCommandProcessor::RecordPending() {
         } else if (const auto* memexport_copy = std::get_if<QueuedMemexportCopy>(&command)) {
           RecordMemexportCopy(*memexport_copy);
         } else {
-          RecordDepthClear(std::get<QueuedDepthClear>(command));
+          RecordTargetClear(std::get<QueuedTargetClear>(command));
         }
       }
       ++first;
@@ -4075,6 +4228,7 @@ size_t NativeCommandProcessor::RecordPending() {
 bool NativeCommandProcessor::SubmitCommands() {
   const auto& vk = vulkan_device_->functions();
   if (vk.vkEndCommandBuffer(command_buffer_) != VK_SUCCESS) {
+    AbandonRecording();
     return false;
   }
   draw_uploads_->FlushWrites();
@@ -4084,6 +4238,7 @@ bool NativeCommandProcessor::SubmitCommands() {
   VkResult result =
       shared_vertex_ ? shared_vertex_->FlushBinds(frame.sparse_bind_semaphore, wait_for_binds)
                      : VK_SUCCESS;
+  const bool bind_signaled = result == VK_SUCCESS && wait_for_binds;
   if (result == VK_SUCCESS) {
     constexpr VkPipelineStageFlags kBindWaitStages = VK_PIPELINE_STAGE_TRANSFER_BIT |
                                                      VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
@@ -4098,8 +4253,23 @@ bool NativeCommandProcessor::SubmitCommands() {
     result = vk.vkQueueSubmit(queue.queue(), 1, &submit, frame.fence);
   }
   if (result != VK_SUCCESS) {
-    if (result == VK_ERROR_DEVICE_LOST)
+    if (result == VK_ERROR_DEVICE_LOST) {
       graphics_system_->OnHostGpuLossFromAnyThread(true);
+    } else if (bind_signaled) {
+      // The bind signaled the semaphore but no submission waits on it; signaling it again
+      // would be invalid, so replace it once the queue is idle.
+      const VkDevice device = vulkan_device_->device();
+      {
+        auto queue =
+            vulkan_device_->AcquireQueue(vulkan_device_->queue_family_graphics_compute(), 0);
+        vk.vkQueueWaitIdle(queue.queue());
+      }
+      vk.vkDestroySemaphore(device, frame.sparse_bind_semaphore, nullptr);
+      frame.sparse_bind_semaphore = VK_NULL_HANDLE;
+      const VkSemaphoreCreateInfo semaphore{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+      vk.vkCreateSemaphore(device, &semaphore, nullptr, &frame.sparse_bind_semaphore);
+    }
+    AbandonRecording();
     return false;
   }
   frame.submission = clock_.next++;
@@ -4122,6 +4292,38 @@ bool NativeCommandProcessor::SubmitCommands() {
   last_submitted_frame_ = current_frame_;
   current_frame_ = (current_frame_ + 1) % kMaxFramesInFlight;
   return true;
+}
+
+void NativeCommandProcessor::FreeResolveDescriptors(std::span<const FrameCommand> commands) {
+  for (const auto& command : commands) {
+    const auto* resolve = std::get_if<QueuedResolve>(&command);
+    if (!resolve) {
+      continue;
+    }
+    if (resolve->depth_descriptor != SIZE_MAX) {
+      depth_resolve_->Free(resolve->depth_descriptor);
+    }
+    if (resolve->color_descriptor != SIZE_MAX) {
+      color_resolve_->Free(resolve->color_descriptor);
+    }
+  }
+}
+
+void NativeCommandProcessor::AbandonRecording() {
+  const auto& vk = vulkan_device_->functions();
+  // Returns the command buffer to the initial state whether or not it was ended. The slot's
+  // fence was reset by BeginCommands and stays unsignaled; the slot is not marked submitted.
+  vk.vkResetCommandPool(vulkan_device_->device(), frames_[current_frame_].command_pool, 0);
+  FreeResolveDescriptors(pending_);
+  pending_.clear();
+  pending_passes_.clear();
+  deferred_clears_.clear();
+  ReleaseTextureOps(pending_texture_ops_);
+  pending_kept_textures_.clear();
+  pending_kept_images_.clear();
+  ResetCurrentRunVertexReads();
+  presented_.reset();
+  ClearCaches();
 }
 
 bool NativeCommandProcessor::FlushPendingIfFull() {
@@ -4191,6 +4393,7 @@ bool NativeCommandProcessor::RenderGuestOutput(ui::Presenter::GuestOutputRefresh
                               : std::as_bytes(std::span(gamma_ramp_256_entry_table(), 256));
     if (!output_gamma_->Record(command_buffer_, current_frame_, presented_->view(),
                                output.image_view(), extent, ramp, use_pwl)) {
+      AbandonRecording();
       return false;
     }
   } else {

@@ -39,6 +39,8 @@ struct CachedTexture {
   // Number of mip levels stored in the image, needed to create a view for a new
   // component mapping without recomputing the guest texture layout.
   uint32_t level_count = 1;
+  // Created with VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, so SNORM views of the texels are valid.
+  bool mutable_format = false;
   // Set once a draw carrying this entry is accepted, so later draws in the same
   // batch can sample it without uploading again.
   bool uploaded = false;
@@ -174,6 +176,9 @@ struct DrawInput {
     primitive_restart = false;
     topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
     color_count = 0;
+    // Slots below color_count that a draw leaves unbound must stay UNDEFINED in its pipeline.
+    color_formats.fill(VK_FORMAT_UNDEFINED);
+    blend = {};
     depth_stencil = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
     depth_format = VK_FORMAT_UNDEFINED;
     samples = VK_SAMPLE_COUNT_1_BIT;

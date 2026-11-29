@@ -557,8 +557,11 @@ bool NativeTextureCache::ReadTextures(const SpirvShader& shader, bool vertex, Dr
 }
 
 bool NativeTextureCache::MakeSignedView(DrawTexture& texture, VkFormat signed_format) {
-  // GPU resolves are kept in their unsigned render target format only.
-  if (texture.resolved_image || texture.crop_source || texture.resolved_cube_faces[0]) {
+  // GPU resolves are kept in their unsigned render target format only. Images copied from them
+  // (crops, cubes, packed depth) are created without MUTABLE_FORMAT, even once uploaded.
+  if (texture.resolved_image || texture.crop_source || texture.resolved_cube_faces[0] ||
+      texture.depth_pack_source ||
+      (texture.cached_texture && !texture.cached_texture->mutable_format)) {
     return false;
   }
   texture.format = signed_format;
@@ -590,7 +593,10 @@ bool NativeTextureCache::IsLinearFilterable(xenos::TextureFormat guest_format, V
   return supported;
 }
 
-VkSampler NativeTextureCache::GetSampler(const DrawSampler& key, uint64_t** last_use_out) {
+VkSampler NativeTextureCache::GetSampler(const DrawSampler& guest_key, uint64_t** last_use_out) {
+  const auto& properties = device_.properties();
+  DrawSampler key = guest_key;
+  key.non_seamless_cube = properties.nonSeamlessCubeMap && REXCVAR_GET(non_seamless_cube_map);
   const size_t fast_idx = DrawSamplerHash{}(key) & (kSamplerFastCacheSize - 1);
   auto& fast_slot = sampler_fast_cache_[fast_idx];
   if (fast_slot.epoch == sampler_epoch_ && fast_slot.key == key) {
@@ -609,14 +615,20 @@ VkSampler NativeTextureCache::GetSampler(const DrawSampler& key, uint64_t** last
     }
     return existing->second.sampler;
   }
-  const auto& properties = device_.properties();
+  // kMaxSamplers is the size retired samplers are evicted down to. When every sampler is still
+  // in flight the cache grows instead of dropping the draw, up to half the device's sampler
+  // allocations (the presenter and UI own others).
+  const size_t sampler_limit =
+      std::max<size_t>(kMaxSamplers, properties.maxSamplerAllocationCount / 2);
+  std::optional<DrawSampler> victim;
   if (samplers_.size() >= kMaxSamplers) {
-    const auto victim =
-        SelectRetiredEviction(samplers_, clock_.retired + 1,
-                              [](const DrawSampler&, const CachedSampler&) { return true; });
-    if (!victim) {
+    victim = SelectRetiredEviction(samplers_, clock_.retired + 1,
+                                   [](const DrawSampler&, const CachedSampler&) { return true; });
+    if (!victim && samplers_.size() >= sampler_limit) {
       return VK_NULL_HANDLE;
     }
+  }
+  if (victim) {
     auto victim_it = samplers_.find(*victim);
     ++sampler_epoch_;
     custom_border_color_samplers_ -= victim_it->second.custom_border_color ? 1 : 0;
@@ -627,7 +639,7 @@ VkSampler NativeTextureCache::GetSampler(const DrawSampler& key, uint64_t** last
     samplers_.erase(victim_it);
   }
   VkSamplerCreateInfo info{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
-  if (properties.nonSeamlessCubeMap && REXCVAR_GET(non_seamless_cube_map)) {
+  if (key.non_seamless_cube) {
     info.flags |= VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT;
   }
   info.minFilter = key.min_filter;
@@ -795,7 +807,7 @@ void NativeTextureCache::RecomputeResolvedPages() {
   }
   for (size_t i = 0; i < resolved_pages_.size(); ++i) {
     std::atomic_ref<uint64_t>(resolved_pages_[i])
-        .store(scratch_resolved_pages_[i], std::memory_order_relaxed);
+        .store(scratch_resolved_pages_[i], std::memory_order_release);
   }
 }
 
@@ -821,7 +833,7 @@ void NativeTextureCache::InvalidateRanges(std::span<const PhysicalRange> ranges,
         const uint32_t b_last = (r_start + clamped - 1) >> kBucketShift;
         for (uint32_t b = b_first; b <= b_last; ++b) {
           if (!cached_only_pages_.empty() &&
-              std::atomic_ref<const uint64_t>(cached_only_pages_[b])
+              std::atomic_ref<uint64_t>(const_cast<uint64_t&>(cached_only_pages_[b]))
                       .load(std::memory_order_relaxed) == 0) {
             continue;
           }
@@ -973,6 +985,7 @@ std::shared_ptr<CachedTexture> NativeTextureCache::GetOrCreateCachedTexture(
   entry->allocator = allocator_;
   entry->view_purger = view_purger_;
   entry->level_count = image_info.mipLevels;
+  entry->mutable_format = (image_info.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) != 0;
   entry->last_use_submission = clock_.next;
   if (!CreateDeviceImage(device_, allocator_, image_info, entry->image, entry->memory,
                          entry->allocation)) {

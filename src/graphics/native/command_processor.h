@@ -85,10 +85,13 @@ class NativeCommandProcessor : public CommandProcessor {
     float exp_bias_scale = 1.0f;
     uint32_t destination_layer = 0;
   };
-  struct QueuedDepthClear {
+  // An EDRAM clear of one target. Usually depth, queued after the resolve that carries it; a
+  // color clear is queued on its own only when that resolve cannot be done.
+  struct QueuedTargetClear {
     std::shared_ptr<ColorImage> target;
     VkRect2D area;
-    VkClearDepthStencilValue value;
+    VkClearValue value;
+    bool depth = true;
   };
   struct QueuedBufferUpload {
     VkBuffer src_buffer = VK_NULL_HANDLE;
@@ -114,7 +117,7 @@ class NativeCommandProcessor : public CommandProcessor {
     VkBuffer dst_buffer = VK_NULL_HANDLE;
     std::vector<VkBufferCopy> regions;
   };
-  using FrameCommand = std::variant<QueuedDraw, QueuedResolve, QueuedDepthClear,
+  using FrameCommand = std::variant<QueuedDraw, QueuedResolve, QueuedTargetClear,
                                     QueuedBufferUpload, QueuedIndexUpload, QueuedTileTransfer,
                                     QueuedMemexportCopy>;
   using PendingFastClear = NativeTargetCache::PendingFastClear;
@@ -154,6 +157,10 @@ class NativeCommandProcessor : public CommandProcessor {
   bool BeginCommands();
   size_t RecordPending();
   bool SubmitCommands();
+  // Drops a recording that never reached the queue. The image layout trackers and upload flags
+  // already describe its work, so every cache built on them is rebuilt.
+  void AbandonRecording();
+  void FreeResolveDescriptors(std::span<const FrameCommand> commands);
   struct PendingImageEvent {
     uint32_t cmd_idx = 0;
     bool is_overwrite = false;
@@ -167,7 +174,7 @@ class NativeCommandProcessor : public CommandProcessor {
   void RecordBufferUploads(std::span<const FrameCommand> commands);
   void RecordIndexUploads(std::span<const FrameCommand> commands);
   void RecordResolve(const QueuedResolve& resolve);
-  void RecordDepthClear(const QueuedDepthClear& clear);
+  void RecordTargetClear(const QueuedTargetClear& clear);
   void RecordTileTransfer(const QueuedTileTransfer& transfer);
   void RecordMemexportCopy(const QueuedMemexportCopy& copy);
   bool CaptureResolveImage(ColorImage& image, VkOffset2D src_offset, VkExtent2D src_extent,
@@ -227,12 +234,22 @@ class NativeCommandProcessor : public CommandProcessor {
   PFN_vkMergePipelineCaches merge_pipeline_caches_ = nullptr;
   std::filesystem::path pipeline_cache_path_;
   std::timed_mutex pipeline_cache_mutex_;
-  size_t saved_pipeline_count_ = 0;
+  // Pipeline counts, read by FlushShaderStorage on the UI thread while the worker inserts into
+  // pipelines_ (which only the worker touches).
+  std::atomic<size_t> pipeline_count_{0};
+  std::atomic<size_t> saved_pipeline_count_{0};
   uint64_t last_pipeline_created_swap_ = 0;
   PFN_vkCmdResolveImage cmd_resolve_image_ = nullptr;
   PFN_vkCmdBlitImage cmd_blit_image_ = nullptr;
   bool r8_resolve_blit_ = false;
   bool rg8_resolve_blit_ = false;
+  // Guest 2x MSAA needs 2x color and depth attachments that can also be sampled; Vulkan only
+  // guarantees 1x and 4x.
+  bool msaa_2x_supported_ = false;
+  bool msaa_2x_unsupported_logged_ = false;
+  // Blending is optional for some color formats (R32_SFLOAT, R32G32_SFLOAT on many GPUs).
+  bool ColorFormatBlendable(VkFormat format);
+  std::unordered_map<VkFormat, bool> color_format_blendable_;
   uint32_t draw_resolution_scale_x_ = 1;
   uint32_t draw_resolution_scale_y_ = 1;
   std::array<FrameSlot, kMaxFramesInFlight> frames_;

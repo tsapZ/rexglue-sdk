@@ -74,7 +74,7 @@ class NativeIndexCache {
   void ClearRecentInvalidations();
   uint64_t ProtectedPagesWord(uint32_t block) const {
     return block < cached_pages_.size()
-               ? std::atomic_ref<const uint64_t>(cached_pages_[block])
+               ? std::atomic_ref<uint64_t>(const_cast<uint64_t&>(cached_pages_[block]))
                      .load(std::memory_order_relaxed)
                : 0;
   }

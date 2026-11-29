@@ -216,7 +216,8 @@ inline void AtomicSetPageRangeBits(std::vector<uint64_t>& words, uint32_t first_
     const uint32_t bit = page & 63;
     const uint32_t count = std::min(64 - bit, end_page - page);
     const uint64_t mask = (count == 64 ? ~uint64_t(0) : ((uint64_t(1) << count) - 1)) << bit;
-    std::atomic_ref<uint64_t>(words[word]).fetch_or(mask, std::memory_order_relaxed);
+    // Release: a guest-thread reader that sees these bits also sees the state they publish.
+    std::atomic_ref<uint64_t>(words[word]).fetch_or(mask, std::memory_order_release);
     page += count;
   }
 }
@@ -248,7 +249,7 @@ inline bool AtomicHasAnyPageBitSet(const std::vector<uint64_t>& words, uint32_t 
     const uint32_t bit = page & 63;
     const uint32_t count = std::min(64 - bit, end_page - page);
     const uint64_t mask = (count == 64 ? ~uint64_t(0) : ((uint64_t(1) << count) - 1)) << bit;
-    if ((std::atomic_ref<const uint64_t>(words[word]).load(std::memory_order_relaxed) & mask) !=
+    if ((std::atomic_ref<uint64_t>(const_cast<uint64_t&>(words[word])).load(std::memory_order_relaxed) & mask) !=
         0) {
       return true;
     }
@@ -265,7 +266,7 @@ inline bool AtomicFindNextUnsetPageRun(const std::vector<uint64_t>& words, uint3
     const uint32_t word = cursor >> 6;
     const uint32_t bit = cursor & 63;
     const uint64_t inv =
-        ~std::atomic_ref<const uint64_t>(words[word]).load(std::memory_order_acquire) &
+        ~std::atomic_ref<uint64_t>(const_cast<uint64_t&>(words[word])).load(std::memory_order_acquire) &
         (~uint64_t(0) << bit);
     if (!inv) {
       cursor = (word + 1) << 6;
@@ -282,7 +283,7 @@ inline bool AtomicFindNextUnsetPageRun(const std::vector<uint64_t>& words, uint3
       const uint32_t w = end >> 6;
       const uint32_t b = end & 63;
       const uint64_t valid_mask =
-          std::atomic_ref<const uint64_t>(words[w]).load(std::memory_order_acquire) >> b;
+          std::atomic_ref<uint64_t>(const_cast<uint64_t&>(words[w])).load(std::memory_order_acquire) >> b;
       if (!valid_mask) {
         end = std::min(limit, (w + 1) << 6);
       } else {
@@ -511,8 +512,14 @@ inline void DecodeTiled2DCopyLevel(const uint8_t* __restrict source, size_t sour
           const size_t offset =
               slice_base +
               size_t(GetTiledOffset2DFromRowT<kBpbLog2>(int32_t(x + start_x), row));
-          if (offset <= source_size && BlockSize <= source_size - offset) {
+          // Narrow blocks are read at offset ^ Swap inside their aligned dword.
+          const size_t read_end =
+              BlockSize >= 4 ? offset + BlockSize : (offset & ~size_t(3)) + 4;
+          if (offset <= source_size && read_end <= source_size) {
             CopySwapBlock<BlockSize, Swap>(source, offset, out + size_t(x) * BlockSize);
+          } else {
+            // Past the end of guest memory: zero, not the previous row's or the pool's bytes.
+            std::memset(out + size_t(x) * BlockSize, 0, BlockSize);
           }
         }
       }
@@ -654,6 +661,8 @@ struct DrawSampler {
   float min_lod = 0.0f;
   // 0 when anisotropic filtering is disabled.
   float max_anisotropy = 0.0f;
+  // non_seamless_cube_map is hot-reloadable, so it is part of the sampler's identity.
+  bool non_seamless_cube = false;
   auto operator<=>(const DrawSampler&) const = default;
 };
 
@@ -664,7 +673,7 @@ struct DrawSamplerHash {
     uint64_t h = uint64_t(key.min_filter) | (uint64_t(key.mag_filter) << 4) |
                  (uint64_t(key.mip_mode) << 8) | (uint64_t(key.address_u) << 12) |
                  (uint64_t(key.address_v) << 16) | (uint64_t(key.address_w) << 20) |
-                 (uint64_t(key.border_color) << 24);
+                 (uint64_t(key.border_color) << 24) | (uint64_t(key.non_seamless_cube) << 28);
     h = (h ^ uint64_t(std::bit_cast<uint32_t>(key.max_lod)) * 0x9E3779B97F4A7C15ull) *
         0xBF58476D1CE4E5B9ull;
     h ^= (uint64_t(std::bit_cast<uint32_t>(key.min_lod)) |
