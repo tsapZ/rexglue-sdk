@@ -982,6 +982,8 @@ void NativeCommandProcessor::WatchPhysicalRange(uint32_t address, uint32_t lengt
     // Set bits before arming PhysicalHeap so a concurrent invalidation clearing a
     // bit between arm and return is never overwritten.
     AtomicSetPageRangeBits(watched_pages_, run_first, run_count);
+    ++stat_watch_arms_;
+    stat_watch_arm_pages_ += run_count;
     const uint32_t run_addr = run_first << kSharedVertexPageShift;
     const uint32_t run_len =
         std::min(run_count << kSharedVertexPageShift, kPhysicalMemorySize - run_addr);
@@ -1130,7 +1132,9 @@ std::pair<uint32_t, uint32_t> NativeCommandProcessor::MemoryInvalidationCallback
     if (!watched_pages_.empty()) {
       const auto [w_first, w_count] = GetPhysicalPageRange(physical_address_start, length);
       AtomicClearPageRangeBits(watched_pages_, w_first, w_count);
+      stat_watch_fault_pages_.fetch_add(w_count, std::memory_order_relaxed);
     }
+    stat_watch_faults_.fetch_add(1, std::memory_order_relaxed);
     std::lock_guard<std::mutex> lock(invalidation_mutex_);
     pending_invalidations_.push_back(
         {physical_address_start, length,
@@ -4288,13 +4292,16 @@ void NativeCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t width,
         "Native Vulkan stats (frame {}): passes={} draws={} inline_res={} sep_res={} "
         "compute_color_res={} depth_res={} dont_care_color={} dont_care_depth={} "
         "load_clear_fold={} hoist_blocked={} memexport_fast={} memexport_full={} "
-        "fence_blocks={} fence_wait_ms={} resolve_captures={} draw_ms={} swap_ms={}",
+        "fence_blocks={} fence_wait_ms={} resolve_captures={} draw_ms={} swap_ms={} "
+        "watch_faults={} watch_fault_pages={} watch_arms={} watch_arm_pages={}",
         guest_frame_count(), stat_render_passes_, stat_recorded_draws_, stat_inline_resolves_,
         stat_separate_resolves_, stat_compute_color_resolves_, stat_depth_resolves_,
         stat_dont_care_color_, stat_dont_care_depth_, stat_load_clear_folded_,
         stat_hoist_blocked_, stat_memexport_fast_, stat_memexport_full_, stat_fence_blocks_,
         stat_fence_wait_us_ / 1000, stat_resolve_captures_, stat_draw_us_ / 1000,
-        stat_swap_us_ / 1000);
+        stat_swap_us_ / 1000, stat_watch_faults_.load(std::memory_order_relaxed),
+        stat_watch_fault_pages_.load(std::memory_order_relaxed), stat_watch_arms_,
+        stat_watch_arm_pages_);
   }
   const size_t saved_pipelines = saved_pipeline_count_.load(std::memory_order_acquire);
   if (pipelines_.size() > saved_pipelines &&

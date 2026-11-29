@@ -307,6 +307,12 @@ class NativeCommandProcessor : public CommandProcessor {
   // Command processor thread wall time in IssueDraw and in the presenter's guest output refresh.
   uint64_t stat_draw_us_ = 0;
   uint64_t stat_swap_us_ = 0;
+  // Write watches: guest writes that hit a watched page (each one a fault on a guest thread under
+  // the global lock) and the pages they invalidated, and watch arming calls and pages.
+  std::atomic<uint64_t> stat_watch_faults_{0};
+  std::atomic<uint64_t> stat_watch_fault_pages_{0};
+  uint64_t stat_watch_arms_ = 0;
+  uint64_t stat_watch_arm_pages_ = 0;
   std::vector<uint64_t> shader_pages_;
   static constexpr size_t kShaderBucketCount = (kSharedVertexPageCount + 63) / 64;
   std::array<std::vector<uint64_t>, kShaderBucketCount> shader_buckets_;
