@@ -3169,7 +3169,10 @@ bool PipelineCache::PrepareRuntimeDescriptionForQueuedCreation(
     if (!translation->is_translated()) {
       std::lock_guard<std::mutex> lock(translation_request_lock_);
       if (!translation->is_translated()) {
-        translation->shader().AnalyzeUcode(ucode_disasm_buffer_);
+        // Its own buffer: this runs on a creation thread while the command processor thread may use
+        // ucode_disasm_buffer_ (upstream rexglue-sdk 55b0e8cc).
+        string::StringBuffer ucode_disasm_buffer;
+        translation->shader().AnalyzeUcode(ucode_disasm_buffer);
         if (!TranslateAnalyzedShader(*shader_translator_, *translation, dxbc_converter_, dxc_utils_,
                                      dxc_compiler_)) {
           REXGPU_ERROR("Failed to translate queued {} shader", shader_type);
