@@ -477,15 +477,19 @@ void NativeCommandProcessor::ShutdownContext() {
   REXGPU_DEBUG(
       "Native Vulkan stats: passes={} draws={} inline_res={} sep_res={} compute_color_res={} "
       "depth_res={} dont_care_color={} dont_care_depth={} load_clear_fold={} hoist_blocked={} "
-      "memexport_fast={} memexport_full={}",
+      "memexport_fast={} memexport_full={} fence_blocks={} fence_wait_ms={} resolve_captures={} "
+      "draw_ms={} swap_ms={}",
       stat_render_passes_, stat_recorded_draws_, stat_inline_resolves_, stat_separate_resolves_,
       stat_compute_color_resolves_, stat_depth_resolves_, stat_dont_care_color_,
       stat_dont_care_depth_, stat_load_clear_folded_, stat_hoist_blocked_, stat_memexport_fast_,
-      stat_memexport_full_);
+      stat_memexport_full_, stat_fence_blocks_, stat_fence_wait_us_ / 1000,
+      stat_resolve_captures_, stat_draw_us_ / 1000, stat_swap_us_ / 1000);
   stat_render_passes_ = stat_recorded_draws_ = stat_inline_resolves_ = stat_separate_resolves_ = 0;
   stat_compute_color_resolves_ = stat_depth_resolves_ = stat_dont_care_color_ =
       stat_dont_care_depth_ = 0;
   stat_load_clear_folded_ = stat_hoist_blocked_ = stat_memexport_fast_ = stat_memexport_full_ = 0;
+  stat_fence_blocks_ = stat_fence_wait_us_ = stat_resolve_captures_ = 0;
+  stat_draw_us_ = stat_swap_us_ = 0;
   last_shader_.fill(nullptr);
   last_shader_addr_key_.fill(0);
   ++fast_shader_epoch_;
@@ -1301,6 +1305,15 @@ bool NativeCommandProcessor::PreparePreuploadedConstants(const DrawInput& input,
 bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t index_count,
                                        IndexBufferInfo* index_buffer_info,
                                        bool /*major_mode_explicit*/) {
+  struct DrawTimer {
+    uint64_t& total_us;
+    std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+    ~DrawTimer() {
+      total_us += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                               std::chrono::steady_clock::now() - start)
+                               .count());
+    }
+  } draw_timer{stat_draw_us_};
   const RegisterFile& regs = *register_file_;
   const auto mode = regs.Get<reg::RB_MODECONTROL>().edram_mode;
   if (mode == xenos::EdramMode::kCopy) {
@@ -2709,6 +2722,7 @@ bool NativeCommandProcessor::CaptureResolveImage(ColorImage& image, VkOffset2D s
                                                  VkExtent2D src_extent, uint32_t scale_x,
                                                  uint32_t scale_y,
                                                  std::vector<uint8_t>& pixels_out) {
+  ++stat_resolve_captures_;
   const bool scaled = scale_x > 1 || scale_y > 1;
   const VkExtent2D guest_extent{src_extent.width / scale_x, src_extent.height / scale_y};
   if (scaled && (!cmd_blit_image_ || !guest_extent.width || !guest_extent.height)) {
@@ -4046,8 +4060,15 @@ bool NativeCommandProcessor::RetireFrame(FrameSlot& frame) {
     return true;
   }
   const auto& vk = vulkan_device_->functions();
-  const auto result =
-      vk.vkWaitForFences(vulkan_device_->device(), 1, &frame.fence, VK_TRUE, UINT64_MAX);
+  VkResult result = vk.vkGetFenceStatus(vulkan_device_->device(), frame.fence);
+  if (result == VK_NOT_READY) {
+    const auto wait_start = std::chrono::steady_clock::now();
+    result = vk.vkWaitForFences(vulkan_device_->device(), 1, &frame.fence, VK_TRUE, UINT64_MAX);
+    ++stat_fence_blocks_;
+    stat_fence_wait_us_ += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                                        std::chrono::steady_clock::now() - wait_start)
+                                        .count());
+  }
   if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST) {
     return false;
   }
@@ -4144,6 +4165,7 @@ void NativeCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t width,
       display_height = output_extent.height;
     }
   }
+  const auto swap_start = std::chrono::steady_clock::now();
   const bool ready = presenter && output_extent.width && output_extent.height &&
                      presenter->RefreshGuestOutput(
                          output_extent.width, output_extent.height, display_width, display_height,
@@ -4151,6 +4173,9 @@ void NativeCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t width,
                           frontbuffer_ptr](ui::Presenter::GuestOutputRefreshContext& context) {
                            return RenderGuestOutput(context, output_extent, frontbuffer_ptr);
                          });
+  stat_swap_us_ += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                               std::chrono::steady_clock::now() - swap_start)
+                               .count());
   const bool fresh = ready && presented_ && presented_->TakeResolvedOutput();
   if (index_cache_ && (guest_frame_count() % 60) == 0) {
     index_cache_->ClearRecentInvalidations();
@@ -4159,11 +4184,14 @@ void NativeCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t width,
     REXGPU_DEBUG(
         "Native Vulkan stats (frame {}): passes={} draws={} inline_res={} sep_res={} "
         "compute_color_res={} depth_res={} dont_care_color={} dont_care_depth={} "
-        "load_clear_fold={} hoist_blocked={} memexport_fast={} memexport_full={}",
+        "load_clear_fold={} hoist_blocked={} memexport_fast={} memexport_full={} "
+        "fence_blocks={} fence_wait_ms={} resolve_captures={} draw_ms={} swap_ms={}",
         guest_frame_count(), stat_render_passes_, stat_recorded_draws_, stat_inline_resolves_,
         stat_separate_resolves_, stat_compute_color_resolves_, stat_depth_resolves_,
         stat_dont_care_color_, stat_dont_care_depth_, stat_load_clear_folded_,
-        stat_hoist_blocked_, stat_memexport_fast_, stat_memexport_full_);
+        stat_hoist_blocked_, stat_memexport_fast_, stat_memexport_full_, stat_fence_blocks_,
+        stat_fence_wait_us_ / 1000, stat_resolve_captures_, stat_draw_us_ / 1000,
+        stat_swap_us_ / 1000);
   }
   const size_t saved_pipelines = saved_pipeline_count_.load(std::memory_order_acquire);
   if (pipelines_.size() > saved_pipelines &&

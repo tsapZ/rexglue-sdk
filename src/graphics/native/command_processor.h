@@ -296,6 +296,14 @@ class NativeCommandProcessor : public CommandProcessor {
   uint64_t stat_hoist_blocked_ = 0;
   uint64_t stat_memexport_fast_ = 0;
   uint64_t stat_memexport_full_ = 0;
+  // Fence waits that blocked the command processor thread, their total time, and synchronous
+  // resolve captures (guest CPU reads of GPU-resolved memory).
+  uint64_t stat_fence_blocks_ = 0;
+  uint64_t stat_fence_wait_us_ = 0;
+  uint64_t stat_resolve_captures_ = 0;
+  // Command processor thread wall time in IssueDraw and in the presenter's guest output refresh.
+  uint64_t stat_draw_us_ = 0;
+  uint64_t stat_swap_us_ = 0;
   std::vector<uint64_t> shader_pages_;
   static constexpr size_t kShaderBucketCount = (kSharedVertexPageCount + 63) / 64;
   std::array<std::vector<uint64_t>, kShaderBucketCount> shader_buckets_;
