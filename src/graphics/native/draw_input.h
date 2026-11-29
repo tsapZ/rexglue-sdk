@@ -728,6 +728,35 @@ struct GuestTextureKeyHash {
   }
 };
 
+// How an index cache chunk is used: bytes allocated (bump allocation, never given back while the
+// chunk is in use), bytes still held by cached entries, and whether it is being recycled.
+struct IndexChunkUse {
+  uint64_t used = 0;
+  uint64_t live = 0;
+  bool draining = false;
+};
+
+// When every index cache chunk is full and none has retired: the chunk to stop serving and
+// recycle once the draws reading it retire. It is the one with the smallest live share, so dead
+// space left by invalidated entries cannot pin chunks forever. None while another drains.
+inline std::optional<size_t> PickIndexChunkToDrain(std::span<const IndexChunkUse> chunks) {
+  std::optional<size_t> best;
+  for (size_t i = 0; i < chunks.size(); ++i) {
+    const auto& chunk = chunks[i];
+    if (chunk.draining) {
+      return std::nullopt;
+    }
+    if (!chunk.used) {
+      continue;
+    }
+    // live / used < best.live / best.used, without division.
+    if (!best || chunk.live * chunks[*best].used < chunks[*best].live * chunk.used) {
+      best = i;
+    }
+  }
+  return best;
+}
+
 // Whether two [start, start + length) physical memory ranges share any byte.
 // Empty ranges never overlap. Arithmetic is done in 64 bits so a range ending at
 // the top of the 512 MB guest address space does not wrap.

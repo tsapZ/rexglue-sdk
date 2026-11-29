@@ -100,6 +100,10 @@ class NativeIndexCache {
     VmaAllocation allocation = VK_NULL_HANDLE;
     VkDeviceSize size = 0;
     VkDeviceSize used = 0;
+    // Bytes of `used` that cached entries still hold.
+    VkDeviceSize live = 0;
+    // Its entries were dropped to recycle it; it is reset once its last draws retire.
+    bool draining = false;
     uint64_t last_use_submission = 0;
   };
   struct Entry {
@@ -109,7 +113,13 @@ class NativeIndexCache {
     uint32_t guest_start = 0;
     uint32_t guest_length = 0;
     uint64_t last_use_submission = 0;
+    VkDeviceSize size = 0;
   };
+  using EntryMap = std::unordered_map<IndexCacheKey, Entry, IndexCacheKeyHash>;
+  // Erases an entry and gives its bytes back to its chunk's live count.
+  EntryMap::iterator EraseEntry(EntryMap::iterator it);
+  // Drops the entries of the chunk with the least live data so it can be reused once retired.
+  void DrainSparsestChunk();
 
   static constexpr VkDeviceSize kChunkSize = 4 * 1024 * 1024;
   static constexpr size_t kMaxChunks = 8;
@@ -124,7 +134,7 @@ class NativeIndexCache {
   const SubmissionClock& clock_;
   WatchRangeFn watch_range_;
   std::vector<Chunk> chunks_;
-  std::unordered_map<IndexCacheKey, Entry, IndexCacheKeyHash> entries_;
+  EntryMap entries_;
   static constexpr size_t kFastCacheSize = 1024;
   struct FastCacheSlot {
     uint64_t epoch = 0;

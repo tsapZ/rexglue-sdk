@@ -35,10 +35,45 @@ bool NativeIndexCache::Initialize(bool watch_pages) {
   return true;
 }
 
+NativeIndexCache::EntryMap::iterator NativeIndexCache::EraseEntry(EntryMap::iterator it) {
+  if (it->second.chunk_index < chunks_.size()) {
+    auto& chunk = chunks_[it->second.chunk_index];
+    chunk.live -= std::min(chunk.live, it->second.size);
+  }
+  return entries_.erase(it);
+}
+
+void NativeIndexCache::DrainSparsestChunk() {
+  std::vector<IndexChunkUse> uses;
+  uses.reserve(chunks_.size());
+  for (const auto& chunk : chunks_) {
+    uses.push_back({chunk.used, chunk.live, chunk.draining});
+  }
+  const auto victim = PickIndexChunkToDrain(uses);
+  if (!victim) {
+    return;
+  }
+  bool erased = false;
+  for (auto it = entries_.begin(); it != entries_.end();) {
+    if (it->second.chunk_index == *victim) {
+      it = EraseEntry(it);
+      erased = true;
+    } else {
+      ++it;
+    }
+  }
+  if (erased) {
+    InvalidateMru();
+    RebuildCachedPages();
+  }
+  chunks_[*victim].draining = true;
+}
+
 void NativeIndexCache::InvalidateAll() {
   InvalidateMru();
   entries_.clear();
   for (auto& chunk : chunks_) {
+    chunk.live = 0;
     // A chunk that queued or in-flight draws still read keeps its contents; new indices go
     // after them, and the chunk is recycled once its submission retires.
     if (chunk.last_use_submission <= clock_.retired) {
@@ -89,7 +124,7 @@ void NativeIndexCache::Invalidate(uint32_t start, uint32_t length) {
   bool erased = false;
   for (auto it = entries_.begin(); it != entries_.end();) {
     if (RangesOverlap(start, length, it->second.guest_start, it->second.guest_length)) {
-      it = entries_.erase(it);
+      it = EraseEntry(it);
       erased = true;
     } else {
       ++it;
@@ -106,11 +141,20 @@ bool NativeIndexCache::AllocateInChunks(VkDeviceSize byte_size, size_t& chunk_in
   const VkDeviceSize aligned_size = rex::align(byte_size, VkDeviceSize(4));
   for (size_t i = 0; i < chunks_.size(); ++i) {
     auto& chunk = chunks_[i];
+    if (chunk.last_use_submission <= clock_.retired && !chunk.live) {
+      // Nothing cached and nothing in flight reads it: start over.
+      chunk.used = 0;
+      chunk.draining = false;
+    }
+    if (chunk.draining) {
+      continue;
+    }
     if (chunk.size - chunk.used >= aligned_size) {
       chunk_index_out = i;
       buffer_out = chunk.buffer;
       offset_out = chunk.used;
       chunk.used += aligned_size;
+      chunk.live += aligned_size;
       chunk.last_use_submission = clock_.next;
       return true;
     }
@@ -137,6 +181,7 @@ bool NativeIndexCache::AllocateInChunks(VkDeviceSize byte_size, size_t& chunk_in
       return false;
     }
     chunk.used = aligned_size;
+    chunk.live = aligned_size;
     chunk.last_use_submission = clock_.next;
     chunk_index_out = chunks_.size();
     buffer_out = chunk.buffer;
@@ -151,7 +196,7 @@ bool NativeIndexCache::AllocateInChunks(VkDeviceSize byte_size, size_t& chunk_in
       bool erased = false;
       for (auto it = entries_.begin(); it != entries_.end();) {
         if (it->second.chunk_index == i) {
-          it = entries_.erase(it);
+          it = EraseEntry(it);
           erased = true;
         } else {
           ++it;
@@ -162,6 +207,8 @@ bool NativeIndexCache::AllocateInChunks(VkDeviceSize byte_size, size_t& chunk_in
         RebuildCachedPages();
       }
       chunk.used = aligned_size;
+      chunk.live = aligned_size;
+      chunk.draining = false;
       chunk.last_use_submission = clock_.next;
       chunk_index_out = i;
       buffer_out = chunk.buffer;
@@ -169,6 +216,10 @@ bool NativeIndexCache::AllocateInChunks(VkDeviceSize byte_size, size_t& chunk_in
       return true;
     }
   }
+  // Every chunk is in use: hot entries keep bumping their chunk's last use, so a chunk with
+  // mostly dead space would never retire. Recycle the sparsest one; this index buffer streams
+  // through the upload pool this time.
+  DrainSparsestChunk();
   return false;
 }
 
@@ -252,8 +303,18 @@ bool NativeIndexCache::GetOrCreate(const IndexCacheKey& key, std::span<const uin
                        key.reset_index);
   }
   AtomicSetPageRangeBits(cached_pages_, first_page, page_count);
-  auto [inserted, _] = entries_.emplace(
-      key, Entry{chunk_index, dst_buffer, dst_offset, key.guest_base, guest_length, clock_.next});
+  const VkDeviceSize entry_size = rex::align(host_bytes, VkDeviceSize(4));
+  auto [inserted, is_new] =
+      entries_.emplace(key, Entry{chunk_index, dst_buffer, dst_offset, key.guest_base,
+                                  guest_length, clock_.next, entry_size});
+  if (!is_new) {
+    // Replaced: the old bytes are dead, the new allocation is live (counted when allocated).
+    chunks_[inserted->second.chunk_index].live -=
+        std::min(chunks_[inserted->second.chunk_index].live, inserted->second.size);
+    inserted->second =
+        Entry{chunk_index, dst_buffer, dst_offset, key.guest_base, guest_length, clock_.next,
+              entry_size};
+  }
   fast_cache_[IndexCacheKeyHash{}(key) & (kFastCacheSize - 1)] = {fast_cache_epoch_, key,
                                                                   &inserted->second};
   binding_out = {true, dst_buffer, dst_offset,

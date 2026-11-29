@@ -2271,3 +2271,23 @@ TEST_CASE("Native memexport merge keeps bytes the guest CPU wrote", "[gpu][nativ
                                });
   CHECK(runs.empty());
 }
+
+TEST_CASE("Native index cache recycles the chunk with the least live data", "[gpu][native]") {
+  using native::IndexChunkUse;
+  // Chunk 1 holds one hot 64 KiB buffer in 4 MiB of dead space: it is drained, not the
+  // denser chunks, even though every chunk is in use every frame.
+  std::vector<IndexChunkUse> chunks{
+      {4u << 20, 3u << 20, false},
+      {4u << 20, 64u << 10, false},
+      {4u << 20, 2u << 20, false},
+  };
+  CHECK(native::PickIndexChunkToDrain(chunks) == size_t(1));
+  // Only one chunk drains at a time.
+  chunks[2].draining = true;
+  CHECK_FALSE(native::PickIndexChunkToDrain(chunks).has_value());
+  // Empty chunks are not candidates; a smaller chunk with the same share is as good.
+  const std::vector<IndexChunkUse> mixed{{0, 0, false}, {8u << 20, 4u << 20, false},
+                                         {4u << 20, 1u << 20, false}};
+  CHECK(native::PickIndexChunkToDrain(mixed) == size_t(2));
+  CHECK_FALSE(native::PickIndexChunkToDrain(std::vector<IndexChunkUse>{}).has_value());
+}
