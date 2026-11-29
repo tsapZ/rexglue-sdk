@@ -192,27 +192,6 @@ bool SupportsResolveFormatBlit(const ui::vulkan::VulkanDevice& device, VkFormat 
          (destination_properties.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT) != 0;
 }
 
-VkClearColorValue UnpackColor(VkFormat format, uint32_t packed, uint32_t packed_hi = 0) {
-  switch (format) {
-    case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
-      return {{float(packed & 1023) / 1023.0f, float((packed >> 10) & 1023) / 1023.0f,
-               float((packed >> 20) & 1023) / 1023.0f, float(packed >> 30) / 3.0f}};
-    case VK_FORMAT_R16G16_SFLOAT:
-      return {{rex::xenos_half_to_float(uint16_t(packed)),
-               rex::xenos_half_to_float(uint16_t(packed >> 16)), 0, 0}};
-    case VK_FORMAT_R16G16B16A16_SFLOAT:
-      return {{rex::xenos_half_to_float(uint16_t(packed)),
-               rex::xenos_half_to_float(uint16_t(packed >> 16)),
-               rex::xenos_half_to_float(uint16_t(packed_hi)),
-               rex::xenos_half_to_float(uint16_t(packed_hi >> 16))}};
-    case VK_FORMAT_R32_SFLOAT:
-      return {{std::bit_cast<float>(packed), 0, 0, 0}};
-    default:
-      return {{float(packed & 255) / 255.0f, float((packed >> 8) & 255) / 255.0f,
-               float((packed >> 16) & 255) / 255.0f, float(packed >> 24) / 255.0f}};
-  }
-}
-
 }  // namespace
 
 NativeCommandProcessor::NativeCommandProcessor(NativeGraphicsSystem* graphics_system,
@@ -2336,12 +2315,8 @@ bool NativeCommandProcessor::IssueCopy() {
                target_cache_->GetDepthFormat(depth_format),
                VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, false,
                (rect->y + rect->height + sy - 1) / sy, copy_scaled);
-    const uint32_t packed_depth = copy.rb_depth_clear >> 8;
-    const float depth_value = depth_format == xenos::DepthRenderTargetFormat::kD24FS8
-                                  ? xenos::Float20e4To32(packed_depth) * 0.5f
-                                  : float(packed_depth) / 16777215.0f;
     VkClearValue depth_clear_value{};
-    depth_clear_value.depthStencil = {depth_value, copy.rb_depth_clear & 255};
+    depth_clear_value.depthStencil = GetEdramDepthClearValue(depth_format, copy.rb_depth_clear);
     depth_clear = QueuedTargetClear{
         std::move(depth),
         {{int32_t(rect->x), int32_t(rect->y)}, {rect->width, rect->height}},
@@ -2397,7 +2372,7 @@ bool NativeCommandProcessor::IssueCopy() {
                      color_is_64bpp, (rect->y + rect->height + sy - 1) / sy, copy_scaled);
           VkClearValue color_clear_value{};
           color_clear_value.color =
-              UnpackColor(color_format, copy.rb_color_clear, copy.rb_color_clear_lo);
+              UnpackEdramClearColor(color_format, copy.rb_color_clear, copy.rb_color_clear_lo);
           pending_.emplace_back(QueuedTargetClear{
               std::move(color),
               {{int32_t(rect->x), int32_t(rect->y)}, {rect->width, rect->height}},
@@ -2686,7 +2661,7 @@ bool NativeCommandProcessor::IssueCopy() {
                     destination_offset,
                     extent,
                     copy.IsClearingColor(),
-                    UnpackColor(color_format, copy.rb_color_clear, copy.rb_color_clear_lo),
+                    UnpackEdramClearColor(color_format, copy.rb_color_clear, copy.rb_color_clear_lo),
                     depth_descriptor,
                     depth_sample,
                     depth_format == xenos::DepthRenderTargetFormat::kD24FS8 ? 2.0f : 1.0f,

@@ -98,3 +98,59 @@ if(REXGLUE_GLSLC AND REXGLUE_GLSLANG_VALIDATOR AND Python3_Interpreter_FOUND)
                 --check --root ${REXGLUE_ROOT})
     set_tests_properties(unit.native_shaders_up_to_date PROPERTIES LABELS "unit" TIMEOUT 60)
 endif()
+
+# rexgpu-native units that need a Vulkan device (NativeTargetCache, ColorImage). The plugin
+# hides its symbols, so the units are compiled into their own test executable. A test skips
+# when no Vulkan device is available; where Mesa's lavapipe is installed, the tests run on it
+# so results do not depend on the host GPU.
+if(REXGLUE_USE_VULKAN)
+    add_executable(native_vulkan_tests
+        graphics/native_vulkan_test.cpp
+        ${PROJECT_SOURCE_DIR}/src/graphics/native/color_image.cpp
+        ${PROJECT_SOURCE_DIR}/src/graphics/native/target_cache.cpp
+        ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/shader.cpp
+    )
+    target_include_directories(native_vulkan_tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/include
+        ${PROJECT_SOURCE_DIR}/src
+        ${PROJECT_SOURCE_DIR}/src/graphics/native
+        ${CMAKE_CURRENT_SOURCE_DIR}
+    )
+    target_link_libraries(native_vulkan_tests PRIVATE
+        rexruntime
+        xxHash::xxhash
+        Vulkan::Headers
+        glslang::SPIRV
+        GPUOpen::VulkanMemoryAllocator
+        Catch2::Catch2WithMain
+    )
+    target_compile_options(native_vulkan_tests PRIVATE
+        -UTRACY_ENABLE -UREXGLUE_ENABLE_PROFILING
+        -UREXGLUE_ENABLE_PERF_COUNTERS -UREXGLUE_PROFILE_GUEST_FUNCTIONS
+    )
+    set_target_properties(native_vulkan_tests PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY $<TARGET_FILE_DIR:rexruntime>
+    )
+    if(UNIX AND NOT APPLE)
+        set_target_properties(native_vulkan_tests PROPERTIES
+            INSTALL_RPATH "$ORIGIN"
+            BUILD_WITH_INSTALL_RPATH ON
+        )
+    endif()
+    set(REXGLUE_NATIVE_VULKAN_TEST_ENV "")
+    foreach(lvp_icd /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+                    /usr/share/vulkan/icd.d/lvp_icd.aarch64.json)
+        if(EXISTS ${lvp_icd} AND NOT REXGLUE_NATIVE_VULKAN_TEST_ENV)
+            set(REXGLUE_NATIVE_VULKAN_TEST_ENV "VK_DRIVER_FILES=${lvp_icd}")
+        endif()
+    endforeach()
+    # Labels: "unit" plus the test tags (gpu, native, vulkan), so `ctest -L vulkan` selects them.
+    catch_discover_tests(native_vulkan_tests
+        TEST_PREFIX "vulkan."
+        ADD_TAGS_AS_LABELS
+        PROPERTIES
+            LABELS "unit"
+            TIMEOUT 120
+            ENVIRONMENT "${REXGLUE_NATIVE_VULKAN_TEST_ENV}"
+    )
+endif()

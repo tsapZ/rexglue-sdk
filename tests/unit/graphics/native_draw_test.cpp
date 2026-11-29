@@ -2175,3 +2175,39 @@ TEST_CASE("Native memexport tracker keeps the newest source per byte", "[gpu][na
   tracker.clear();
   CHECK(tracker.empty());
 }
+
+TEST_CASE("Native resolve clear values unpack RB_DEPTH_CLEAR and RB_COLOR_CLEAR",
+          "[gpu][native]") {
+  using xenos::DepthRenderTargetFormat;
+  // Kept when a resolve fails, so they must match what the resolve would have cleared.
+  auto d24 = native::GetEdramDepthClearValue(DepthRenderTargetFormat::kD24S8, 0xFFFFFF80u);
+  CHECK(d24.depth == 1.0f);
+  CHECK(d24.stencil == 0x80u);
+  d24 = native::GetEdramDepthClearValue(DepthRenderTargetFormat::kD24S8, 0x00000001u);
+  CHECK(d24.depth == 0.0f);
+  CHECK(d24.stencil == 1u);
+  // D24FS8 depth is halved in the host image: guest 1.0 clears to 0.5.
+  const uint32_t one_20e4 = xenos::Float32To20e4(1.0f, true);
+  auto f24 = native::GetEdramDepthClearValue(DepthRenderTargetFormat::kD24FS8,
+                                             (one_20e4 << 8) | 0xFFu);
+  CHECK(f24.depth == 0.5f);
+  CHECK(f24.stencil == 0xFFu);
+
+  auto rgba8 = native::UnpackEdramClearColor(VK_FORMAT_R8G8B8A8_UNORM, 0x80FF0000u);
+  CHECK(rgba8.float32[0] == 0.0f);
+  CHECK(rgba8.float32[2] == 1.0f);
+  CHECK(rgba8.float32[3] == Catch::Approx(128.0f / 255.0f));
+  auto rgb10 = native::UnpackEdramClearColor(VK_FORMAT_A2B10G10R10_UNORM_PACK32, 0xC00003FFu);
+  CHECK(rgb10.float32[0] == 1.0f);
+  CHECK(rgb10.float32[1] == 0.0f);
+  CHECK(rgb10.float32[3] == 1.0f);
+  auto r32 = native::UnpackEdramClearColor(VK_FORMAT_R32_SFLOAT, std::bit_cast<uint32_t>(-2.5f));
+  CHECK(r32.float32[0] == -2.5f);
+  // 64bpp: the high word holds blue and alpha.
+  auto rgba16 =
+      native::UnpackEdramClearColor(VK_FORMAT_R16G16B16A16_SFLOAT, 0x3C000000u, 0x3C003800u);
+  CHECK(rgba16.float32[0] == 0.0f);
+  CHECK(rgba16.float32[1] == 1.0f);
+  CHECK(rgba16.float32[2] == 0.5f);
+  CHECK(rgba16.float32[3] == 1.0f);
+}

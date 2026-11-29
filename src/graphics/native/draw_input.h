@@ -15,6 +15,7 @@
 #include <xxhash.h>
 
 #include <rex/graphics/edram_layout.h>
+#include <rex/math.h>
 #include <rex/graphics/pipeline/texture/util.h>
 #include <rex/graphics/register_file.h>
 #include <rex/graphics/registers.h>
@@ -1554,6 +1555,42 @@ constexpr bool IsAliased4xColorDepthClear(bool use_color, bool has_pixel_shader,
           ((!depth_control.z_enable || depth_control.zfunc == xenos::CompareFunction::kAlways) &&
            (!depth_control.stencil_enable ||
             depth_control.stencilfunc == xenos::CompareFunction::kAlways)));
+}
+
+// The host clear value for a resolve's RB_DEPTH_CLEAR word (depth in the upper 24 bits,
+// stencil in the lower 8). D24FS8 depth is stored halved in the host depth image (the
+// render target keeps float24 depth in [0, 2) scaled to [0, 1)).
+inline VkClearDepthStencilValue GetEdramDepthClearValue(xenos::DepthRenderTargetFormat format,
+                                                        uint32_t rb_depth_clear) {
+  const uint32_t packed_depth = rb_depth_clear >> 8;
+  const float depth = format == xenos::DepthRenderTargetFormat::kD24FS8
+                          ? xenos::Float20e4To32(packed_depth) * 0.5f
+                          : float(packed_depth) / 16777215.0f;
+  return {depth, rb_depth_clear & 255};
+}
+
+// The host clear color for a resolve's RB_COLOR_CLEAR (and RB_COLOR_CLEAR_LO for 64bpp)
+// in the host format of the render target.
+inline VkClearColorValue UnpackEdramClearColor(VkFormat format, uint32_t packed,
+                                               uint32_t packed_hi = 0) {
+  switch (format) {
+    case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+      return {{float(packed & 1023) / 1023.0f, float((packed >> 10) & 1023) / 1023.0f,
+               float((packed >> 20) & 1023) / 1023.0f, float(packed >> 30) / 3.0f}};
+    case VK_FORMAT_R16G16_SFLOAT:
+      return {{rex::xenos_half_to_float(uint16_t(packed)),
+               rex::xenos_half_to_float(uint16_t(packed >> 16)), 0, 0}};
+    case VK_FORMAT_R16G16B16A16_SFLOAT:
+      return {{rex::xenos_half_to_float(uint16_t(packed)),
+               rex::xenos_half_to_float(uint16_t(packed >> 16)),
+               rex::xenos_half_to_float(uint16_t(packed_hi)),
+               rex::xenos_half_to_float(uint16_t(packed_hi >> 16))}};
+    case VK_FORMAT_R32_SFLOAT:
+      return {{std::bit_cast<float>(packed), 0, 0, 0}};
+    default:
+      return {{float(packed & 255) / 255.0f, float((packed >> 8) & 255) / 255.0f,
+               float((packed >> 16) & 255) / 255.0f, float(packed >> 24) / 255.0f}};
+  }
 }
 
 // Index of the shader packing mode that unpacks a 32-bit EDRAM clear color into
