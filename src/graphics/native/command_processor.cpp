@@ -1064,7 +1064,9 @@ bool NativeCommandProcessor::EnsureSharedVertexRange(uint32_t address, uint32_t 
         // invalidates them before a later draw reads stale vertices.
         WatchPhysicalRange(chunk_addr, chunk_size);
         std::memcpy(dst, bytes.data(), chunk_size);
-        const bool hoist_safe = !OverlapsCurrentRunVertexReads(chunk_addr, chunk_size);
+        // A refill that needs memexport output restored stays in order with the restore.
+        const bool hoist_safe = !OverlapsCurrentRunVertexReads(chunk_addr, chunk_size) &&
+                                !memexport_gpu_newer_.Overlaps(chunk_addr, chunk_size);
         if (!hoist_safe) {
           ++stat_hoist_blocked_;
         }
@@ -1072,6 +1074,28 @@ bool NativeCommandProcessor::EnsureSharedVertexRange(uint32_t address, uint32_t 
             QueuedBufferUpload{src_buffer, src_offset, chunk_addr, chunk_size, hoist_safe});
         if (!hoist_safe) {
           ClearCurrentRunVertexReadPages();
+        }
+        // Guest RAM is older than the GPU's memexport output in these bytes: put the output
+        // back over the refill from the slot that holds it.
+        std::unordered_map<VkBuffer, std::vector<VkBufferCopy>> restores;
+        memexport_gpu_newer_.ForEachOverlap(
+            chunk_addr, chunk_size, [&](const MemexportTracker::Segment& segment) {
+              const auto it = memexport_readbacks_.find(segment.source.key);
+              if (it == memexport_readbacks_.end() ||
+                  segment.source.slot >= it->second.slots.size()) {
+                return;
+              }
+              auto& slot = it->second.slots[segment.source.slot];
+              if (slot.buffer == VK_NULL_HANDLE ||
+                  segment.source.offset + segment.length > slot.size) {
+                return;
+              }
+              slot.last_read = clock_.next;
+              restores[slot.buffer].push_back(
+                  {segment.source.offset, VkDeviceSize(segment.start), segment.length});
+            });
+        for (auto& [buffer, regions] : restores) {
+          pending_.emplace_back(QueuedSharedVertexRestore{buffer, std::move(regions)});
         }
         return true;
       });
@@ -1343,6 +1367,9 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   if (ps && !ps->is_ucode_analyzed()) {
     string::StringBuffer disassembly;
     ps->AnalyzeUcode(disassembly);
+  }
+  if (!SyncMemexportForDraw(vs, ps, index_buffer_info)) {
+    return false;
   }
   const bool raw_has_ps = ps != nullptr;
   if (ps && !draw_util::IsPixelShaderNeededWithRasterization(*ps, regs)) {
@@ -1974,6 +2001,11 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
         texture_cache_->InvalidateTextures(range.base_address_dwords << 2, range.size_bytes);
         texture_cache_->InvalidateResolvedTextures(range.base_address_dwords << 2,
                                                    range.size_bytes);
+        // Index buffers decoded from these bytes are stale too; the next decode waits for the
+        // output to reach guest RAM (SyncMemexportForDraw).
+        if (index_cache_) {
+          index_cache_->Invalidate(range.base_address_dwords << 2, range.size_bytes);
+        }
       }
       if (IsReadbackMemexportEnabled(false) && !memexport_ranges.empty()) {
         const bool ok = REXCVAR_GET(readback_memexport_fast)
@@ -2758,27 +2790,182 @@ uint64_t NativeCommandProcessor::PollCompletedSubmission() const {
   return completed;
 }
 
+void NativeCommandProcessor::DestroyMemexportSlot(MemexportReadbackSlot& slot) {
+  const auto& vk = vulkan_device_->functions();
+  const VkDevice device = vulkan_device_->device();
+  if (slot.mapped && slot.memory != VK_NULL_HANDLE) {
+    vk.vkUnmapMemory(device, slot.memory);
+  }
+  if (slot.buffer != VK_NULL_HANDLE) {
+    vk.vkDestroyBuffer(device, slot.buffer, nullptr);
+  }
+  if (slot.memory != VK_NULL_HANDLE) {
+    vk.vkFreeMemory(device, slot.memory, nullptr);
+  }
+  slot = {};
+}
+
+void NativeCommandProcessor::CopyToGuest(uint32_t address, const uint8_t* bytes,
+                                         uint32_t length) {
+  if (!length || !IsPhysicalRange(address, length)) {
+    return;
+  }
+  const auto access =
+      memory_->GetPhysicalHeap()->QueryRangeAccess(address, address + length - 1);
+  if (access == memory::PageAccess::kReadWrite ||
+      access == memory::PageAccess::kExecuteReadWrite) {
+    std::memcpy(memory_->TranslatePhysical(address), bytes, length);
+  }
+}
+
 void NativeCommandProcessor::DestroyMemexportReadbacks() {
   if (!vulkan_device_) {
     memexport_readbacks_.clear();
+    memexport_gpu_newer_.clear();
     return;
   }
-  const auto& vk = vulkan_device_->functions();
-  const VkDevice device = vulkan_device_->device();
+  // Callers wait for all submissions first, so the newest output of every tracked byte is in
+  // its slot: guest RAM gets it before the slots go.
+  MakeGuestCurrent(0, kPhysicalMemorySize, false);
+  memexport_gpu_newer_.clear();
   for (auto& [key, entry] : memexport_readbacks_) {
-    for (uint32_t s = 0; s < kMemexportReadbackSlots; ++s) {
-      if (entry.mapped[s] && entry.memories[s] != VK_NULL_HANDLE) {
-        vk.vkUnmapMemory(device, entry.memories[s]);
-      }
-      if (entry.buffers[s] != VK_NULL_HANDLE) {
-        vk.vkDestroyBuffer(device, entry.buffers[s], nullptr);
-      }
-      if (entry.memories[s] != VK_NULL_HANDLE) {
-        vk.vkFreeMemory(device, entry.memories[s], nullptr);
-      }
+    for (auto& slot : entry.slots) {
+      DestroyMemexportSlot(slot);
     }
   }
   memexport_readbacks_.clear();
+}
+
+bool NativeCommandProcessor::MakeGuestCurrent(uint32_t address, uint32_t length, bool wait) {
+  if (memexport_gpu_newer_.empty() || !memexport_gpu_newer_.Overlaps(address, length)) {
+    return true;
+  }
+  std::vector<MemexportTracker::Segment> segments;
+  memexport_gpu_newer_.ForEachOverlap(
+      address, length, [&](const MemexportTracker::Segment& segment) { segments.push_back(segment); });
+  uint64_t completed = PollCompletedSubmission();
+  const auto find_slot = [this](const MemexportTracker::Source& source) -> MemexportReadbackSlot* {
+    const auto it = memexport_readbacks_.find(source.key);
+    if (it == memexport_readbacks_.end() || source.slot >= it->second.slots.size()) {
+      return nullptr;
+    }
+    return &it->second.slots[source.slot];
+  };
+  if (wait && std::ranges::any_of(segments, [&](const MemexportTracker::Segment& segment) {
+        const auto* slot = find_slot(segment.source);
+        return slot && slot->submission_written > completed;
+      })) {
+    if (!pending_.empty()) {
+      if (!BeginCommands()) {
+        return false;
+      }
+      RecordPending();
+      if (!SubmitCommands()) {
+        return false;
+      }
+    }
+    if (!RetireAllSubmissions()) {
+      return false;
+    }
+    completed = clock_.retired;
+  }
+  const auto& vk = vulkan_device_->functions();
+  for (const auto& segment : segments) {
+    auto* slot = find_slot(segment.source);
+    if (!slot || !slot->mapped || slot->submission_written > completed ||
+        segment.source.offset + segment.length > slot->size) {
+      continue;
+    }
+    if (!slot->host_coherent) {
+      const VkMappedMemoryRange whole{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr,
+                                      slot->memory, 0, VK_WHOLE_SIZE};
+      vk.vkInvalidateMappedMemoryRanges(vulkan_device_->device(), 1, &whole);
+    }
+    CopyToGuest(segment.start,
+                static_cast<const uint8_t*>(slot->mapped) + segment.source.offset,
+                segment.length);
+    memexport_gpu_newer_.Erase(segment.start, segment.length);
+  }
+  return true;
+}
+
+bool NativeCommandProcessor::SyncMemexportForDraw(const SpirvShader& vs, const SpirvShader* ps,
+                                                  const IndexBufferInfo* index_buffer_info) {
+  if (memexport_gpu_newer_.empty()) {
+    return true;
+  }
+  const RegisterFile& regs = *register_file_;
+  bool overlaps = false;
+  const auto check_shader = [&](const SpirvShader& shader) {
+    for (const auto& binding : shader.texture_bindings()) {
+      const auto fetch = regs.GetTextureFetch(binding.fetch_constant);
+      if (fetch.type != xenos::FetchConstantType::kTexture) {
+        continue;
+      }
+      uint32_t width_minus_1, height_minus_1, depth_minus_1, base_page, mip_page, mip_min,
+          mip_max;
+      texture_util::GetSubresourcesFromFetchConstant(fetch, &width_minus_1, &height_minus_1,
+                                                     &depth_minus_1, &base_page, &mip_page,
+                                                     &mip_min, &mip_max);
+      const auto layout = texture_util::GetGuestTextureLayout(
+          fetch.dimension, fetch.pitch, width_minus_1 + 1, height_minus_1 + 1, depth_minus_1 + 1,
+          fetch.tiled, fetch.format, fetch.packed_mips, base_page != 0, mip_max);
+      if (base_page &&
+          memexport_gpu_newer_.Overlaps(base_page << 12, layout.base.level_data_extent_bytes)) {
+        overlaps = true;
+      }
+      if (mip_page && layout.max_level > 0 &&
+          memexport_gpu_newer_.Overlaps(mip_page << 12, layout.mips_total_extent_bytes)) {
+        overlaps = true;
+      }
+    }
+  };
+  check_shader(vs);
+  if (ps) {
+    check_shader(*ps);
+  }
+  if (index_buffer_info && index_buffer_info->length &&
+      memexport_gpu_newer_.Overlaps(index_buffer_info->guest_base, index_buffer_info->length)) {
+    overlaps = true;
+  }
+  if (!overlaps) {
+    return true;
+  }
+  // The decoders read guest RAM, which only gets memexport output a few submissions later.
+  // Nothing of this draw is queued yet, so pending work can be submitted and awaited here.
+  return MakeGuestCurrent(0, kPhysicalMemorySize, true);
+}
+
+void NativeCommandProcessor::RecordSharedVertexRestore(const QueuedSharedVertexRestore& restore) {
+  const auto& vk = vulkan_device_->functions();
+  std::array<VkBufferMemoryBarrier, 2> before{};
+  for (auto& barrier : before) {
+    barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+    barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.size = VK_WHOLE_SIZE;
+  }
+  // The refill upload and draws wrote the shared buffer; the memexport copy wrote the slot.
+  before[0].buffer = shared_vertex_->buffer();
+  before[0].srcAccessMask =
+      VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+  before[0].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+  before[1].buffer = restore.src_buffer;
+  before[1].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+  before[1].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+  vk.vkCmdPipelineBarrier(command_buffer_,
+                          kSharedMemoryShaderStages | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                          VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, uint32_t(before.size()),
+                          before.data(), 0, nullptr);
+  vk.vkCmdCopyBuffer(command_buffer_, restore.src_buffer, shared_vertex_->buffer(),
+                     uint32_t(restore.regions.size()), restore.regions.data());
+  VkBufferMemoryBarrier after{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+  after.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+  after.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+  after.srcQueueFamilyIndex = after.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  after.buffer = shared_vertex_->buffer();
+  after.size = VK_WHOLE_SIZE;
+  vk.vkCmdPipelineBarrier(command_buffer_, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                          kSharedMemoryShaderStages, 0, 0, nullptr, 1, &after, 0, nullptr);
 }
 
 void NativeCommandProcessor::RecordMemexportCopy(const QueuedMemexportCopy& copy) {
@@ -2804,136 +2991,133 @@ bool NativeCommandProcessor::ReadBackMemexportFast(
   if (!total_size) {
     return true;
   }
-  const uint64_t key =
-      (uint64_t(ranges.front().base_address_dwords) << 32) | uint32_t(total_size);
+  // The whole range list is the key: lists with the same base and total size but a different
+  // split must not share slots, which are read back with the list's own split.
+  uint64_t key = XXH3_64bits(&ranges.front(), ranges.size() * sizeof(ranges.front()));
   const auto& vk = vulkan_device_->functions();
   const VkDevice device = vulkan_device_->device();
+  const auto slot_busy_after = [](const MemexportReadbackSlot& slot, uint64_t submission) {
+    return slot.submission_written > submission || slot.last_read > submission;
+  };
   if (memexport_readbacks_.size() > 64) {
     for (auto it = memexport_readbacks_.begin(); it != memexport_readbacks_.end();) {
-      if (it->first != key && it->second.last_use_submission + 120 < clock_.next) {
-        bool all_retired = true;
-        for (uint32_t s = 0; s < kMemexportReadbackSlots; ++s) {
-          if (it->second.submission_written[s] > clock_.retired) {
-            all_retired = false;
-            break;
-          }
+      if (it->first != key && it->second.last_use_submission + 120 < clock_.next &&
+          std::ranges::none_of(it->second.slots, [&](const MemexportReadbackSlot& slot) {
+            return slot_busy_after(slot, clock_.retired);
+          })) {
+        const uint64_t evicted = it->first;
+        MakeGuestCurrent(0, kPhysicalMemorySize, false);
+        memexport_gpu_newer_.EraseIf(
+            [evicted](const MemexportTracker::Source& source) { return source.key == evicted; });
+        for (auto& slot : it->second.slots) {
+          DestroyMemexportSlot(slot);
         }
-        if (all_retired) {
-          for (uint32_t s = 0; s < kMemexportReadbackSlots; ++s) {
-            if (it->second.mapped[s] && it->second.memories[s] != VK_NULL_HANDLE) {
-              vk.vkUnmapMemory(device, it->second.memories[s]);
-            }
-            if (it->second.buffers[s] != VK_NULL_HANDLE) {
-              vk.vkDestroyBuffer(device, it->second.buffers[s], nullptr);
-            }
-            if (it->second.memories[s] != VK_NULL_HANDLE) {
-              vk.vkFreeMemory(device, it->second.memories[s], nullptr);
-            }
-          }
-          it = memexport_readbacks_.erase(it);
-          continue;
-        }
+        it = memexport_readbacks_.erase(it);
+        continue;
       }
       ++it;
     }
   }
   const uint64_t completed = PollCompletedSubmission();
-  auto& entry = memexport_readbacks_[key];
+  auto [entry_it, inserted] = memexport_readbacks_.try_emplace(key);
+  auto& entry = entry_it->second;
+  if (inserted) {
+    entry.ranges.assign(ranges.begin(), ranges.end());
+  } else if (!std::ranges::equal(entry.ranges, ranges, [](const auto& a, const auto& b) {
+               return a.base_address_dwords == b.base_address_dwords &&
+                      a.size_bytes == b.size_bytes;
+             })) {
+    // A hash collision: keep the existing slots and read this one back synchronously.
+    return ReadBackMemexport(ranges);
+  }
   entry.last_use_submission = clock_.next;
   uint32_t write_slot = UINT32_MAX;
-  for (uint32_t i = 0; i < kMemexportReadbackSlots; ++i) {
-    const uint32_t s = (entry.next_write_slot + i) % kMemexportReadbackSlots;
-    if (entry.submission_written[s] <= completed) {
+  for (uint32_t i = 0; i < entry.slots.size(); ++i) {
+    const uint32_t s = (entry.next_write_slot + i) % uint32_t(entry.slots.size());
+    if (!slot_busy_after(entry.slots[s], completed)) {
       write_slot = s;
       break;
     }
   }
   if (write_slot == UINT32_MAX) {
-    return ReadBackMemexport(ranges);
-  }
-  if (entry.buffers[write_slot] == VK_NULL_HANDLE || entry.sizes[write_slot] < total_size) {
-    if (entry.mapped[write_slot] && entry.memories[write_slot] != VK_NULL_HANDLE) {
-      vk.vkUnmapMemory(device, entry.memories[write_slot]);
-      entry.mapped[write_slot] = nullptr;
-    }
-    if (entry.buffers[write_slot] != VK_NULL_HANDLE) {
-      vk.vkDestroyBuffer(device, entry.buffers[write_slot], nullptr);
-      entry.buffers[write_slot] = VK_NULL_HANDLE;
-    }
-    if (entry.memories[write_slot] != VK_NULL_HANDLE) {
-      vk.vkFreeMemory(device, entry.memories[write_slot], nullptr);
-      entry.memories[write_slot] = VK_NULL_HANDLE;
-    }
-    entry.sizes[write_slot] = 0;
-    entry.submission_written[write_slot] = 0;
-    entry.written_size[write_slot] = 0;
-    const VkDeviceSize alloc_size = rex::align<VkDeviceSize>(total_size, 4096);
-    VkBuffer buf = VK_NULL_HANDLE;
-    VkDeviceMemory mem = VK_NULL_HANDLE;
-    uint32_t mem_type = UINT32_MAX;
-    void* mapped = nullptr;
-    if (!ui::vulkan::util::CreateDedicatedAllocationBuffer(
-            vulkan_device_, alloc_size, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-            ui::vulkan::util::MemoryPurpose::kReadback, buf, mem, &mem_type) ||
-        vk.vkMapMemory(device, mem, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS) {
-      if (buf != VK_NULL_HANDLE) {
-        vk.vkDestroyBuffer(device, buf, nullptr);
-      }
-      if (mem != VK_NULL_HANDLE) {
-        vk.vkFreeMemory(device, mem, nullptr);
-      }
+    if (entry.slots.size() >= kMaxMemexportReadbackSlots) {
       return ReadBackMemexport(ranges);
     }
-    entry.buffers[write_slot] = buf;
-    entry.memories[write_slot] = mem;
-    entry.mapped[write_slot] = mapped;
-    entry.sizes[write_slot] = alloc_size;
-    entry.host_coherent[write_slot] =
-        mem_type < 32 && (vulkan_device_->memory_types().host_coherent & (UINT32_C(1) << mem_type)) != 0;
+    // More draws with these ranges are in flight than there are slots: add one rather than
+    // waiting for the GPU.
+    write_slot = uint32_t(entry.slots.size());
+    entry.slots.emplace_back();
+  }
+  auto& slot = entry.slots[write_slot];
+  if (slot.buffer == VK_NULL_HANDLE || slot.size < total_size) {
+    // The slot's last output is complete: guest RAM takes whatever is still tracked to it.
+    MakeGuestCurrent(0, kPhysicalMemorySize, false);
+    memexport_gpu_newer_.EraseIf([key, write_slot](const MemexportTracker::Source& source) {
+      return source.key == key && source.slot == write_slot;
+    });
+    DestroyMemexportSlot(slot);
+    const VkDeviceSize alloc_size = rex::align<VkDeviceSize>(total_size, 4096);
+    uint32_t mem_type = UINT32_MAX;
+    if (!ui::vulkan::util::CreateDedicatedAllocationBuffer(
+            vulkan_device_, alloc_size,
+            VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+            ui::vulkan::util::MemoryPurpose::kReadback, slot.buffer, slot.memory, &mem_type) ||
+        vk.vkMapMemory(device, slot.memory, 0, VK_WHOLE_SIZE, 0, &slot.mapped) != VK_SUCCESS) {
+      DestroyMemexportSlot(slot);
+      return ReadBackMemexport(ranges);
+    }
+    slot.size = alloc_size;
+    slot.host_coherent =
+        mem_type < 32 &&
+        (vulkan_device_->memory_types().host_coherent & (UINT32_C(1) << mem_type)) != 0;
   }
   std::vector<VkBufferCopy> regions;
   regions.reserve(ranges.size());
   VkDeviceSize offset = 0;
   for (const auto& range : ranges) {
-    regions.push_back({VkDeviceSize(range.base_address_dwords) << 2, offset, range.size_bytes});
+    const uint32_t address = range.base_address_dwords << 2;
+    regions.push_back({VkDeviceSize(address), offset, range.size_bytes});
+    // Until guest RAM gets these bytes, the slot holds the newest copy of them.
+    memexport_gpu_newer_.Add(address, range.size_bytes, {key, write_slot, offset});
     offset += range.size_bytes;
   }
-  pending_.emplace_back(QueuedMemexportCopy{entry.buffers[write_slot], std::move(regions)});
-  entry.submission_written[write_slot] = clock_.next;
-  entry.written_size[write_slot] = total_size;
-  entry.next_write_slot = (write_slot + 1) % kMemexportReadbackSlots;
+  pending_.emplace_back(QueuedMemexportCopy{slot.buffer, std::move(regions)});
+  slot.submission_written = clock_.next;
+  slot.written_size = total_size;
+  entry.next_write_slot = (write_slot + 1) % uint32_t(entry.slots.size());
 
+  // Guest RAM gets the newest finished output for these ranges (lagged, like the Xenos
+  // backend's fast readback).
   uint32_t best_read = UINT32_MAX;
   uint64_t best_sub = 0;
-  for (uint32_t s = 0; s < kMemexportReadbackSlots; ++s) {
-    if (s != write_slot && entry.mapped[s] != nullptr && entry.submission_written[s] != 0 &&
-        entry.submission_written[s] <= completed && entry.written_size[s] == total_size &&
-        entry.submission_written[s] >= best_sub) {
-      best_sub = entry.submission_written[s];
+  for (uint32_t s = 0; s < entry.slots.size(); ++s) {
+    const auto& candidate = entry.slots[s];
+    if (s != write_slot && candidate.mapped && candidate.submission_written != 0 &&
+        candidate.submission_written <= completed && candidate.written_size == total_size &&
+        candidate.submission_written >= best_sub) {
+      best_sub = candidate.submission_written;
       best_read = s;
     }
   }
   if (best_read == UINT32_MAX) {
     return ReadBackMemexport(ranges);
   }
-  if (!entry.host_coherent[best_read]) {
+  const auto& read_slot = entry.slots[best_read];
+  if (!read_slot.host_coherent) {
     const VkMappedMemoryRange whole{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr,
-                                    entry.memories[best_read], 0, VK_WHOLE_SIZE};
+                                    read_slot.memory, 0, VK_WHOLE_SIZE};
     vk.vkInvalidateMappedMemoryRanges(device, 1, &whole);
   }
-  const auto* bytes = static_cast<const uint8_t*>(entry.mapped[best_read]);
+  // Older than the slot just queued, which the tracker keeps pointing at: the shared vertex
+  // buffer restores from that one after a guest-RAM refill, and decoders wait for it.
+  const auto* bytes = static_cast<const uint8_t*>(read_slot.mapped);
   for (const auto& range : ranges) {
-    const uint32_t address = range.base_address_dwords << 2;
-    const auto access = IsPhysicalRange(address, range.size_bytes)
-                            ? memory_->GetPhysicalHeap()->QueryRangeAccess(
-                                  address, address + range.size_bytes - 1)
-                            : memory::PageAccess::kNoAccess;
-    if (access == memory::PageAccess::kReadWrite ||
-        access == memory::PageAccess::kExecuteReadWrite) {
-      std::memcpy(memory_->TranslatePhysical(address), bytes, range.size_bytes);
-    }
+    CopyToGuest(range.base_address_dwords << 2, bytes, range.size_bytes);
     bytes += range.size_bytes;
   }
+  memexport_gpu_newer_.EraseIf([key, best_read](const MemexportTracker::Source& source) {
+    return source.key == key && source.slot == best_read;
+  });
   ++stat_memexport_fast_;
   return true;
 }
@@ -3001,14 +3185,9 @@ bool NativeCommandProcessor::ReadBackMemexport(
   const auto* bytes = static_cast<const uint8_t*>(mapped);
   for (const auto& range : ranges) {
     const uint32_t address = range.base_address_dwords << 2;
-    const auto access = IsPhysicalRange(address, range.size_bytes)
-                            ? memory_->GetPhysicalHeap()->QueryRangeAccess(
-                                  address, address + range.size_bytes - 1)
-                            : memory::PageAccess::kNoAccess;
-    if (access == memory::PageAccess::kReadWrite ||
-        access == memory::PageAccess::kExecuteReadWrite) {
-      std::memcpy(memory_->TranslatePhysical(address), bytes, range.size_bytes);
-    }
+    CopyToGuest(address, bytes, range.size_bytes);
+    // Guest RAM now holds the newest output of these bytes.
+    memexport_gpu_newer_.Erase(address, range.size_bytes);
     bytes += range.size_bytes;
   }
   vk.vkUnmapMemory(device, memory);
@@ -4214,6 +4393,8 @@ size_t NativeCommandProcessor::RecordPending() {
           RecordTileTransfer(*transfer);
         } else if (const auto* memexport_copy = std::get_if<QueuedMemexportCopy>(&command)) {
           RecordMemexportCopy(*memexport_copy);
+        } else if (const auto* restore = std::get_if<QueuedSharedVertexRestore>(&command)) {
+          RecordSharedVertexRestore(*restore);
         } else {
           RecordTargetClear(std::get<QueuedTargetClear>(command));
         }
@@ -4329,7 +4510,7 @@ void NativeCommandProcessor::AbandonRecording() {
 bool NativeCommandProcessor::FlushPendingIfFull() {
   // Grow the batch enough that a whole frame records into a single command
   // buffer, so no mid-frame vkWaitForFences stall is needed. The largest
-  // observed scene queues about 5.6K draws and resolves, so 8K leaves headroom
+  // observed scene queues about 5.6K draws and resolves, so 16K leaves headroom
   // while still bounding memory.
   constexpr size_t kMaxPendingCommands = 16384;
   if (pending_.size() < kMaxPendingCommands) {

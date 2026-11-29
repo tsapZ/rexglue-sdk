@@ -23,6 +23,7 @@
 #include "draw_pass.h"
 #include "image_readback.h"
 #include "index_cache.h"
+#include "memexport_tracker.h"
 #include "output_gamma.h"
 #include "shared_vertex_memory.h"
 #include "target_cache.h"
@@ -117,9 +118,15 @@ class NativeCommandProcessor : public CommandProcessor {
     VkBuffer dst_buffer = VK_NULL_HANDLE;
     std::vector<VkBufferCopy> regions;
   };
+  // Memexport output copied back into the shared vertex buffer after a guest-RAM refill of its
+  // page, so older guest bytes never replace newer GPU output.
+  struct QueuedSharedVertexRestore {
+    VkBuffer src_buffer = VK_NULL_HANDLE;
+    std::vector<VkBufferCopy> regions;
+  };
   using FrameCommand = std::variant<QueuedDraw, QueuedResolve, QueuedTargetClear,
                                     QueuedBufferUpload, QueuedIndexUpload, QueuedTileTransfer,
-                                    QueuedMemexportCopy>;
+                                    QueuedMemexportCopy, QueuedSharedVertexRestore>;
   using PendingFastClear = NativeTargetCache::PendingFastClear;
   using PendingColorFastClear = NativeTargetCache::PendingColorFastClear;
   using CachedResolve = NativeTextureCache::CachedResolve;
@@ -177,6 +184,7 @@ class NativeCommandProcessor : public CommandProcessor {
   void RecordTargetClear(const QueuedTargetClear& clear);
   void RecordTileTransfer(const QueuedTileTransfer& transfer);
   void RecordMemexportCopy(const QueuedMemexportCopy& copy);
+  void RecordSharedVertexRestore(const QueuedSharedVertexRestore& restore);
   bool CaptureResolveImage(ColorImage& image, VkOffset2D src_offset, VkExtent2D src_extent,
                            uint32_t scale_x, uint32_t scale_y, std::vector<uint8_t>& pixels_out);
   bool ReadBackResolve(const draw_util::ResolveInfo& copy, uint32_t address, uint32_t pitch,
@@ -302,19 +310,39 @@ class NativeCommandProcessor : public CommandProcessor {
   std::unique_ptr<NativeIndexCache> index_cache_;
   std::unique_ptr<NativeTextureCache> texture_cache_;
   std::unique_ptr<NativeTargetCache> target_cache_;
-  static constexpr uint32_t kMemexportReadbackSlots = kMaxFramesInFlight + 1;
+  // Fast memexport readback: per range list, host-visible slots the GPU copies each draw's
+  // output into, read back into guest RAM once their submission has completed. Slots are added
+  // when several draws with the same ranges are in flight, up to the limit.
+  static constexpr uint32_t kMaxMemexportReadbackSlots = 32;
+  struct MemexportReadbackSlot {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    void* mapped = nullptr;
+    VkDeviceSize size = 0;
+    // Submission whose memexport copy last wrote the slot.
+    uint64_t submission_written = 0;
+    uint64_t written_size = 0;
+    // Last submission that reads the slot (shared vertex restores).
+    uint64_t last_read = 0;
+    bool host_coherent = false;
+  };
   struct MemexportReadbackEntry {
-    std::array<VkBuffer, kMemexportReadbackSlots> buffers{};
-    std::array<VkDeviceMemory, kMemexportReadbackSlots> memories{};
-    std::array<void*, kMemexportReadbackSlots> mapped{};
-    std::array<VkDeviceSize, kMemexportReadbackSlots> sizes{};
-    std::array<uint64_t, kMemexportReadbackSlots> submission_written{};
-    std::array<uint64_t, kMemexportReadbackSlots> written_size{};
-    std::array<bool, kMemexportReadbackSlots> host_coherent{};
+    std::vector<draw_util::MemExportRange> ranges;
+    std::vector<MemexportReadbackSlot> slots;
     uint32_t next_write_slot = 0;
     uint64_t last_use_submission = 0;
   };
   std::unordered_map<uint64_t, MemexportReadbackEntry> memexport_readbacks_;
+  // Guest bytes whose newest memexport output is still only on the GPU.
+  MemexportTracker memexport_gpu_newer_;
+  void DestroyMemexportSlot(MemexportReadbackSlot& slot);
+  // Copies tracked memexport output that the GPU has finished into guest RAM. With wait, pending
+  // work is submitted and awaited first, so every overlapping byte becomes current.
+  bool MakeGuestCurrent(uint32_t address, uint32_t length, bool wait);
+  // Before a draw decodes textures or indices from guest RAM that memexport output covers.
+  bool SyncMemexportForDraw(const SpirvShader& vs, const SpirvShader* ps,
+                            const IndexBufferInfo* index_buffer_info);
+  void CopyToGuest(uint32_t address, const uint8_t* bytes, uint32_t length);
   static constexpr uint32_t kMaxBuiltinQuadCount = 65536;
   VkBuffer builtin_quad_indices_ = VK_NULL_HANDLE;
   VkDeviceMemory builtin_quad_indices_memory_ = VK_NULL_HANDLE;

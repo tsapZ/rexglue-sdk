@@ -12,6 +12,7 @@
 #include <rex/graphics/pipeline/texture/util.h>
 
 #include "../../../src/graphics/native/draw_input.h"
+#include "../../../src/graphics/native/memexport_tracker.h"
 #include "../../../src/graphics/native/resolve_guest_memory.h"
 
 using namespace rex::graphics;
@@ -2121,4 +2122,56 @@ TEST_CASE("Native duplicate resolve elision", "[gpu][native]") {
   // Draws, tile transfers, clears and memexport copies reset the list.
   recent.Reset();
   CHECK_FALSE(recent.IsDuplicate(into_source));
+}
+
+TEST_CASE("Native memexport tracker keeps the newest source per byte", "[gpu][native]") {
+  using Tracker = native::MemexportTracker;
+  Tracker tracker;
+  CHECK(tracker.empty());
+  tracker.Add(0x1000, 0x100, {1, 0, 0});
+  CHECK(tracker.Overlaps(0x10FF, 1));
+  CHECK_FALSE(tracker.Overlaps(0x1100, 0x10));
+  CHECK_FALSE(tracker.Overlaps(0x0F00, 0x100));
+
+  // A newer export over the middle splits the older one; offsets follow the bytes.
+  tracker.Add(0x1040, 0x40, {2, 1, 0x200});
+  std::vector<Tracker::Segment> seen;
+  tracker.ForEachOverlap(0x1000, 0x100, [&](const Tracker::Segment& s) { seen.push_back(s); });
+  REQUIRE(seen.size() == 3);
+  CHECK(seen[0].start == 0x1000);
+  CHECK(seen[0].length == 0x40);
+  CHECK(seen[0].source == Tracker::Source{1, 0, 0});
+  CHECK(seen[1].start == 0x1040);
+  CHECK(seen[1].length == 0x40);
+  CHECK(seen[1].source == Tracker::Source{2, 1, 0x200});
+  CHECK(seen[2].start == 0x1080);
+  CHECK(seen[2].length == 0x80);
+  CHECK(seen[2].source == Tracker::Source{1, 0, 0x80});
+
+  // Clipped iteration reports the offset of the first clipped byte.
+  seen.clear();
+  tracker.ForEachOverlap(0x1090, 0x10, [&](const Tracker::Segment& s) { seen.push_back(s); });
+  REQUIRE(seen.size() == 1);
+  CHECK(seen[0].start == 0x1090);
+  CHECK(seen[0].source.offset == 0x90);
+
+  // Guest RAM catching up on part of a segment keeps the rest tracked.
+  tracker.Erase(0x1020, 0x30);
+  CHECK(tracker.Overlaps(0x101F, 1));
+  CHECK_FALSE(tracker.Overlaps(0x1020, 0x20));
+  CHECK(tracker.Overlaps(0x1050, 1));
+  seen.clear();
+  tracker.ForEachOverlap(0x1050, 0x40, [&](const Tracker::Segment& s) { seen.push_back(s); });
+  REQUIRE(seen.size() == 2);
+  CHECK(seen[1].start == 0x1080);
+  CHECK(seen[0].start == 0x1050);
+  CHECK(seen[0].source == Tracker::Source{2, 1, 0x210});
+
+  // Dropping one readback slot's segments leaves the others.
+  tracker.EraseIf([](const Tracker::Source& s) { return s.key == 1; });
+  CHECK_FALSE(tracker.Overlaps(0x1000, 0x20));
+  CHECK_FALSE(tracker.Overlaps(0x1080, 0x80));
+  CHECK(tracker.Overlaps(0x1050, 0x30));
+  tracker.clear();
+  CHECK(tracker.empty());
 }
