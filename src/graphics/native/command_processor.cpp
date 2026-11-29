@@ -1825,6 +1825,19 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
     if (ps_memexport) {
       draw_util::AddMemExportRanges(regs, *ps, memexport_ranges);
     }
+    // Once per shader pair: which titles and scenes use memexport, for testing it.
+    const uint64_t memexport_shaders =
+        vs.ucode_data_hash() ^ (ps ? std::rotl(ps->ucode_data_hash(), 1) : 0);
+    if (logged_memexport_shaders_.insert(memexport_shaders).second) {
+      REXGPU_INFO(
+          "Native Vulkan: memexport draw at frame {} (vs {:016X}{}, ps {:016X}{}): {} ranges, "
+          "first 0x{:08X} ({} bytes)",
+          guest_frame_count(), vs.ucode_data_hash(), vs_memexport ? " exports" : "",
+          ps ? ps->ucode_data_hash() : 0, ps_memexport ? " exports" : "",
+          memexport_ranges.size(),
+          memexport_ranges.empty() ? 0u : memexport_ranges.front().base_address_dwords << 2,
+          memexport_ranges.empty() ? 0u : memexport_ranges.front().size_bytes);
+    }
     for (const auto& range : memexport_ranges) {
       if (!EnsureSharedVertexRange(range.base_address_dwords << 2, range.size_bytes)) {
         return false;

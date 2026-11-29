@@ -9,6 +9,7 @@
 #include <optional>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -301,6 +302,8 @@ class NativeCommandProcessor : public CommandProcessor {
   uint64_t stat_fence_blocks_ = 0;
   uint64_t stat_fence_wait_us_ = 0;
   uint64_t stat_resolve_captures_ = 0;
+  // Vertex/pixel shader hash pairs whose memexport draws were logged once.
+  std::unordered_set<uint64_t> logged_memexport_shaders_;
   // Command processor thread wall time in IssueDraw and in the presenter's guest output refresh.
   uint64_t stat_draw_us_ = 0;
   uint64_t stat_swap_us_ = 0;
