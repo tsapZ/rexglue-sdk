@@ -941,10 +941,15 @@ bool DrawPass::Initialize(const DrawInput& input, const IndexBinding& index_bind
       op.resolved_cube_faces[face] = input_texture.resolved_cube_faces[face];
       op.has_resolved_faces |= op.resolved_cube_faces[face] != nullptr;
     }
+    op.resolved_volume_groups = input_texture.resolved_volume_groups;
+    op.resolved_volume_group_layers = input_texture.resolved_volume_group_layers;
+    for (ColorImage* group : op.resolved_volume_groups) {
+      op.has_resolved_volume_groups |= group != nullptr;
+    }
     op.cached = input_texture.cached_texture;
     op.upload_cached = input_texture.upload_cached;
     has_texture_image_ops_ |= op.resolved || op.crop_source || op.depth_pack_source ||
-                              op.has_resolved_faces;
+                              op.has_resolved_faces || op.has_resolved_volume_groups;
     has_texture_upload_ops_ |= !op.cached || op.upload_cached;
     op.array_layers = op.resolved || input_texture.view_type == VK_IMAGE_VIEW_TYPE_3D
                           ? 1
@@ -1366,6 +1371,7 @@ void RecordDrawTextureOp(const ui::vulkan::VulkanDevice& device, DepthResolve* d
   for (const auto* face : op.resolved_cube_faces) {
     resolved_faces |= face != nullptr;
   }
+  const bool resolved_volume = op.resolved_volume_groups[0] != nullptr;
   const VkImage image = op.cached ? op.cached->image : op.image;
   if (op.depth_pack_source) {
     op.depth_pack_source->Transition(commands, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
@@ -1421,6 +1427,27 @@ void RecordDrawTextureOp(const ui::vulkan::VulkanDevice& device, DepthResolve* d
                       image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
     op.crop_source->Transition(commands, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, kTextureStages,
                                VK_ACCESS_SHADER_READ_BIT);
+  } else if (resolved_volume) {
+    // Layers of a 2D array image and depth slices of a 3D image copy into each other
+    // (VK_KHR_maintenance1, core in 1.1): the layer count is the copy depth.
+    for (uint32_t group = 0; group < kMaxResolvedVolumeGroups; ++group) {
+      ColorImage* group_image = op.resolved_volume_groups[group];
+      const uint32_t layers = op.resolved_volume_group_layers[group];
+      if (!group_image || !layers) {
+        continue;
+      }
+      group_image->Transition(commands, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                              VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+      VkImageCopy copy{};
+      copy.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, layers};
+      copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+      copy.dstOffset = {0, 0, int32_t(group * kResolvedVolumeGroupDepth)};
+      copy.extent = {op.extent.width, op.extent.height, layers};
+      vk.vkCmdCopyImage(commands, group_image->image(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                        image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+      group_image->Transition(commands, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, kTextureStages,
+                              VK_ACCESS_SHADER_READ_BIT);
+    }
   } else if (resolved_faces) {
     for (uint32_t face = 0; face < kTextureCubeArrayLayers; ++face) {
       ColorImage* face_image = op.resolved_cube_faces[face];

@@ -57,6 +57,7 @@ NativeTextureCache::~NativeTextureCache() {
   // Draws still referencing cached textures hold their own shared pointers.
   cached_textures_.clear();
   resolved_cubes_.clear();
+  resolved_volumes_.clear();
   resolved_crops_.clear();
   resolved_images_.clear();
   ClearSamplers();
@@ -86,6 +87,7 @@ void NativeTextureCache::InvalidateAll() {
   }
   resolved_images_.clear();
   resolved_cubes_.clear();
+  resolved_volumes_.clear();
   resolved_crops_.clear();
   presented_resolve_address_.reset();
   for (auto& w : cached_only_pages_) {
@@ -570,6 +572,7 @@ bool NativeTextureCache::MakeSignedView(DrawTexture& texture, VkFormat signed_fo
   // GPU resolves are kept in their unsigned render target format only. Images copied from them
   // (crops, cubes, packed depth) are created without MUTABLE_FORMAT, even once uploaded.
   if (texture.resolved_image || texture.crop_source || texture.resolved_cube_faces[0] ||
+      texture.resolved_volume_groups[0] ||
       texture.depth_pack_source ||
       (texture.cached_texture && !texture.cached_texture->mutable_format)) {
     return false;
@@ -1051,6 +1054,16 @@ void NativeTextureCache::PruneResolvedDependents() {
       ++it;
     }
   }
+  for (auto it = resolved_volumes_.begin(); it != resolved_volumes_.end();) {
+    const bool alive = std::ranges::all_of(
+        it->second.texture->resolved_volume_addresses,
+        [&](uint32_t group_addr) { return !group_addr || resolved_images_.contains(group_addr); });
+    if (!alive) {
+      it = resolved_volumes_.erase(it);
+    } else {
+      ++it;
+    }
+  }
 }
 
 void NativeTextureCache::RebuildCachedTexturePages() { RecomputeResolvedPages(); }
@@ -1099,6 +1112,111 @@ std::shared_ptr<CachedTexture> NativeTextureCache::GetOrCreateCachedTexture(
   return entry;
 }
 
+std::optional<bool> NativeTextureCache::ReadResolvedVolume(const SlotSubresourceCache& slot_info,
+                                                           DrawTexture& texture,
+                                                           uint32_t channel_count,
+                                                           bool use_view_swizzle) {
+  const auto& fetch = slot_info.fetch;
+  const uint32_t depth = texture.depth;
+  const uint32_t group_count =
+      (depth + kResolvedVolumeGroupDepth - 1) / kResolvedVolumeGroupDepth;
+  if (!depth || group_count > kMaxResolvedVolumeGroups || resolved_images_.empty()) {
+    return std::nullopt;
+  }
+  const uint32_t block_size = slot_info.info.block_size;
+  if (!block_size || slot_info.info.block_width != 1 || !std::has_single_bit(block_size)) {
+    return std::nullopt;
+  }
+  const uint32_t bpb_log2 = uint32_t(std::countr_zero(block_size));
+  const auto layout = texture_util::GetGuestTextureLayout(
+      fetch.dimension, fetch.pitch, texture.width, texture.height, depth, fetch.tiled,
+      fetch.format, fetch.packed_mips, true, 0);
+  const uint32_t pitch_blocks = layout.base.row_pitch_bytes >> bpb_log2;
+  const uint32_t height_blocks = layout.base.z_slice_stride_block_rows;
+  const uint32_t address = slot_info.base_page << 12;
+  std::array<CachedResolve*, kMaxResolvedVolumeGroups> groups{};
+  std::array<uint32_t, kMaxResolvedVolumeGroups> group_addresses{};
+  std::array<uint64_t, kMaxResolvedVolumeGroups> group_versions{};
+  std::optional<bool> scaled;
+  std::optional<bool> swap;
+  for (uint32_t g = 0; g < group_count; ++g) {
+    const uint32_t group_addr =
+        GetResolvedVolumeGroupAddress(address, g, pitch_blocks, height_blocks, bpb_log2);
+    auto it = resolved_images_.find(group_addr);
+    if (it == resolved_images_.end()) {
+      return std::nullopt;
+    }
+    auto& entry = it->second;
+    const uint32_t layers = std::min(depth - g * kResolvedVolumeGroupDepth,
+                                     kResolvedVolumeGroupDepth);
+    const uint32_t sx = entry.resolution_scaled ? draw_resolution_scale_x_ : 1;
+    const uint32_t sy = entry.resolution_scaled ? draw_resolution_scale_y_ : 1;
+    const auto extent = entry.image->extent();
+    const auto dest_pitch = reg::RB_COPY_DEST_PITCH{entry.dest_pitch};
+    const bool entry_swap = reg::RB_COPY_DEST_INFO{entry.dest_info}.copy_dest_swap != 0;
+    if (entry.image->array_layers() != kResolvedVolumeGroupDepth ||
+        entry.image->format() != texture.format || extent.width != texture.width * sx ||
+        extent.height != texture.height * sy || dest_pitch.copy_dest_pitch != pitch_blocks ||
+        dest_pitch.copy_dest_height != height_blocks ||
+        !AreResolvedLayersWritten(entry.written_layers, layers) ||
+        (scaled && *scaled != entry.resolution_scaled) || (swap && *swap != entry_swap)) {
+      return std::nullopt;
+    }
+    scaled = entry.resolution_scaled;
+    swap = entry_swap;
+    groups[g] = &entry;
+    group_addresses[g] = group_addr;
+    group_versions[g] = entry.version;
+  }
+  const uint32_t sx = *scaled ? draw_resolution_scale_x_ : 1;
+  const uint32_t sy = *scaled ? draw_resolution_scale_y_ : 1;
+  texture.width *= sx;
+  texture.height *= sy;
+  texture.resolution_scaled = sx > 1 || sy > 1;
+  texture.host_swizzle = MakeHostTextureSwizzle(fetch.swizzle, channel_count, *swap);
+  texture.swizzle =
+      MakeTextureComponentMappingFromHostSwizzle(texture.host_swizzle, use_view_swizzle);
+  const ResolvedVolumeKey key{address, texture.width, texture.height, depth, texture.format};
+  VkImageCreateInfo image{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+  image.imageType = VK_IMAGE_TYPE_3D;
+  image.format = texture.format;
+  image.extent = {texture.width, texture.height, depth};
+  image.mipLevels = 1;
+  image.arrayLayers = 1;
+  image.samples = VK_SAMPLE_COUNT_1_BIT;
+  image.tiling = VK_IMAGE_TILING_OPTIMAL;
+  image.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+  bool failed = false;
+  auto entry = GetOrCreateCachedTexture(
+      resolved_volumes_, kMaxResolvedVolumes, key, image,
+      [&](CachedTexture& created) { created.resolved_volume_addresses = group_addresses; },
+      failed);
+  if (failed || !entry) {
+    return false;
+  }
+  entry->resolved_volume_addresses = group_addresses;
+  const VkImageView view =
+      entry->GetOrCreateView(VK_IMAGE_VIEW_TYPE_3D, texture.format, texture.swizzle, 1);
+  if (view == VK_NULL_HANDLE) {
+    return false;
+  }
+  texture.cached_texture = KeepTextureAlive(entry);
+  texture.cached_view = view;
+  texture.upload_cached = !entry->uploaded || entry->resolved_volume_versions != group_versions;
+  for (uint32_t g = 0; g < group_count; ++g) {
+    groups[g]->last_use_submission = clock_.next;
+  }
+  if (texture.upload_cached) {
+    for (uint32_t g = 0; g < group_count; ++g) {
+      texture.resolved_volume_groups[g] = KeepImageAlive(groups[g]->image);
+      texture.resolved_volume_group_layers[g] = uint8_t(
+          std::min(depth - g * kResolvedVolumeGroupDepth, kResolvedVolumeGroupDepth));
+    }
+    texture.resolved_volume_versions = group_versions;
+  }
+  return true;
+}
+
 bool NativeTextureCache::ReadTexture(const SlotSubresourceCache& slot_info, DrawTexture& texture,
                                      bool signed_variant,
                                      ui::vulkan::VulkanUploadBufferPool* uploads,
@@ -1143,6 +1261,11 @@ bool NativeTextureCache::ReadTexture(const SlotSubresourceCache& slot_info, Draw
   const uint32_t channel_count = TextureChannelCount(fetch.format);
   const uint32_t address = base_page << 12;
   const bool use_view_swizzle = device_.properties().imageViewFormatSwizzle;
+  if (is_3d && base_page && !mip_max && fetch.tiled) {
+    if (const auto volume = ReadResolvedVolume(slot_info, texture, channel_count, use_view_swizzle)) {
+      return *volume;
+    }
+  }
   auto resolved = resolvable ? resolved_images_.find(address) : resolved_images_.end();
   // ponytail: array resolves stay in their cached layers; 3D textures decode guest memory.
   if (resolved != resolved_images_.end() && resolved->second.image->array_layers() != 1) {

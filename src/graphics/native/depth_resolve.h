@@ -17,7 +17,8 @@ class DepthResolve {
   void Free(size_t descriptor) { descriptors_->Free(descriptor); }
   void Record(VkCommandBuffer commands, size_t descriptor, VkImageView source,
               VkImageView destination, VkRect2D rectangle, VkOffset2D destination_offset,
-              bool multisample, uint32_t sample, float scale);
+              bool multisample, uint32_t sample, float scale,
+              uint32_t destination_layer);
   void RecordPackRgba8(VkCommandBuffer commands, size_t descriptor, VkImageView source,
                        VkImageView destination, VkExtent2D extent, bool float_depth,
                        uint32_t endian_swap);

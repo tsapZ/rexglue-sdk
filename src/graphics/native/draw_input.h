@@ -693,6 +693,46 @@ constexpr bool CanUseResolvedCubeFace(bool format_matches, uint32_t face_width,
                                                  texture_height, scale_x, scale_y);
 }
 
+// A 3D texture rendered on the GPU: the guest resolves each Z slice with copy_dest_array, pointing
+// RB_COPY_DEST_BASE at the group of 8 slices holding it and selecting the slice in the group with
+// copy_dest_slice. Each group is one 8-layer resolve image; a fetch of the whole volume copies
+// the groups' layers into the depth slices of a cached 3D image.
+constexpr uint32_t kResolvedVolumeGroupDepth = 8;
+constexpr uint32_t kMaxResolvedVolumeGroups = 8;
+
+struct ResolvedVolumeKey {
+  uint32_t address = 0;
+  uint32_t width = 0;
+  uint32_t height = 0;
+  uint32_t depth = 0;
+  VkFormat format = VK_FORMAT_UNDEFINED;
+  auto operator<=>(const ResolvedVolumeKey&) const = default;
+};
+
+struct ResolvedVolumeKeyHash {
+  size_t operator()(const ResolvedVolumeKey& key) const noexcept {
+    const std::array<uint32_t, 5> fields{key.address, key.width, key.height, key.depth,
+                                         uint32_t(key.format)};
+    return size_t(XXH3_64bits(fields.data(), sizeof(fields)));
+  }
+};
+
+// Guest address of the group of 8 Z slices starting at slice 8 * `group` of a tiled 3D texture:
+// where an array resolve of those slices is keyed. Pitch and height in blocks, as the texture
+// layout (and the resolve's copy_dest_pitch / copy_dest_height) give them.
+inline uint32_t GetResolvedVolumeGroupAddress(uint32_t base, uint32_t group, uint32_t pitch_blocks,
+                                              uint32_t height_blocks, uint32_t bpb_log2) {
+  return base + uint32_t(texture_util::GetTiledOffset3D(
+                    0, 0, int32_t(group * kResolvedVolumeGroupDepth), pitch_blocks, height_blocks,
+                    bpb_log2));
+}
+
+// Whether the first `count` layers of an 8-layer array resolve have all been written.
+constexpr bool AreResolvedLayersWritten(uint8_t written_layers, uint32_t count) {
+  const uint32_t needed = count >= 8 ? 0xFFu : ((1u << count) - 1u);
+  return (written_layers & needed) == needed;
+}
+
 // A cached GPU-resolved cube only needs to re-copy its six faces when it has
 // never been uploaded or at least one face resolve version changed.
 constexpr bool ShouldUploadResolvedCube(

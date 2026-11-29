@@ -2264,6 +2264,9 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
         if (texture.resolved_cube_face_versions[0] != 0) {
           texture.cached_texture->resolved_face_versions = texture.resolved_cube_face_versions;
         }
+        if (texture.resolved_volume_versions[0] != 0) {
+          texture.cached_texture->resolved_volume_versions = texture.resolved_volume_versions;
+        }
         if (texture.resolved_crop_version != 0) {
           texture.cached_texture->resolved_crop_version = texture.resolved_crop_version;
         }
@@ -2740,7 +2743,7 @@ bool NativeCommandProcessor::IssueCopy() {
         color_format == VK_FORMAT_UNDEFINED ||
         (color_format != output_format && (!format_convert || compute_resolve)) ||
         ((exp_bias != 0 || dest_array) && !compute_resolve))) ||
-      (depth && dest_array) || !IsPhysicalRange(resolve_address, 1) ||
+      !IsPhysicalRange(resolve_address, 1) ||
       copy.copy_dest_extent_start < resolve_address ||
       !IsPhysicalRange(copy.copy_dest_extent_start, copy.copy_dest_extent_length)) {
     return fail_keeping_clears();
@@ -2816,6 +2819,12 @@ bool NativeCommandProcessor::IssueCopy() {
       }
     }
   }
+  // An array resolve reusing its image keeps the other layers written so far.
+  const uint8_t reused_written_layers =
+      (destination && existing != resolved_images().end() &&
+       existing->second.image == destination)
+          ? existing->second.written_layers
+          : 0;
   if (!destination && dest_pitch_reg.copy_dest_pitch != 0 && !dest_array) {
     const uint32_t bpp_log2 = GetResolveBytesPerBlockLog2(output_format);
     uint64_t best_version = 0;
@@ -2989,6 +2998,9 @@ bool NativeCommandProcessor::IssueCopy() {
       texture_cache_->MarkCachedPages(guest_start, guest_length);
     }
     published.arm_seq = invalidation_seq_.load(std::memory_order_acquire);
+    published.written_layers =
+        dest_array ? uint8_t(reused_written_layers | (1u << copy.copy_dest_info.copy_dest_slice))
+                   : uint8_t(1);
     WatchPhysicalRange(copy.copy_dest_extent_start, copy.copy_dest_extent_length);
   }
   const size_t resolve_index = pending_.size();
@@ -3831,6 +3843,11 @@ void NativeCommandProcessor::BuildPendingImageEvents() {
               record_event(face, idx, false, {});
             }
           }
+          if (op.has_resolved_volume_groups) {
+            for (ColorImage* group : op.resolved_volume_groups) {
+              record_event(group, idx, false, {});
+            }
+          }
         }
       }
     } else if (const auto* t = std::get_if<QueuedTileTransfer>(&cmd)) {
@@ -3928,11 +3945,23 @@ bool NativeCommandProcessor::RecordDraws(std::span<const FrameCommand> commands,
             }
           }
         }
+        if (op.has_resolved_volume_groups) {
+          for (ColorImage* group : op.resolved_volume_groups) {
+            if (group) {
+              FlushDeferredClear(group);
+              has_resolved_faces = true;
+            }
+          }
+        }
         if (candidate_dest &&
             (op.resolved == candidate_dest || op.crop_source == candidate_dest ||
              op.depth_pack_source == candidate_dest ||
-             std::ranges::find(op.resolved_cube_faces, candidate_dest) !=
-                 op.resolved_cube_faces.end())) {
+             (op.has_resolved_faces &&
+              std::ranges::find(op.resolved_cube_faces, candidate_dest) !=
+                  op.resolved_cube_faces.end()) ||
+             (op.has_resolved_volume_groups &&
+              std::ranges::find(op.resolved_volume_groups, candidate_dest) !=
+                  op.resolved_volume_groups.end()))) {
           dest_used_as_texture = true;
         }
       }
@@ -4408,11 +4437,12 @@ void NativeCommandProcessor::RecordResolve(const QueuedResolve& resolve) {
                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, compute,
                         VK_ACCESS_SHADER_READ_BIT, *resolve.destination, VK_IMAGE_LAYOUT_GENERAL,
                         compute, VK_ACCESS_SHADER_WRITE_BIT);
+    // The destination's full 2D-array view: an array (3D) resolve writes one of its layers.
     depth_resolve_->Record(command_buffer_, resolve.depth_descriptor, resolve.source->depth_view(),
-                           resolve.destination->depth_view(),
-                           {resolve.source_offset, resolve.extent}, resolve.destination_offset,
+                           resolve.destination->view(), {resolve.source_offset, resolve.extent},
+                           resolve.destination_offset,
                            resolve.source->samples() != VK_SAMPLE_COUNT_1_BIT, resolve.depth_sample,
-                           resolve.depth_scale);
+                           resolve.depth_scale, resolve.destination_layer);
     return;
   }
   const auto& vk = vulkan_device_->functions();

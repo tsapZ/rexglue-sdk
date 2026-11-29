@@ -53,6 +53,8 @@ class NativeTextureCache {
     xenos::DepthRenderTargetFormat depth_format = xenos::DepthRenderTargetFormat::kD24S8;
     // Writes numbered up to this happened before the resolve; only later ones invalidate it.
     uint64_t arm_seq = 0;
+    // Layers of an array (3D slice group) resolve written since the image was created.
+    uint8_t written_layers = 1;
   };
   static constexpr size_t kMaxResolvedImages = 256;
 
@@ -140,6 +142,7 @@ class NativeTextureCache {
   static constexpr size_t kMaxSamplers = 256;
   static constexpr size_t kMaxCachedTextures = 8192;
   static constexpr size_t kMaxResolvedCubes = 64;
+  static constexpr size_t kMaxResolvedVolumes = 32;
   static constexpr size_t kMaxResolvedCrops = 64;
 
   struct SlotSubresourceCache {
@@ -159,6 +162,11 @@ class NativeTextureCache {
 
   // signed_variant: the texels for signed components, for formats whose
   // unpacking depends on the sign.
+  // A 3D texture whose Z slice groups were all resolved on the GPU (copy_dest_array): binds a
+  // cached volume assembled from them. Nothing when the volume is not fully resolved.
+  std::optional<bool> ReadResolvedVolume(const SlotSubresourceCache& slot_info,
+                                         DrawTexture& texture, uint32_t channel_count,
+                                         bool use_view_swizzle);
   bool ReadTexture(const SlotSubresourceCache& slot_info, DrawTexture& texture, bool signed_variant,
                    ui::vulkan::VulkanUploadBufferPool* uploads = nullptr, uint64_t submission = 0,
                    CachedTextureEntry** cached_entry_out = nullptr,
@@ -245,6 +253,8 @@ class NativeTextureCache {
   std::unordered_map<DrawSampler, CachedSampler, DrawSamplerHash> samplers_;
   std::unordered_map<GuestTextureKey, CachedTextureEntry, GuestTextureKeyHash> cached_textures_;
   std::unordered_map<ResolvedCubeKey, CachedTextureEntry, ResolvedCubeKeyHash> resolved_cubes_;
+  std::unordered_map<ResolvedVolumeKey, CachedTextureEntry, ResolvedVolumeKeyHash>
+      resolved_volumes_;
   std::unordered_map<ResolvedCropKey, CachedTextureEntry, ResolvedCropKeyHash> resolved_crops_;
   std::array<std::vector<const GuestTextureKey*>, kBucketCount> texture_buckets_;
   // Fixed-size bitsets; resolved_pages_ is read atomically from guest threads (ResolvedPagesWord).

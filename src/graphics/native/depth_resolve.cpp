@@ -14,6 +14,7 @@ struct ResolveConstants {
   VkExtent2D extent;
   uint32_t sample;
   float scale;
+  uint32_t destination_layer;
 };
 
 struct PackRgba8Constants {
@@ -91,7 +92,7 @@ bool DepthResolve::Initialize() {
 void DepthResolve::Record(VkCommandBuffer commands, size_t descriptor, VkImageView source,
                           VkImageView destination, VkRect2D rectangle,
                           VkOffset2D destination_offset, bool multisample, uint32_t sample,
-                          float scale) {
+                          float scale, uint32_t destination_layer) {
   const auto& vk = device_.functions();
   const auto set = descriptors_->Get(descriptor);
   const VkDescriptorImageInfo src{sampler_, source, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
@@ -107,7 +108,7 @@ void DepthResolve::Record(VkCommandBuffer commands, size_t descriptor, VkImageVi
   vk.vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout_, 0, 1, &set,
                              0, nullptr);
   const ResolveConstants constants{rectangle.offset, destination_offset, rectangle.extent, sample,
-                                   scale};
+                                   scale, destination_layer};
   vk.vkCmdPushConstants(commands, pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0,
                         sizeof(constants), &constants);
   vk.vkCmdDispatch(commands, (rectangle.extent.width + 7) / 8, (rectangle.extent.height + 7) / 8,

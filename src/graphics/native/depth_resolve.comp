@@ -6,13 +6,15 @@ layout(set = 0, binding = 0) uniform sampler2DMS source_depth;
 #else
 layout(set = 0, binding = 0) uniform sampler2D source_depth;
 #endif
-layout(r32f, set = 0, binding = 1) uniform writeonly image2D destination;
+layout(r32f, set = 0, binding = 1) uniform writeonly image2DArray destination;
 layout(push_constant) uniform Resolve {
   ivec2 source_offset;
   ivec2 destination_offset;
   ivec2 extent;
   int sample_index;
   float depth_scale;
+  // Slice of an array (3D) resolve destination; 0 otherwise.
+  int destination_layer;
 } resolve;
 
 void main() {
@@ -26,5 +28,6 @@ void main() {
 #else
   float depth = texelFetch(source_depth, source, 0).r;
 #endif
-  imageStore(destination, resolve.destination_offset + pixel, vec4(depth * resolve.depth_scale, 0, 0, 1));
+  imageStore(destination, ivec3(resolve.destination_offset + pixel, resolve.destination_layer),
+             vec4(depth * resolve.depth_scale, 0, 0, 1));
 }

@@ -1931,3 +1931,20 @@ TEST_CASE("Native resolve rectangles scale depth and 64bpp color targets", "[gpu
   }
 }
 
+TEST_CASE("Native resolved volumes find their slice groups", "[gpu][native]") {
+  // 64x64 32bpp tiled volume: group g of 8 Z slices starts 8 whole slices after group g - 1,
+  // where the guest points RB_COPY_DEST_BASE for an array resolve of those slices.
+  constexpr uint32_t kBase = 0x00100000;
+  CHECK(native::GetResolvedVolumeGroupAddress(kBase, 0, 64, 64, 2) == kBase);
+  CHECK(native::GetResolvedVolumeGroupAddress(kBase, 1, 64, 64, 2) == kBase + 8 * 64 * 64 * 4);
+  CHECK(native::GetResolvedVolumeGroupAddress(kBase, 3, 64, 64, 2) ==
+        kBase + 3 * 8 * 64 * 64 * 4);
+  // Pitch and height are padded to 32-texel tiles.
+  CHECK(native::GetResolvedVolumeGroupAddress(kBase, 1, 40, 20, 2) == kBase + 8 * 64 * 32 * 4);
+
+  CHECK(native::AreResolvedLayersWritten(0xFF, 8));
+  CHECK(native::AreResolvedLayersWritten(0x0F, 4));
+  CHECK_FALSE(native::AreResolvedLayersWritten(0x0F, 5));
+  CHECK_FALSE(native::AreResolvedLayersWritten(0xFE, 1));
+  CHECK(native::AreResolvedLayersWritten(0x01, 1));
+}

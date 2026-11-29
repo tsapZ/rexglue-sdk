@@ -52,6 +52,9 @@ struct CachedTexture {
   // Per-face resolve addresses and versions last copied into a cached GPU-resolved cube.
   std::array<uint32_t, kTextureCubeArrayLayers> resolved_face_addresses{};
   std::array<uint64_t, kTextureCubeArrayLayers> resolved_face_versions{};
+  // Per-group array resolve addresses and versions last copied into a cached GPU-resolved volume.
+  std::array<uint32_t, kMaxResolvedVolumeGroups> resolved_volume_addresses{};
+  std::array<uint64_t, kMaxResolvedVolumeGroups> resolved_volume_versions{};
   // Resolve version last copied into a cached cropped 2D GPU resolve.
   uint64_t resolved_crop_version = 0;
   uint64_t last_use_submission = 0;
@@ -106,6 +109,11 @@ struct DrawTexture {
   // is copied into its array layer of the uploaded cube during the upload.
   std::array<ColorImage*, kTextureCubeArrayLayers> resolved_cube_faces{};
   std::array<uint64_t, kTextureCubeArrayLayers> resolved_cube_face_versions{};
+  // Array resolve image of each group of 8 Z slices of a GPU-rendered 3D texture, the number of
+  // its layers the volume uses, and the resolve versions. Copied into the volume's depth slices.
+  std::array<ColorImage*, kMaxResolvedVolumeGroups> resolved_volume_groups{};
+  std::array<uint8_t, kMaxResolvedVolumeGroups> resolved_volume_group_layers{};
+  std::array<uint64_t, kMaxResolvedVolumeGroups> resolved_volume_versions{};
   // Device-lifetime zero-cleared view bound when the fetch constant cannot
   // produce texels. Non-owning; the host image is allocated once.
   VkImageView fallback_view = VK_NULL_HANDLE;
@@ -450,6 +458,9 @@ struct DrawTextureOp {
   std::array<ColorImage*, kTextureCubeArrayLayers> resolved_cube_faces{};
   // Any entry of `resolved_cube_faces` is set, so the face walk can be skipped.
   bool has_resolved_faces = false;
+  std::array<ColorImage*, kMaxResolvedVolumeGroups> resolved_volume_groups{};
+  std::array<uint8_t, kMaxResolvedVolumeGroups> resolved_volume_group_layers{};
+  bool has_resolved_volume_groups = false;
   CachedTexture* cached = nullptr;
   VkImage image = VK_NULL_HANDLE;
   VkDeviceMemory memory = VK_NULL_HANDLE;
