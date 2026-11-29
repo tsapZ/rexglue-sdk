@@ -147,15 +147,6 @@ bool build_dcbtst(BuilderContext& ctx) {
   return true;
 }
 
-bool build_dcbz(BuilderContext& ctx) {
-  // The Xenon's cache line is 128 bytes, and a plain dcbz clears all of it: titles clear buffers
-  // with plain dcbz stepping 0x80 (the Skylanders games have two such loops each, the same
-  // library code at e.g. SuperChargers' sub_8286E658, clearing 256 or 512 bytes, and a copy loop
-  // that clears whole destination lines). Clearing 32 left three quarters of each line as it was.
-  // Upstream rexglue-sdk d8dbcd56 ("clear the 128-byte cache line on a plain dcbz", #627).
-  return build_dcbzl(ctx);
-}
-
 bool build_dcbzl(BuilderContext& ctx) {
   // Compute EA, align to 128-byte cache line, apply physical offset
   ctx.print("\t{} = (", ctx.ea());
@@ -164,6 +155,15 @@ bool build_dcbzl(BuilderContext& ctx) {
   ctx.println("{}.u32) & ~127;", ctx.r(ctx.insn.operands[1]));
   ctx.println("\tmemset((void*)REX_RAW_ADDR({}), 0, 128);", ctx.ea());
   return true;
+}
+
+bool build_dcbz(BuilderContext& ctx) {
+  // The Xenon's cache line is 128 bytes, and a plain dcbz clears all of it: titles clear buffers
+  // with plain dcbz stepping 0x80 (the Skylanders games have two such loops each, the same
+  // library code at e.g. SuperChargers' sub_8286E658, clearing 256 or 512 bytes, and a copy loop
+  // that clears whole destination lines). Clearing 32 left three quarters of each line as it was.
+  // Upstream rexglue-sdk d8dbcd56 ("clear the 128-byte cache line on a plain dcbz", #627).
+  return build_dcbzl(ctx);
 }
 
 bool build_dcbst(BuilderContext& ctx) {
