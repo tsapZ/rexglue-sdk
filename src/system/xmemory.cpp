@@ -1251,7 +1251,9 @@ bool BaseHeap::Restore(stream::ByteStream* stream) {
       // TODO(DrChat): read compressed with snappy.
       rex::memory::Protect(addr, page_size_, memory::PageAccess::kReadWrite, nullptr);
       stream->Read(addr, page_size_);
-      rex::memory::Protect(addr, page_size_, page_access, nullptr);
+      // The raw physical view stays read-write (IsRawPhysicalView; review of 5b8e119e's port).
+      rex::memory::Protect(addr, page_size_,
+                           IsRawPhysicalView(*this) ? memory::PageAccess::kReadWrite : page_access, nullptr);
       continue;
     }
 
