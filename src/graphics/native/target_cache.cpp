@@ -329,12 +329,14 @@ std::shared_ptr<ColorImage> NativeTargetCache::FindTarget(uint32_t tile, uint32_
                                                           uint32_t edram_tile_count,
                                                           const std::shared_ptr<ColorImage>& keep,
                                                           uint32_t used_height,
-                                                          bool resolution_scaled) {
+                                                          bool resolution_scaled,
+                                                          xenos::DepthRenderTargetFormat depth_format) {
   const bool scaled =
       resolution_scaled && (draw_resolution_scale_x_ > 1 || draw_resolution_scale_y_ > 1);
   const uint32_t sx = scaled ? draw_resolution_scale_x_ : 1;
   const uint32_t sy = scaled ? draw_resolution_scale_y_ : 1;
-  const TargetKey key{tile, pitch, samples, format, scaled};
+  const TargetKey key{tile, pitch, samples, format, scaled,
+                      uint8_t((aspects & VK_IMAGE_ASPECT_DEPTH_BIT) ? uint32_t(depth_format) : 0)};
   const size_t fast_idx = TargetKeyHash{}(key) & (kFastTargetCacheSize - 1);
   auto& fast_slot = target_fast_cache_[fast_idx];
   if (fast_slot.epoch == target_cache_epoch_ && fast_slot.key == key) {
@@ -420,10 +422,12 @@ ColorImage* NativeTargetCache::FindTargetRaw(uint32_t tile, uint32_t pitch,
                                              VkImageAspectFlags aspects, bool is_64bpp,
                                              uint32_t edram_tile_count,
                                              const std::shared_ptr<ColorImage>& keep,
-                                             uint32_t used_height, bool resolution_scaled) {
+                                             uint32_t used_height, bool resolution_scaled,
+                                             xenos::DepthRenderTargetFormat depth_format) {
   const bool scaled =
       resolution_scaled && (draw_resolution_scale_x_ > 1 || draw_resolution_scale_y_ > 1);
-  const TargetKey key{tile, pitch, samples, format, scaled};
+  const TargetKey key{tile, pitch, samples, format, scaled,
+                      uint8_t((aspects & VK_IMAGE_ASPECT_DEPTH_BIT) ? uint32_t(depth_format) : 0)};
   const auto& fast_slot = target_fast_cache_[TargetKeyHash{}(key) & (kFastTargetCacheSize - 1)];
   if (fast_slot.epoch == target_cache_epoch_ && fast_slot.key == key) {
     CachedTarget* target = fast_slot.target;
@@ -435,7 +439,7 @@ ColorImage* NativeTargetCache::FindTargetRaw(uint32_t tile, uint32_t pitch,
     return target->image.get();
   }
   auto image = FindTarget(tile, pitch, samples, format, aspects, is_64bpp, edram_tile_count, keep,
-                          used_height, resolution_scaled);
+                          used_height, resolution_scaled, depth_format);
   if (image && keep_alive_ && image->last_keepalive_submission() != clock_.next) {
     keep_alive_(image);
   }
@@ -475,12 +479,10 @@ void NativeTargetCache::ClaimTiles(CachedTarget& target, uint32_t tile, uint32_t
   const VkExtent2D extent = target.image->extent();
   const TileRun claim{tile,    end,     target.owner_id, tile,
                       pitch_tiles, samples, format,          is_64bpp,
-                      resolution_scaled};
+                      resolution_scaled, target.key.depth_format};
   const bool changed = SpliceTileRun(
       tile_runs_, claim, [&](const TileRun& owner, uint32_t run_start, uint32_t run_end) {
-        if (owner.pitch_tiles != pitch_tiles || owner.samples != samples ||
-            owner.format != format || owner.is_64bpp != is_64bpp ||
-            owner.resolution_scaled != resolution_scaled) {
+        if (owner.resolution_scaled != resolution_scaled) {
           return;
         }
         auto prev_it = owners_.find(owner.owner_id);
@@ -489,6 +491,36 @@ void NativeTargetCache::ClaimTiles(CachedTarget& target, uint32_t tile, uint32_t
         }
         CachedTarget* prev_target = prev_it->second;
         const auto& previous = prev_target->image;
+        if (owner.pitch_tiles != pitch_tiles || owner.samples != samples ||
+            owner.format != format || owner.is_64bpp != is_64bpp ||
+            owner.depth_format != target.key.depth_format) {
+          // Another layout: reinterpret the previous owner's EDRAM bits in a draw.
+          const bool source_depth = (previous->aspects() & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
+          const bool dest_depth = (target.image->aspects() & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
+          const auto source_format = GetEdramTransferFormat(
+              owner.format, source_depth, xenos::DepthRenderTargetFormat(owner.depth_format));
+          const auto dest_format = GetEdramTransferFormat(
+              format, dest_depth, xenos::DepthRenderTargetFormat(target.key.depth_format));
+          if (!source_format || !dest_format ||
+              (format_transfer_samples_ & target.image->samples()) == 0) {
+            return;
+          }
+          EdramTransferDraw draw;
+          GetEdramTransferRectangles(run_start, run_end, tile, pitch_tiles, samples, is_64bpp, sx,
+                                     sy, edram_tile_count, draw.rectangles);
+          if (draw.rectangles.empty()) {
+            return;
+          }
+          draw.address = PackEdramTransferAddress(pitch_tiles, owner.pitch_tiles,
+                                                  int32_t(tile) - int32_t(owner.base));
+          draw.formats = PackEdramTransferFormats(*source_format, *dest_format,
+                                                  GetMsaaSamplesLog2(owner.samples),
+                                                  GetMsaaSamplesLog2(samples), sx, sy);
+          draw.tile_mask = edram_tile_count - 1;
+          FlushDeferredClears(*prev_target);
+          queue_transfer_(previous, target.image, {}, std::move(draw));
+          return;
+        }
         const VkExtent2D source_extent = previous->extent();
         std::vector<VkImageCopy> copies;
         for (const auto& rect : ComputeOverlappingEdramTileCopies(owner.base, tile, pitch_tiles,
@@ -514,7 +546,7 @@ void NativeTargetCache::ClaimTiles(CachedTarget& target, uint32_t tile, uint32_t
         }
         if (!copies.empty()) {
           FlushDeferredClears(*prev_target);
-          queue_transfer_(previous, target.image, std::move(copies));
+          queue_transfer_(previous, target.image, std::move(copies), std::nullopt);
         }
       });
   if (changed) {

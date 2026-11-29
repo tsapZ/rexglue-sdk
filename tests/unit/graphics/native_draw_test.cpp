@@ -1948,3 +1948,121 @@ TEST_CASE("Native resolved volumes find their slice groups", "[gpu][native]") {
   CHECK_FALSE(native::AreResolvedLayersWritten(0xFE, 1));
   CHECK(native::AreResolvedLayersWritten(0x01, 1));
 }
+
+namespace {
+// The EDRAM dword a host sample of a target occupies, written independently of the transfer
+// mapping: guest sample columns and rows inside an 80x16-sample tile, 64bpp samples taking two
+// dwords, depth rows with their two 40-dword halves swapped, tiles in row-major order.
+uint64_t EdramDwordOf(const native::EdramTransferTarget& t, uint32_t x, uint32_t y,
+                      uint32_t host_sample, uint32_t dword_half, uint32_t scale_x,
+                      uint32_t scale_y, uint32_t tile_count) {
+  const bool depth = native::IsEdramTransferFormatDepth(t.format);
+  const bool is64 = !depth && native::IsEdramTransferFormat64bpp(t.format);
+  const uint32_t row_dwords = 80 * scale_x;
+  const uint32_t tile_w = row_dwords >> ((is64 ? 1 : 0) + (t.msaa_log2 == 2 ? 1 : 0));
+  const uint32_t tile_h = (16 * scale_y) >> (t.msaa_log2 >= 1 ? 1 : 0);
+  const uint32_t tile = (t.base_tile + (y / tile_h) * t.pitch_tiles + x / tile_w) % tile_count;
+  const uint32_t px = x % tile_w, py = y % tile_h;
+  uint32_t h = 0, v = 0;
+  if (t.msaa_log2 == 2) {
+    h = host_sample & 1;
+    v = host_sample >> 1;
+  } else if (t.msaa_log2 == 1) {
+    v = host_sample ^ 1;  // Vulkan 2x: host sample 1 is the top one.
+  }
+  const uint32_t xs = t.msaa_log2 == 2 ? 2 * px + h : px;
+  const uint32_t ys = t.msaa_log2 >= 1 ? 2 * py + v : py;
+  uint32_t column = xs * (is64 ? 2 : 1) + dword_half;
+  if (depth) {
+    column = (column + row_dwords / 2) % row_dwords;
+  }
+  return uint64_t(tile) * row_dwords * 16 * scale_y + uint64_t(ys) * row_dwords + column;
+}
+}  // namespace
+
+TEST_CASE("Native EDRAM transfers read the source sample holding the same EDRAM dword",
+          "[gpu][native]") {
+  using namespace native;
+  constexpr uint32_t kTiles = 2048;
+  const std::array<uint32_t, 4> formats{kEdramTransferRgba8, kEdramTransferRgba16f,
+                                        kEdramTransferD24S8, kEdramTransferR32f};
+  size_t checked = 0;
+  for (uint32_t scale : {1u, 2u}) {
+    for (uint32_t src_format : formats) {
+      for (uint32_t dst_format : formats) {
+        for (uint32_t sm = 0; sm < 3; ++sm) {
+          for (uint32_t dm = 0; dm < 3; ++dm) {
+            if (src_format == dst_format && sm == dm) {
+              continue;  // Same layout: a plain image copy.
+            }
+            // Different pitches and bases, the source starting below the destination.
+            const EdramTransferTarget src{60, 20, sm, src_format};
+            const EdramTransferTarget dst{100, 16, dm, dst_format};
+            const bool dst64 = IsEdramTransferFormat64bpp(dst_format) &&
+                               !IsEdramTransferFormatDepth(dst_format);
+            const bool src64 = IsEdramTransferFormat64bpp(src_format) &&
+                               !IsEdramTransferFormatDepth(src_format);
+            const uint32_t dst_tile_w = (80 * scale) >> ((dst64 ? 1 : 0) + (dm == 2 ? 1 : 0));
+            const uint32_t dst_tile_h = (16 * scale) >> (dm >= 1 ? 1 : 0);
+            const uint32_t width = dst_tile_w * dst.pitch_tiles;
+            const uint32_t height = dst_tile_h * 3;
+            for (uint32_t y = 0; y < height; y += 3) {
+              for (uint32_t x = 0; x < width; x += 7) {
+                for (uint32_t ds = 0; ds < (1u << dm); ++ds) {
+                  const auto read = MapEdramTransferRead(src, dst, x, y, ds, scale, scale, kTiles - 1);
+                  const uint64_t want0 = EdramDwordOf(dst, x, y, ds, 0, scale, scale, kTiles);
+                  const uint64_t got0 = EdramDwordOf(src, read.x, read.y, read.sample,
+                                                     src64 && !dst64 ? read.half : 0, scale,
+                                                     scale, kTiles);
+                  INFO("src " << src_format << "/" << sm << " dst " << dst_format << "/" << dm
+                              << " scale " << scale << " at " << x << "," << y << " s" << ds);
+                  REQUIRE(got0 == want0);
+                  if (dst64) {
+                    const uint64_t want1 = EdramDwordOf(dst, x, y, ds, 1, scale, scale, kTiles);
+                    const uint64_t got1 =
+                        src64 ? EdramDwordOf(src, read.x, read.y, read.sample, 1, scale, scale,
+                                             kTiles)
+                              : EdramDwordOf(src, read.second_x, read.y, read.second_sample, 0,
+                                             scale, scale, kTiles);
+                    REQUIRE(got1 == want1);
+                  }
+                  ++checked;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  CHECK(checked > 10000);
+}
+
+TEST_CASE("Native EDRAM transfer rectangles cover the tile range", "[gpu][native]") {
+  std::vector<VkRect2D> rects;
+  // Pitch 16 tiles of 80x16 pixels at 1x; tiles 100+[20, 70) = rows 1 (from x 4) to 4 (to x 6).
+  native::GetEdramTransferRectangles(120, 170, 100, 16, xenos::MsaaSamples::k1X, false, 1, 1,
+                                     2048, rects);
+  REQUIRE(rects.size() == 3);
+  CHECK(rects[0].offset.x == 4 * 80);
+  CHECK(rects[0].offset.y == 16);
+  CHECK(rects[0].extent.width == 12 * 80);
+  CHECK(rects[0].extent.height == 16);
+  CHECK(rects[1].offset.y == 32);
+  CHECK(rects[1].extent.width == 16 * 80);
+  CHECK(rects[1].extent.height == 2 * 16);
+  CHECK(rects[2].offset.y == 64);
+  CHECK(rects[2].extent.width == 6 * 80);
+  // One partial row, 4x 64bpp at scale 2: tiles are 20x16 host pixels.
+  native::GetEdramTransferRectangles(103, 105, 100, 16, xenos::MsaaSamples::k4X, true, 2, 2,
+                                     2048, rects);
+  REQUIRE(rects.size() == 1);
+  CHECK(rects[0].offset.x == 3 * 40);
+  CHECK(rects[0].extent.width == 2 * 40);
+  CHECK(rects[0].extent.height == 16);
+  // Whole rows only.
+  native::GetEdramTransferRectangles(100, 132, 100, 16, xenos::MsaaSamples::k1X, false, 1, 1,
+                                     2048, rects);
+  REQUIRE(rects.size() == 1);
+  CHECK(rects[0].extent.height == 32);
+}

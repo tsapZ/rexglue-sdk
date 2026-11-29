@@ -51,15 +51,21 @@ class NativeTargetCache {
                          uint32_t rt_index, const std::shared_ptr<ColorImage>& image)>;
   // Queues copies of EDRAM tiles from the target that used them last into a
   // target aliasing them.
+  // `copies` for an alias of the same format, sample count and pitch; otherwise `draw` reinterprets
+  // the source's EDRAM bits (edram_transfer.frag).
   using QueueTransfer = std::function<void(const std::shared_ptr<ColorImage>& source,
                                            const std::shared_ptr<ColorImage>& destination,
-                                           std::vector<VkImageCopy> copies)>;
+                                           std::vector<VkImageCopy> copies,
+                                           std::optional<EdramTransferDraw> draw)>;
   struct TargetKey {
     uint32_t tile = 0;
     uint32_t pitch = 0;
     xenos::MsaaSamples samples = xenos::MsaaSamples::k1X;
     VkFormat format = VK_FORMAT_UNDEFINED;
     bool resolution_scaled = false;
+    // Guest depth format of a depth target: D24S8 and D24FS8 hold different values even when both
+    // are D32_SFLOAT_S8_UINT on the host.
+    uint8_t depth_format = 0;
     auto operator<=>(const TargetKey&) const = default;
   };
   struct TargetKeyHash {
@@ -67,7 +73,7 @@ class NativeTargetCache {
       uint64_t h = uint64_t(k.tile) * 0x9E3779B97F4A7C15ull;
       h ^= uint64_t(k.pitch) * 0xBF58476D1CE4E5B9ull;
       h ^= (uint64_t(k.format) ^ (uint64_t(k.samples) << 16) ^
-            (uint64_t(k.resolution_scaled) << 20)) *
+            (uint64_t(k.resolution_scaled) << 20) ^ (uint64_t(k.depth_format) << 24)) *
            0x94D049BB133111EBull;
       return size_t(h ^ (h >> 32));
     }
@@ -98,11 +104,20 @@ class NativeTargetCache {
                                          uint32_t edram_tile_count,
                                          const std::shared_ptr<ColorImage>& keep,
                                          uint32_t used_height = 0,
-                                         bool resolution_scaled = true);
+                                         bool resolution_scaled = true,
+                                         xenos::DepthRenderTargetFormat depth_format =
+                                             xenos::DepthRenderTargetFormat::kD24S8);
   ColorImage* FindTargetRaw(uint32_t tile, uint32_t pitch, xenos::MsaaSamples samples,
                             VkFormat format, VkImageAspectFlags aspects, bool is_64bpp,
                             uint32_t edram_tile_count, const std::shared_ptr<ColorImage>& keep,
-                            uint32_t used_height = 0, bool resolution_scaled = true);
+                            uint32_t used_height = 0, bool resolution_scaled = true,
+                            xenos::DepthRenderTargetFormat depth_format =
+                                xenos::DepthRenderTargetFormat::kD24S8);
+  // Whether ClaimTiles may queue transfers of this destination sample count that reinterpret
+  // another format (EdramTransfer::SupportsDestinationSamples).
+  void set_format_transfer_samples(VkSampleCountFlags samples) {
+    format_transfer_samples_ = samples;
+  }
   VkFormat GetDepthFormat(xenos::DepthRenderTargetFormat format) const;
 
   // Replays an aliased 4x-MSAA fast clear onto a 1x/2x target that already
@@ -213,6 +228,8 @@ class NativeTargetCache {
       pending_color_fast_clears_;
   KeepAliveImageFn keep_alive_;
   const DrawBindingsViewPurger* view_purger_ = nullptr;
+  // Destination sample counts for which cross-format transfers can be drawn; none disables them.
+  VkSampleCountFlags format_transfer_samples_ = 0;
 };
 
 }  // namespace rex::graphics::native

@@ -17,7 +17,13 @@
 
 #include "color_image.h"
 #include "edram_depth_clear_spirv.h"
+#include "edram_transfer.h"
 #include "target_cache.h"
+
+#include <rex/ui/vulkan/util.h>
+
+#include <cstring>
+#include <random>
 
 using namespace rex;
 using namespace rex::graphics;
@@ -68,7 +74,7 @@ VulkanContext& Context() {
 
 // What the target cache asked the command processor to queue, in order.
 struct Queued {
-  enum class Kind { kClear, kTransfer } kind;
+  enum class Kind { kClear, kTransfer, kDrawnTransfer } kind;
   const ColorImage* target;  // Cleared image, or transfer destination.
   const ColorImage* source;  // Transfer source.
   size_t copies;
@@ -97,10 +103,14 @@ struct Harness {
               },
               [this](const std::shared_ptr<ColorImage>& source,
                      const std::shared_ptr<ColorImage>& destination,
-                     std::vector<VkImageCopy> copies) {
-                queued.push_back(
-                    {Queued::Kind::kTransfer, destination.get(), source.get(), copies.size()});
-              }) {}
+                     std::vector<VkImageCopy> copies,
+                     std::optional<native::EdramTransferDraw> draw) {
+                queued.push_back({draw ? Queued::Kind::kDrawnTransfer : Queued::Kind::kTransfer,
+                                  destination.get(), source.get(),
+                                  draw ? draw->rectangles.size() : copies.size()});
+              }) {
+    cache.set_format_transfer_samples(VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT);
+  }
 
   std::shared_ptr<ColorImage> Color(uint32_t tile, uint32_t used_height,
                                     xenos::MsaaSamples samples = xenos::MsaaSamples::k1X,
@@ -278,7 +288,9 @@ struct ClearReplayHarness {
                 image = target;
               },
               [](const std::shared_ptr<ColorImage>&, const std::shared_ptr<ColorImage>&,
-                 std::vector<VkImageCopy>) { FAIL("the clear must not move tiles"); }) {}
+                 std::vector<VkImageCopy>, std::optional<native::EdramTransferDraw>) {
+                FAIL("the clear must not move tiles");
+              }) {}
 
   std::shared_ptr<ColorImage> Cleared(VkFormat format, uint32_t stencil) {
     cache.DeferAliasedFastClear(0, kPitchTiles4x,
@@ -757,4 +769,330 @@ TEST_CASE("A replayed depth clear keeps NaN words through integer views",
     const auto words = RenderClear(h, 1.0f);
     CheckClearWord(words, target->extent(), ClearRect(h.input), 0xFFFFFF5Au);
   }
+}
+
+namespace {
+
+// Runs command buffers on the test device and waits for them.
+struct Commands {
+  const ui::vulkan::VulkanDevice& device = Context().device();
+  VkCommandPool pool = VK_NULL_HANDLE;
+  VkCommandBuffer buffer = VK_NULL_HANDLE;
+  Commands() {
+    const auto& vk = device.functions();
+    VkCommandPoolCreateInfo pool_info{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    pool_info.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    pool_info.queueFamilyIndex = device.queue_family_graphics_compute();
+    vk.vkCreateCommandPool(device.device(), &pool_info, nullptr, &pool);
+    VkCommandBufferAllocateInfo alloc{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    alloc.commandPool = pool;
+    alloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    alloc.commandBufferCount = 1;
+    vk.vkAllocateCommandBuffers(device.device(), &alloc, &buffer);
+  }
+  ~Commands() { device.functions().vkDestroyCommandPool(device.device(), pool, nullptr); }
+  VkCommandBuffer Begin() {
+    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    device.functions().vkBeginCommandBuffer(buffer, &begin);
+    return buffer;
+  }
+  void Submit() {
+    const auto& vk = device.functions();
+    vk.vkEndCommandBuffer(buffer);
+    VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers = &buffer;
+    auto queue = device.AcquireQueue(device.queue_family_graphics_compute(), 0);
+    vk.vkQueueSubmit(queue.queue(), 1, &submit, VK_NULL_HANDLE);
+    vk.vkQueueWaitIdle(queue.queue());
+  }
+};
+
+// A host-visible buffer for uploads and readbacks.
+struct HostBuffer {
+  const ui::vulkan::VulkanDevice& device = Context().device();
+  VkBuffer buffer = VK_NULL_HANDLE;
+  VkDeviceMemory memory = VK_NULL_HANDLE;
+  void* mapped = nullptr;
+  explicit HostBuffer(VkDeviceSize size) {
+    ui::vulkan::util::CreateDedicatedAllocationBuffer(
+        &device, size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        ui::vulkan::util::MemoryPurpose::kReadback, buffer, memory);
+    device.functions().vkMapMemory(device.device(), memory, 0, VK_WHOLE_SIZE, 0, &mapped);
+  }
+  ~HostBuffer() {
+    const auto& vk = device.functions();
+    vk.vkDestroyBuffer(device.device(), buffer, nullptr);
+    vk.vkFreeMemory(device.device(), memory, nullptr);
+  }
+};
+
+// A transfer target: EDRAM placement plus its host image.
+struct TransferTarget {
+  native::EdramTransferTarget edram;
+  std::shared_ptr<ColorImage> image;
+  VkExtent2D extent{};
+};
+
+constexpr uint32_t kTransferTiles = 4;  // Tiles [0, 4) take part in every transfer.
+
+VkFormat HostFormat(uint32_t format) {
+  switch (format) {
+    case native::kEdramTransferRgb10A2:
+      return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+    case native::kEdramTransferRg16f:
+      return VK_FORMAT_R16G16_SFLOAT;
+    case native::kEdramTransferRgba16f:
+      return VK_FORMAT_R16G16B16A16_SFLOAT;
+    case native::kEdramTransferR32f:
+      return VK_FORMAT_R32_SFLOAT;
+    case native::kEdramTransferD24S8:
+    case native::kEdramTransferD24FS8:
+      return VK_FORMAT_D32_SFLOAT_S8_UINT;
+    default:
+      return VK_FORMAT_R8G8B8A8_UNORM;
+  }
+}
+
+bool SupportsSamples(VkFormat, bool depth, uint32_t msaa_log2) {
+  if (!msaa_log2) {
+    return true;
+  }
+  const auto& properties = Context().device().properties();
+  const VkSampleCountFlags counts =
+      depth ? (properties.framebufferDepthSampleCounts & properties.framebufferStencilSampleCounts &
+               properties.sampledImageDepthSampleCounts &
+               properties.sampledImageStencilSampleCounts)
+            : (properties.framebufferColorSampleCounts & properties.sampledImageColorSampleCounts);
+  return (counts & (1u << msaa_log2)) != 0;
+}
+
+std::optional<TransferTarget> MakeTarget(uint32_t format, uint32_t msaa_log2,
+                                         uint32_t pitch_tiles) {
+  const bool depth = native::IsEdramTransferFormatDepth(format);
+  const bool is64 = native::IsEdramTransferFormat64bpp(format);
+  const VkFormat host = HostFormat(format);
+  if (!SupportsSamples(host, depth, msaa_log2)) {
+    return std::nullopt;
+  }
+  const auto samples = xenos::MsaaSamples(msaa_log2);
+  const VkExtent2D tile = native::GetEdramTileHostExtent(samples, is64, 1, 1);
+  TransferTarget target;
+  target.edram = {0, pitch_tiles, msaa_log2, format};
+  target.extent = {tile.width * pitch_tiles,
+                   tile.height * ((kTransferTiles + pitch_tiles - 1) / pitch_tiles)};
+  target.image = std::make_shared<ColorImage>(Context().device(), Context().allocator);
+  if (!target.image->Initialize(
+          target.extent, host, VkSampleCountFlagBits(1u << msaa_log2),
+          depth ? (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)
+                : VK_IMAGE_ASPECT_COLOR_BIT,
+          1, false)) {
+    return std::nullopt;
+  }
+  return target;
+}
+
+uint32_t TexelBytes(uint32_t format) { return native::IsEdramTransferFormat64bpp(format) ? 8 : 4; }
+
+// Uploads `bytes` (tightly packed texels) into a 1x color target.
+void Upload(Commands& commands, TransferTarget& target, const std::vector<uint8_t>& bytes) {
+  HostBuffer staging(bytes.size());
+  std::memcpy(staging.mapped, bytes.data(), bytes.size());
+  VkCommandBuffer cb = commands.Begin();
+  target.image->Transition(cb, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                           VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+  VkBufferImageCopy copy{};
+  copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+  copy.imageExtent = {target.extent.width, target.extent.height, 1};
+  Context().device().functions().vkCmdCopyBufferToImage(
+      cb, staging.buffer, target.image->image(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+  commands.Submit();
+}
+
+// Reads a 1x color target back, or the depth (as float) and stencil of a 1x depth target.
+std::vector<uint8_t> Read(Commands& commands, TransferTarget& target,
+                          VkImageAspectFlagBits aspect = VK_IMAGE_ASPECT_COLOR_BIT) {
+  const uint32_t texel = aspect == VK_IMAGE_ASPECT_STENCIL_BIT ? 1
+                         : aspect == VK_IMAGE_ASPECT_DEPTH_BIT ? 4
+                                                               : TexelBytes(target.edram.format);
+  const size_t size = size_t(target.extent.width) * target.extent.height * texel;
+  HostBuffer readback(size);
+  VkCommandBuffer cb = commands.Begin();
+  target.image->Transition(cb, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+  VkBufferImageCopy copy{};
+  copy.imageSubresource = {VkImageAspectFlags(aspect), 0, 0, 1};
+  copy.imageExtent = {target.extent.width, target.extent.height, 1};
+  Context().device().functions().vkCmdCopyImageToBuffer(
+      cb, target.image->image(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback.buffer, 1, &copy);
+  commands.Submit();
+  std::vector<uint8_t> out(size);
+  std::memcpy(out.data(), readback.mapped, size);
+  return out;
+}
+
+bool Transfer(Commands& commands, native::EdramTransfer& transfer, TransferTarget& src,
+              TransferTarget& dst) {
+  std::vector<VkRect2D> rects;
+  const bool dst64 = native::IsEdramTransferFormat64bpp(dst.edram.format);
+  native::GetEdramTransferRectangles(0, kTransferTiles, 0, dst.edram.pitch_tiles,
+                                     xenos::MsaaSamples(dst.edram.msaa_log2), dst64, 1, 1, 2048,
+                                     rects);
+  native::EdramTransfer::Draw draw;
+  draw.source = src.image.get();
+  draw.destination = dst.image.get();
+  draw.address = native::PackEdramTransferAddress(dst.edram.pitch_tiles, src.edram.pitch_tiles, 0);
+  draw.formats = native::PackEdramTransferFormats(src.edram.format, dst.edram.format,
+                                                  src.edram.msaa_log2, dst.edram.msaa_log2, 1, 1);
+  draw.tile_mask = 2047;
+  draw.rectangles = rects;
+  const size_t descriptor = transfer.Allocate();
+  VkCommandBuffer cb = commands.Begin();
+  const bool recorded = transfer.Record(cb, descriptor, draw);
+  commands.Submit();
+  transfer.Free(descriptor);
+  return recorded;
+}
+
+// A pattern of 32-bit guest words that every native format holds exactly: the bytes giving the
+// f16 / f32 exponents stay away from denormals, infinities and NaNs.
+std::vector<uint8_t> MakePattern(size_t bytes, uint32_t seed) {
+  std::mt19937 random(seed);
+  std::vector<uint8_t> out(bytes);
+  for (size_t i = 0; i < bytes; ++i) {
+    const uint32_t value = random();
+    out[i] = (i & 1) ? uint8_t(0x04 + value % (0x7B - 0x04)) : uint8_t(value);
+  }
+  return out;
+}
+
+}  // namespace
+
+TEST_CASE("Native EDRAM transfers keep guest words through every format and sample count",
+          "[gpu][native][vulkan]") {
+  REQUIRE_VULKAN();
+  for (const bool stencil_bits : {false, true}) {
+    native::EdramTransfer transfer(Context().device());
+    REQUIRE(transfer.Initialize());
+    if (stencil_bits) {
+      transfer.DisableStencilExport();
+    }
+    Commands commands;
+    const std::array<uint32_t, 3> sources{native::kEdramTransferRgba8,
+                                          native::kEdramTransferRgba16f,
+                                          native::kEdramTransferR32f};
+    const std::array<uint32_t, 7> middles{
+        native::kEdramTransferRgba8,  native::kEdramTransferRgb10A2,
+        native::kEdramTransferRg16f,  native::kEdramTransferRgba16f,
+        native::kEdramTransferR32f,   native::kEdramTransferD24S8,
+        native::kEdramTransferD24FS8};
+    size_t round_trips = 0;
+    for (uint32_t source_format : sources) {
+      for (uint32_t middle_format : middles) {
+        const bool middle_depth = native::IsEdramTransferFormatDepth(middle_format);
+        if (stencil_bits && !middle_depth) {
+          continue;
+        }
+        for (uint32_t msaa = 0; msaa < 3; ++msaa) {
+          if (msaa &&
+              !transfer.SupportsDestinationSamples(VkSampleCountFlagBits(1u << msaa))) {
+            continue;
+          }
+          auto src = MakeTarget(source_format, 0, 2);
+          auto mid = MakeTarget(middle_format, msaa, 4);  // Another pitch than the source.
+          auto back = MakeTarget(source_format, 0, 2);
+          if (!src || !mid || !back) {
+            continue;
+          }
+          const auto pattern = MakePattern(size_t(src->extent.width) * src->extent.height *
+                                               TexelBytes(source_format),
+                                           source_format * 100 + middle_format * 10 + msaa);
+          Upload(commands, *src, pattern);
+          REQUIRE(Transfer(commands, transfer, *src, *mid));
+          REQUIRE(Transfer(commands, transfer, *mid, *back));
+          const auto result = Read(commands, *back);
+          REQUIRE(result.size() == pattern.size());
+          INFO("source " << source_format << " via " << middle_format << " at "
+                         << (1u << msaa) << "x, stencil bits " << stencil_bits);
+          size_t mismatches = 0;
+          for (size_t i = 0; i < pattern.size(); i += 4) {
+            uint32_t want, got;
+            std::memcpy(&want, &pattern[i], 4);
+            std::memcpy(&got, &result[i], 4);
+            if (middle_depth) {
+              // Stencil exact; the 24 depth bits within 1 (unorm24 rounding of the D24S8 path).
+              const int32_t delta = int32_t(got >> 8) - int32_t(want >> 8);
+              mismatches += (got & 0xFF) != (want & 0xFF) || delta < -1 || delta > 1 ||
+                            (middle_format == native::kEdramTransferD24FS8 && delta != 0);
+            } else {
+              mismatches += got != want;
+            }
+          }
+          CHECK(mismatches == 0);
+          ++round_trips;
+        }
+      }
+    }
+    CHECK(round_trips >= (stencil_bits ? 6u : 21u));
+  }
+}
+
+TEST_CASE("Native EDRAM transfers reinterpret guest bits across formats",
+          "[gpu][native][vulkan]") {
+  REQUIRE_VULKAN();
+  native::EdramTransfer transfer(Context().device());
+  REQUIRE(transfer.Initialize());
+  Commands commands;
+  auto src = MakeTarget(native::kEdramTransferRgba8, 0, 2);
+  REQUIRE(src);
+  const auto pattern = MakePattern(size_t(src->extent.width) * src->extent.height * 4, 7);
+  Upload(commands, *src, pattern);
+  // RGBA8 -> R32F: the same 32-bit words.
+  auto r32 = MakeTarget(native::kEdramTransferR32f, 0, 2);
+  REQUIRE(r32);
+  REQUIRE(Transfer(commands, transfer, *src, *r32));
+  CHECK(Read(commands, *r32) == pattern);
+  // RGBA8 -> D24FS8: stencil is the red byte, with the two 40-sample halves of each tile row
+  // swapped between color and depth.
+  auto depth = MakeTarget(native::kEdramTransferD24FS8, 0, 2);
+  REQUIRE(depth);
+  REQUIRE(Transfer(commands, transfer, *src, *depth));
+  const auto stencil = Read(commands, *depth, VK_IMAGE_ASPECT_STENCIL_BIT);
+  size_t mismatches = 0;
+  for (uint32_t y = 0; y < depth->extent.height; ++y) {
+    for (uint32_t x = 0; x < depth->extent.width; ++x) {
+      const uint32_t tile_x = x / 80, in_tile = x % 80;
+      const uint32_t color_x = tile_x * 80 + (in_tile + 40) % 80;
+      mismatches += stencil[y * depth->extent.width + x] !=
+                    pattern[(size_t(y) * src->extent.width + color_x) * 4];
+    }
+  }
+  CHECK(mismatches == 0);
+}
+
+TEST_CASE("Native target cache reinterprets tiles taken from another format",
+          "[gpu][native][vulkan]") {
+  REQUIRE_VULKAN();
+  Harness h;
+  auto color = h.Color(0, 720);
+  REQUIRE(color);
+  // A depth target over the same tiles: a drawn transfer from the color target.
+  auto depth = h.Depth(0, 720);
+  REQUIRE(depth);
+  REQUIRE(h.queued.size() == 1);
+  CHECK(h.queued[0].kind == Queued::Kind::kDrawnTransfer);
+  CHECK(h.queued[0].source == color.get());
+  CHECK(h.queued[0].target == depth.get());
+  CHECK(h.queued[0].copies >= 1);
+  // D24S8 and D24FS8 targets are separate even when both are D32_SFLOAT_S8_UINT on the host.
+  h.queued.clear();
+  auto float_depth = h.cache.FindTarget(0, kPitch, xenos::MsaaSamples::k1X, kDepth, kDepthAspects,
+                                        false, kTileCount, h.keep, 720, false,
+                                        xenos::DepthRenderTargetFormat::kD24FS8);
+  REQUIRE(float_depth);
+  CHECK(float_depth != depth);
+  REQUIRE(h.queued.size() == 1);
+  CHECK(h.queued[0].kind == Queued::Kind::kDrawnTransfer);
+  CHECK(h.queued[0].source == depth.get());
 }

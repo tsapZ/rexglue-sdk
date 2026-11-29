@@ -123,6 +123,7 @@ if(REXGLUE_BUILD_NATIVE_GPU)
     add_executable(native_vulkan_tests
         graphics/native_vulkan_test.cpp
         ${PROJECT_SOURCE_DIR}/src/graphics/native/color_image.cpp
+        ${PROJECT_SOURCE_DIR}/src/graphics/native/edram_transfer.cpp
         ${PROJECT_SOURCE_DIR}/src/graphics/native/target_cache.cpp
         ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/shader.cpp
     )

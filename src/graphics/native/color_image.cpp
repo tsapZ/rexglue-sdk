@@ -74,9 +74,10 @@ ColorImage::~ColorImage() {
   if (view_purger_ && view_purger_->purge_views) {
     std::array<VkImageView, 8> inline_views{};
     std::vector<VkImageView> heap_views;
-    const size_t total = (view_ != VK_NULL_HANDLE ? 1 : 0) +
-                         (depth_view_ != VK_NULL_HANDLE ? 1 : 0) +
-                         (uint_view_ != VK_NULL_HANDLE ? 1 : 0) + sampled_views_.size();
+    const size_t total =
+        (view_ != VK_NULL_HANDLE ? 1 : 0) + (depth_view_ != VK_NULL_HANDLE ? 1 : 0) +
+        (uint_view_ != VK_NULL_HANDLE ? 1 : 0) + (plain_view_ != VK_NULL_HANDLE ? 1 : 0) +
+        (stencil_view_ != VK_NULL_HANDLE ? 1 : 0) + sampled_views_.size();
     size_t count = 0;
     auto push_view = [&](VkImageView v) {
       if (v == VK_NULL_HANDLE) {
@@ -95,6 +96,8 @@ ColorImage::~ColorImage() {
     push_view(view_);
     push_view(depth_view_);
     push_view(uint_view_);
+    push_view(plain_view_);
+    push_view(stencil_view_);
     for (const auto& entry : sampled_views_) {
       push_view(entry.second);
     }
@@ -111,6 +114,8 @@ ColorImage::~ColorImage() {
   vk.vkDestroyImageView(device_.device(), view_, nullptr);
   vk.vkDestroyImageView(device_.device(), depth_view_, nullptr);
   vk.vkDestroyImageView(device_.device(), uint_view_, nullptr);
+  vk.vkDestroyImageView(device_.device(), plain_view_, nullptr);
+  vk.vkDestroyImageView(device_.device(), stencil_view_, nullptr);
   DestroyDeviceImage(device_, allocator_, image_, memory_, allocation_);
 }
 
@@ -120,6 +125,42 @@ VkImageView ColorImage::GetColorAttachmentView(VkFormat view_format) const {
   }
   return view_format != VK_FORMAT_UNDEFINED && view_format == view_format_ ? uint_view_
                                                                              : VK_NULL_HANDLE;
+}
+
+VkImageView ColorImage::GetPlainView() {
+  if ((aspects_ & VK_IMAGE_ASPECT_DEPTH_BIT) != 0) {
+    return depth_view_;
+  }
+  if (plain_view_ == VK_NULL_HANDLE && image_ != VK_NULL_HANDLE) {
+    VkImageViewCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    info.image = image_;
+    info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    info.format = format_;
+    info.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    if (device_.functions().vkCreateImageView(device_.device(), &info, nullptr, &plain_view_) !=
+        VK_SUCCESS) {
+      plain_view_ = VK_NULL_HANDLE;
+    }
+  }
+  return plain_view_;
+}
+
+VkImageView ColorImage::GetStencilView() {
+  if ((aspects_ & VK_IMAGE_ASPECT_STENCIL_BIT) == 0) {
+    return VK_NULL_HANDLE;
+  }
+  if (stencil_view_ == VK_NULL_HANDLE && image_ != VK_NULL_HANDLE) {
+    VkImageViewCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    info.image = image_;
+    info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    info.format = format_;
+    info.subresourceRange = {VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, 1};
+    if (device_.functions().vkCreateImageView(device_.device(), &info, nullptr, &stencil_view_) !=
+        VK_SUCCESS) {
+      stencil_view_ = VK_NULL_HANDLE;
+    }
+  }
+  return stencil_view_;
 }
 
 VkImageView ColorImage::GetSampledView(VkComponentMapping swizzle) {

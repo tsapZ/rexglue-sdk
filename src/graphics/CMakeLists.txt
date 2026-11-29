@@ -180,6 +180,7 @@ if(REXGLUE_BUILD_NATIVE_GPU)
         native/color_image.cpp
         native/color_resolve.cpp
         native/depth_resolve.cpp
+        native/edram_transfer.cpp
         native/draw_pass.cpp
         native/index_cache.cpp
         native/output_gamma.cpp

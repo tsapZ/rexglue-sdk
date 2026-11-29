@@ -34,6 +34,11 @@ REXCVAR_DEFINE_INT32(native_pipeline_creation_threads, -1, "GPU/Native",
                      "half the logical processors, at most 8; 0 creates them synchronously)")
     .range(-1, 32)
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_BOOL(native_edram_format_transfers, false, "GPU/Native",
+                    "Copy EDRAM tiles between render targets of different formats, sample "
+                    "counts or pitches (experimental). Native claims tiles from conservative "
+                    "draw bounds, so a target can take over tiles it never draws to; with this "
+                    "on, their stale contents are copied over live ones (SSA Level_027).");
 REXCVAR_DECLARE(bool, present_use_actual_aspect);
 REXCVAR_DECLARE(bool, readback_memexport_fast);
 REXCVAR_DECLARE(std::string, resolution);
@@ -327,8 +332,9 @@ bool NativeCommandProcessor::SetupContext() {
   output_gamma_ = std::make_unique<OutputGamma>(*vulkan_device_);
   depth_resolve_ = std::make_unique<DepthResolve>(*vulkan_device_);
   color_resolve_ = std::make_unique<ColorResolve>(*vulkan_device_);
+  edram_transfer_ = std::make_unique<EdramTransfer>(*vulkan_device_);
   if (!output_gamma_->Initialize() || !depth_resolve_->Initialize() ||
-      !color_resolve_->Initialize() ||
+      !color_resolve_->Initialize() || !edram_transfer_->Initialize() ||
       vk.vkCreatePipelineCache(device, &pipeline_cache, nullptr, &pipeline_cache_) != VK_SUCCESS) {
     ShutdownContext();
     return false;
@@ -399,11 +405,32 @@ bool NativeCommandProcessor::SetupContext() {
         QueueReplayDraw(input, indices, vertex, pixel, rt_index, image);
       },
       [this](const std::shared_ptr<ColorImage>& source,
-             const std::shared_ptr<ColorImage>& destination, std::vector<VkImageCopy> copies) {
-        pending_.emplace_back(QueuedTileTransfer{source, destination, std::move(copies)});
+             const std::shared_ptr<ColorImage>& destination, std::vector<VkImageCopy> copies,
+             std::optional<EdramTransferDraw> draw) {
+        size_t descriptor = SIZE_MAX;
+        if (draw) {
+          descriptor = edram_transfer_->Allocate();
+          if (descriptor == SIZE_MAX) {
+            return;
+          }
+        }
+        KeepAliveImage(source);
+        KeepAliveImage(destination);
+        pending_.emplace_back(QueuedTileTransfer{source, destination, std::move(copies),
+                                                 std::move(draw), descriptor});
         ResetCurrentRunVertexReads();
       });
   target_cache_->set_view_purger(&view_purger_);
+  if (REXCVAR_GET(native_edram_format_transfers)) {
+    VkSampleCountFlags transfer_samples = 0;
+    for (const auto samples :
+         {VK_SAMPLE_COUNT_1_BIT, VK_SAMPLE_COUNT_2_BIT, VK_SAMPLE_COUNT_4_BIT}) {
+      if (edram_transfer_->SupportsDestinationSamples(samples)) {
+        transfer_samples |= samples;
+      }
+    }
+    target_cache_->set_format_transfer_samples(transfer_samples);
+  }
   target_cache_->set_keep_alive(
       [this](const std::shared_ptr<ColorImage>& img) { KeepAliveImage(img); });
   texture_cache_->set_keep_alive_texture(
@@ -600,6 +627,7 @@ void NativeCommandProcessor::ShutdownContext() {
   saved_pipeline_count_ = 0;
   color_resolve_.reset();
   depth_resolve_.reset();
+  edram_transfer_.reset();
   output_gamma_.reset();
   translator_.reset();
   active_vertex_shader_ = active_pixel_shader_ = nullptr;
@@ -2221,7 +2249,7 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
       ColorImage* depth_target =
           FindTargetRaw(depth_tile, dimensions.surface_pitch, dimensions.msaa_samples,
                         input.depth_format, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
-                        false, used_height, draw_scaled);
+                        false, used_height, draw_scaled, depth_info.depth_format);
       if (!depth_target) {
         return false;
       }
@@ -2501,7 +2529,9 @@ std::shared_ptr<ColorImage> NativeCommandProcessor::FindTarget(uint32_t tile, ui
                                                                VkImageAspectFlags aspects,
                                                                bool is_64bpp,
                                                                uint32_t used_height,
-                                                               bool resolution_scaled) {
+                                                               bool resolution_scaled,
+                                                               xenos::DepthRenderTargetFormat
+                                                                   depth_format) {
   if (samples == xenos::MsaaSamples::k2X && !msaa_2x_supported_) {
     if (!msaa_2x_unsupported_logged_) {
       msaa_2x_unsupported_logged_ = true;
@@ -2511,13 +2541,14 @@ std::shared_ptr<ColorImage> NativeCommandProcessor::FindTarget(uint32_t tile, ui
   }
   return target_cache_->FindTarget(tile, pitch, samples, format, aspects, is_64bpp,
                                    ActiveEdramLayout().tile_count, presented_, used_height,
-                                   resolution_scaled);
+                                   resolution_scaled, depth_format);
 }
 
 ColorImage* NativeCommandProcessor::FindTargetRaw(uint32_t tile, uint32_t pitch,
                                                   xenos::MsaaSamples samples, VkFormat format,
                                                   VkImageAspectFlags aspects, bool is_64bpp,
-                                                  uint32_t used_height, bool resolution_scaled) {
+                                                  uint32_t used_height, bool resolution_scaled,
+                                                  xenos::DepthRenderTargetFormat depth_format) {
   if (samples == xenos::MsaaSamples::k2X && !msaa_2x_supported_) {
     if (!msaa_2x_unsupported_logged_) {
       msaa_2x_unsupported_logged_ = true;
@@ -2527,7 +2558,7 @@ ColorImage* NativeCommandProcessor::FindTargetRaw(uint32_t tile, uint32_t pitch,
   }
   return target_cache_->FindTargetRaw(tile, pitch, samples, format, aspects, is_64bpp,
                                       ActiveEdramLayout().tile_count, presented_, used_height,
-                                      resolution_scaled);
+                                      resolution_scaled, depth_format);
 }
 
 void NativeCommandProcessor::ReleaseTextureOps(std::vector<DrawTextureOp>& ops) {
@@ -2626,7 +2657,7 @@ bool NativeCommandProcessor::IssueCopy() {
     auto depth = FindTarget(copy.depth_original_base, surface_info.surface_pitch,
                             surface_info.msaa_samples, target_cache_->GetDepthFormat(depth_format),
                             VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, false, 0,
-                            copy_scaled);
+                            copy_scaled, depth_format);
     const auto rect =
         depth ? GetResolveRectangle(copy, layout, depth->extent().width, depth->extent().height,
                                     true, sx, sy)
@@ -2637,7 +2668,7 @@ bool NativeCommandProcessor::IssueCopy() {
     FindTarget(copy.depth_original_base, surface_info.surface_pitch, surface_info.msaa_samples,
                target_cache_->GetDepthFormat(depth_format),
                VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, false,
-               (rect->y + rect->height + sy - 1) / sy, copy_scaled);
+               (rect->y + rect->height + sy - 1) / sy, copy_scaled, depth_format);
     VkClearValue depth_clear_value{};
     depth_clear_value.depthStencil = GetEdramDepthClearValue(depth_format, copy.rb_depth_clear);
     depth_clear = QueuedTargetClear{
@@ -2752,7 +2783,7 @@ bool NativeCommandProcessor::IssueCopy() {
   auto source = depth ? FindTarget(copy.depth_original_base, surface_info.surface_pitch, samples,
                                    target_cache_->GetDepthFormat(depth_format),
                                    VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, false,
-                                   0, copy_scaled)
+                                   0, copy_scaled, depth_format)
                       : FindTarget(copy.color_original_base, surface_info.surface_pitch, samples,
                                    color_format, VK_IMAGE_ASPECT_COLOR_BIT, color_is_64bpp, 0,
                                    copy_scaled);
@@ -2772,7 +2803,7 @@ bool NativeCommandProcessor::IssueCopy() {
     FindTarget(copy.depth_original_base, surface_info.surface_pitch, samples,
                target_cache_->GetDepthFormat(depth_format),
                VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, false, resolve_height,
-               copy_scaled);
+               copy_scaled, depth_format);
   } else {
     FindTarget(copy.color_original_base, surface_info.surface_pitch, samples, color_format,
                VK_IMAGE_ASPECT_COLOR_BIT, color_is_64bpp, resolve_height, copy_scaled);
@@ -4411,6 +4442,17 @@ void NativeCommandProcessor::RecordTileTransfer(const QueuedTileTransfer& transf
       destination.Clear(command_buffer_, {});
     }
   }
+  if (transfer.draw) {
+    EdramTransfer::Draw draw;
+    draw.source = transfer.source.get();
+    draw.destination = &destination;
+    draw.address = transfer.draw->address;
+    draw.formats = transfer.draw->formats;
+    draw.tile_mask = transfer.draw->tile_mask;
+    draw.rectangles = transfer.draw->rectangles;
+    edram_transfer_->Record(command_buffer_, transfer.descriptor, draw);
+    return;
+  }
   constexpr auto transfer_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
   TransitionTwoImages(command_buffer_, *vulkan_device_, *transfer.source,
                       VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, transfer_stage,
@@ -4992,6 +5034,12 @@ bool NativeCommandProcessor::SubmitCommands() {
 
 void NativeCommandProcessor::FreeResolveDescriptors(std::span<const FrameCommand> commands) {
   for (const auto& command : commands) {
+    if (const auto* transfer = std::get_if<QueuedTileTransfer>(&command)) {
+      if (transfer->descriptor != SIZE_MAX) {
+        edram_transfer_->Free(transfer->descriptor);
+      }
+      continue;
+    }
     const auto* resolve = std::get_if<QueuedResolve>(&command);
     if (!resolve) {
       continue;

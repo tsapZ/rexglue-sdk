@@ -62,6 +62,11 @@ class ColorImage {
   VkImage image() const { return image_; }
   VkImageView view() const { return view_; }
   VkImageView depth_view() const { return depth_view_; }
+  // Single-layer 2D views for reading the image in a shader as a (multisampled) 2D texture:
+  // the color texels (the depth for a depth image), and the stencil of a depth image. Created on
+  // first use and owned by the image.
+  VkImageView GetPlainView();
+  VkImageView GetStencilView();
   // Returns a cached sampler view with the requested component mapping,
   // creating it on first use. The view is owned by this image and stays valid
   // until destruction, so callers must not destroy it.
@@ -98,6 +103,8 @@ class ColorImage {
   VkDeviceMemory memory_ = VK_NULL_HANDLE;
   VkImageView view_ = VK_NULL_HANDLE;
   VkImageView depth_view_ = VK_NULL_HANDLE;
+  VkImageView plain_view_ = VK_NULL_HANDLE;
+  VkImageView stencil_view_ = VK_NULL_HANDLE;
   // View of a view_format_ image, for the color attachment.
   VkImageView uint_view_ = VK_NULL_HANDLE;
   VkFormat view_format_ = VK_FORMAT_UNDEFINED;

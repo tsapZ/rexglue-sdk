@@ -51,7 +51,50 @@ _COLOR_RESOLVE_FORMATS = (
     ("R32f", ("FORMAT_R32F",)),
 )
 
+# EDRAM ownership transfers between render targets of different formats or sample counts:
+# source kind, source / destination multisampling and output kind (OUT_DEPTH writes stencil only
+# with STENCIL_EXPORT; otherwise stencil comes from OUT_STENCILBIT passes).
+_EDRAM_TRANSFER_SOURCES = (("Color", ()), ("Depth", ("SRC_DEPTH",)))
+_EDRAM_TRANSFER_OUTPUTS = (
+    ("Color", ("OUT_COLOR",)),
+    ("Depth", ("OUT_DEPTH",)),
+    ("DepthStencil", ("OUT_DEPTH", "STENCIL_EXPORT")),
+    ("StencilBit", ("OUT_STENCILBIT",)),
+)
+
+
+def _edram_transfer_variants() -> tuple[Variant, ...]:
+    variants = []
+    for source, source_defines in _EDRAM_TRANSFER_SOURCES:
+        for src_ms, src_ms_defines in (("", ()), ("Ms", ("SRC_MS",))):
+            for dst_ms, dst_ms_defines in (("", ()), ("DstMs", ("DST_MS",))):
+                for output, output_defines in _EDRAM_TRANSFER_OUTPUTS:
+                    variants.append(
+                        Variant(
+                            f"kEdramTransfer{source}{src_ms}To{output}{dst_ms}",
+                            source_defines + src_ms_defines + dst_ms_defines + output_defines,
+                        )
+                    )
+    return tuple(variants)
+
+
 SHADERS = (
+    Shader(
+        "edram_transfer.vert",
+        "edram_transfer_vert_spirv.h",
+        "glslc",
+        "vertex",
+        ("-O",),
+        (Variant("kEdramTransferVertex"),),
+    ),
+    Shader(
+        "edram_transfer.frag",
+        "edram_transfer_spirv.h",
+        "glslc",
+        "fragment",
+        ("-O",),
+        _edram_transfer_variants(),
+    ),
     Shader(
         "color_resolve.comp",
         "color_resolve_spirv.h",

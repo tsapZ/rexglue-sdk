@@ -1,0 +1,341 @@
+#include "edram_transfer.h"
+
+#include <vector>
+
+#include <rex/ui/vulkan/util.h>
+
+#include "draw_input.h"
+#include "edram_transfer_spirv.h"
+#include "edram_transfer_vert_spirv.h"
+
+namespace rex::graphics::native {
+namespace {
+
+struct TransferConstants {
+  float rect[4];
+  float target_size[2];
+  uint32_t address;
+  uint32_t formats;
+  uint32_t stencil_mask;
+  uint32_t tile_mask;
+};
+
+struct ShaderCode {
+  const uint32_t* code;
+  size_t size;
+};
+
+#define REX_EDRAM_TRANSFER_VARIANT(name) ShaderCode{name, sizeof(name)}
+#define REX_EDRAM_TRANSFER_OUTPUTS(prefix, suffix)                         \
+  REX_EDRAM_TRANSFER_VARIANT(kEdramTransfer##prefix##ToColor##suffix),      \
+      REX_EDRAM_TRANSFER_VARIANT(kEdramTransfer##prefix##ToDepth##suffix),  \
+      REX_EDRAM_TRANSFER_VARIANT(kEdramTransfer##prefix##ToDepthStencil##suffix), \
+      REX_EDRAM_TRANSFER_VARIANT(kEdramTransfer##prefix##ToStencilBit##suffix)
+
+// Indexed by source_depth * 16 + source_ms * 8 + dest_ms * 4 + output.
+const std::array<ShaderCode, 32> kFragmentCode{
+    REX_EDRAM_TRANSFER_OUTPUTS(Color, ),     REX_EDRAM_TRANSFER_OUTPUTS(Color, DstMs),
+    REX_EDRAM_TRANSFER_OUTPUTS(ColorMs, ),   REX_EDRAM_TRANSFER_OUTPUTS(ColorMs, DstMs),
+    REX_EDRAM_TRANSFER_OUTPUTS(Depth, ),     REX_EDRAM_TRANSFER_OUTPUTS(Depth, DstMs),
+    REX_EDRAM_TRANSFER_OUTPUTS(DepthMs, ),   REX_EDRAM_TRANSFER_OUTPUTS(DepthMs, DstMs),
+};
+
+#undef REX_EDRAM_TRANSFER_OUTPUTS
+#undef REX_EDRAM_TRANSFER_VARIANT
+
+}  // namespace
+
+EdramTransfer::~EdramTransfer() {
+  const auto& vk = device_.functions();
+  const VkDevice device = device_.device();
+  for (const auto& [key, pipeline] : pipelines_) {
+    vk.vkDestroyPipeline(device, pipeline, nullptr);
+  }
+  for (VkShaderModule module : fragment_modules_) {
+    vk.vkDestroyShaderModule(device, module, nullptr);
+  }
+  vk.vkDestroyShaderModule(device, vertex_module_, nullptr);
+  descriptors_.reset();
+  vk.vkDestroySampler(device, sampler_, nullptr);
+  vk.vkDestroyPipelineLayout(device, pipeline_layout_, nullptr);
+  vk.vkDestroyDescriptorSetLayout(device, set_layout_, nullptr);
+}
+
+bool EdramTransfer::Initialize() {
+  const auto& vk = device_.functions();
+  const VkDevice device = device_.device();
+  sample_rate_shading_ = device_.properties().sampleRateShading;
+  stencil_export_ = device_.extensions().ext_EXT_shader_stencil_export;
+  constexpr VkDescriptorType sampled = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+  constexpr auto fragment = VK_SHADER_STAGE_FRAGMENT_BIT;
+  // Binding 0: source color or depth; binding 1: source stencil.
+  constexpr std::array<VkDescriptorSetLayoutBinding, 2> bindings{
+      {{0, sampled, 1, fragment, nullptr}, {1, sampled, 1, fragment, nullptr}}};
+  VkDescriptorSetLayoutCreateInfo layout{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+  layout.bindingCount = uint32_t(bindings.size());
+  layout.pBindings = bindings.data();
+  if (vk.vkCreateDescriptorSetLayout(device, &layout, nullptr, &set_layout_) != VK_SUCCESS) {
+    return false;
+  }
+  constexpr VkPushConstantRange push{VK_SHADER_STAGE_VERTEX_BIT | fragment, 0,
+                                     sizeof(TransferConstants)};
+  VkPipelineLayoutCreateInfo pipeline_layout{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+  pipeline_layout.setLayoutCount = 1;
+  pipeline_layout.pSetLayouts = &set_layout_;
+  pipeline_layout.pushConstantRangeCount = 1;
+  pipeline_layout.pPushConstantRanges = &push;
+  if (vk.vkCreatePipelineLayout(device, &pipeline_layout, nullptr, &pipeline_layout_) !=
+      VK_SUCCESS) {
+    return false;
+  }
+  VkSamplerCreateInfo sampler{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+  if (vk.vkCreateSampler(device, &sampler, nullptr, &sampler_) != VK_SUCCESS) {
+    return false;
+  }
+  vertex_module_ = ui::vulkan::util::CreateShaderModule(&device_, kEdramTransferVertex,
+                                                        sizeof(kEdramTransferVertex));
+  if (vertex_module_ == VK_NULL_HANDLE) {
+    return false;
+  }
+  constexpr std::array<VkDescriptorPoolSize, 1> sizes{{{sampled, 2}}};
+  descriptors_ = std::make_unique<ui::vulkan::SingleLayoutDescriptorSetPool>(
+      &device_, 64, uint32_t(sizes.size()), sizes.data(), set_layout_);
+  return true;
+}
+
+VkShaderModule EdramTransfer::GetFragmentModule(bool source_depth, bool source_ms, bool dest_ms,
+                                                Output output) {
+  const size_t index = size_t(source_depth) * 16 + size_t(source_ms) * 8 + size_t(dest_ms) * 4 +
+                       size_t(output);
+  VkShaderModule& module = fragment_modules_[index];
+  if (module == VK_NULL_HANDLE) {
+    module = ui::vulkan::util::CreateShaderModule(&device_, kFragmentCode[index].code,
+                                                  kFragmentCode[index].size);
+  }
+  return module;
+}
+
+VkPipeline EdramTransfer::GetPipeline(bool source_depth, bool source_ms, Output output,
+                                      VkFormat dest_format, VkSampleCountFlagBits dest_samples) {
+  const auto key = std::make_tuple(source_depth, source_ms, output, dest_format, dest_samples);
+  if (const auto it = pipelines_.find(key); it != pipelines_.end()) {
+    return it->second;
+  }
+  const bool dest_ms = dest_samples != VK_SAMPLE_COUNT_1_BIT;
+  const VkShaderModule fragment_module =
+      GetFragmentModule(source_depth, source_ms, dest_ms, output);
+  if (fragment_module == VK_NULL_HANDLE) {
+    return VK_NULL_HANDLE;
+  }
+  const std::array<VkPipelineShaderStageCreateInfo, 2> stages{{
+      {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
+       VK_SHADER_STAGE_VERTEX_BIT, vertex_module_, "main", nullptr},
+      {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
+       VK_SHADER_STAGE_FRAGMENT_BIT, fragment_module, "main", nullptr},
+  }};
+  const bool color_output = output == Output::kColor;
+  VkPipelineRenderingCreateInfo rendering{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+  if (color_output) {
+    rendering.colorAttachmentCount = 1;
+    rendering.pColorAttachmentFormats = &dest_format;
+  } else {
+    rendering.depthAttachmentFormat = dest_format;
+    rendering.stencilAttachmentFormat = dest_format;
+  }
+  VkPipelineVertexInputStateCreateInfo vertex_input{
+      VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+  VkPipelineInputAssemblyStateCreateInfo input_assembly{
+      VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+  input_assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+  VkPipelineViewportStateCreateInfo viewport{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+  viewport.viewportCount = 1;
+  viewport.scissorCount = 1;
+  VkPipelineRasterizationStateCreateInfo rasterization{
+      VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+  rasterization.polygonMode = VK_POLYGON_MODE_FILL;
+  rasterization.cullMode = VK_CULL_MODE_NONE;
+  rasterization.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+  rasterization.lineWidth = 1.0f;
+  VkPipelineMultisampleStateCreateInfo multisample{
+      VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+  multisample.rasterizationSamples = dest_samples;
+  // gl_SampleID in the DST_MS variants runs the shader per sample.
+  multisample.sampleShadingEnable = dest_ms ? VK_TRUE : VK_FALSE;
+  multisample.minSampleShading = 1.0f;
+  VkPipelineDepthStencilStateCreateInfo depth_stencil{
+      VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+  VkStencilOpState stencil{};
+  stencil.failOp = VK_STENCIL_OP_KEEP;
+  stencil.passOp = VK_STENCIL_OP_REPLACE;
+  stencil.depthFailOp = VK_STENCIL_OP_REPLACE;
+  stencil.compareOp = VK_COMPARE_OP_ALWAYS;
+  stencil.compareMask = 0xFF;
+  stencil.writeMask = 0xFF;
+  stencil.reference = 0xFF;
+  if (output == Output::kDepth || output == Output::kDepthStencil) {
+    depth_stencil.depthTestEnable = VK_TRUE;
+    depth_stencil.depthWriteEnable = VK_TRUE;
+    depth_stencil.depthCompareOp = VK_COMPARE_OP_ALWAYS;
+    // With stencil export the shader replaces the reference; without it the stencil is left
+    // for the stencil-bit passes.
+    depth_stencil.stencilTestEnable = output == Output::kDepthStencil ? VK_TRUE : VK_FALSE;
+  } else if (output == Output::kStencilBit) {
+    depth_stencil.stencilTestEnable = VK_TRUE;
+  }
+  depth_stencil.front = depth_stencil.back = stencil;
+  VkPipelineColorBlendAttachmentState blend_attachment{};
+  blend_attachment.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                                    VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+  VkPipelineColorBlendStateCreateInfo blend{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+  blend.attachmentCount = color_output ? 1 : 0;
+  blend.pAttachments = &blend_attachment;
+  std::array<VkDynamicState, 3> dynamic_states{VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
+                                               VK_DYNAMIC_STATE_STENCIL_WRITE_MASK};
+  VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+  dynamic.dynamicStateCount = output == Output::kStencilBit ? 3 : 2;
+  dynamic.pDynamicStates = dynamic_states.data();
+  VkGraphicsPipelineCreateInfo info{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+  info.pNext = &rendering;
+  info.stageCount = uint32_t(stages.size());
+  info.pStages = stages.data();
+  info.pVertexInputState = &vertex_input;
+  info.pInputAssemblyState = &input_assembly;
+  info.pViewportState = &viewport;
+  info.pRasterizationState = &rasterization;
+  info.pMultisampleState = &multisample;
+  info.pDepthStencilState = &depth_stencil;
+  info.pColorBlendState = &blend;
+  info.pDynamicState = &dynamic;
+  info.layout = pipeline_layout_;
+  VkPipeline pipeline = VK_NULL_HANDLE;
+  if (device_.functions().vkCreateGraphicsPipelines(device_.device(), VK_NULL_HANDLE, 1, &info,
+                                                     nullptr, &pipeline) != VK_SUCCESS) {
+    return VK_NULL_HANDLE;
+  }
+  pipelines_.emplace(key, pipeline);
+  return pipeline;
+}
+
+bool EdramTransfer::Record(VkCommandBuffer commands, size_t descriptor, const Draw& draw) {
+  if (!draw.source || !draw.destination || draw.rectangles.empty() ||
+      !SupportsDestinationSamples(draw.destination->samples())) {
+    return false;
+  }
+  const auto& vk = device_.functions();
+  const bool source_depth = (draw.source->aspects() & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
+  const bool source_ms = draw.source->samples() != VK_SAMPLE_COUNT_1_BIT;
+  const bool dest_depth = (draw.destination->aspects() & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
+  const VkFormat dest_format = draw.destination->format();
+  const VkSampleCountFlagBits dest_samples = draw.destination->samples();
+  const Output output =
+      !dest_depth ? Output::kColor : (stencil_export_ ? Output::kDepthStencil : Output::kDepth);
+  const VkPipeline pipeline =
+      GetPipeline(source_depth, source_ms, output, dest_format, dest_samples);
+  const VkPipeline stencil_bit_pipeline =
+      dest_depth && !stencil_export_
+          ? GetPipeline(source_depth, source_ms, Output::kStencilBit, dest_format, dest_samples)
+          : VK_NULL_HANDLE;
+  const VkImageView source_view = draw.source->GetPlainView();
+  const VkImageView source_stencil = source_depth ? draw.source->GetStencilView() : VK_NULL_HANDLE;
+  if (pipeline == VK_NULL_HANDLE || (dest_depth && !stencil_export_ && !stencil_bit_pipeline) ||
+      source_view == VK_NULL_HANDLE || (source_depth && source_stencil == VK_NULL_HANDLE)) {
+    return false;
+  }
+
+  const VkDescriptorSet set = descriptors_->Get(descriptor);
+  const std::array<VkDescriptorImageInfo, 2> images{{
+      {sampler_, source_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+      {sampler_, source_stencil, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+  }};
+  const std::array<VkWriteDescriptorSet, 2> writes{{
+      {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 0, 0, 1,
+       VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &images[0], nullptr, nullptr},
+      {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 1, 0, 1,
+       VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &images[1], nullptr, nullptr},
+  }};
+  vk.vkUpdateDescriptorSets(device_.device(), source_depth ? 2 : 1, writes.data(), 0, nullptr);
+
+  const bool dest_initialized = draw.destination->initialized();
+  draw.source->Transition(commands, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                          VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+  if (dest_depth) {
+    draw.destination->Transition(commands, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                                 VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                                     VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                                 VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                                     VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+  } else {
+    draw.destination->Transition(commands, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                 VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                 VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                                     VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+  }
+  const VkExtent2D extent = draw.destination->extent();
+  VkRenderingAttachmentInfo attachment{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+  attachment.imageView = draw.destination->view();
+  attachment.imageLayout = dest_depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+                                      : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+  // A destination that holds nothing yet starts zeroed outside the copied tiles.
+  attachment.loadOp = dest_initialized ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
+  attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+  VkRenderingInfo rendering{VK_STRUCTURE_TYPE_RENDERING_INFO};
+  rendering.renderArea = {{0, 0}, extent};
+  rendering.layerCount = 1;
+  if (dest_depth) {
+    rendering.pDepthAttachment = &attachment;
+    rendering.pStencilAttachment = &attachment;
+  } else {
+    rendering.colorAttachmentCount = 1;
+    rendering.pColorAttachments = &attachment;
+  }
+  vk.vkCmdBeginRendering(commands, &rendering);
+  const VkViewport viewport{0.0f, 0.0f, float(extent.width), float(extent.height), 0.0f, 1.0f};
+  const VkRect2D scissor{{0, 0}, extent};
+  vk.vkCmdSetViewport(commands, 0, 1, &viewport);
+  vk.vkCmdSetScissor(commands, 0, 1, &scissor);
+  vk.vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout_, 0, 1,
+                             &set, 0, nullptr);
+  TransferConstants constants{};
+  constants.target_size[0] = float(extent.width);
+  constants.target_size[1] = float(extent.height);
+  constants.address = draw.address;
+  constants.formats = draw.formats;
+  constants.tile_mask = draw.tile_mask;
+  const auto draw_rectangles = [&](uint32_t stencil_mask) {
+    constants.stencil_mask = stencil_mask;
+    for (const VkRect2D& rect : draw.rectangles) {
+      constants.rect[0] = float(rect.offset.x);
+      constants.rect[1] = float(rect.offset.y);
+      constants.rect[2] = float(rect.offset.x + int32_t(rect.extent.width));
+      constants.rect[3] = float(rect.offset.y + int32_t(rect.extent.height));
+      vk.vkCmdPushConstants(commands, pipeline_layout_,
+                            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                            sizeof(constants), &constants);
+      vk.vkCmdDraw(commands, 6, 1, 0, 0);
+    }
+  };
+  vk.vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+  draw_rectangles(0);
+  if (stencil_bit_pipeline != VK_NULL_HANDLE) {
+    // No stencil export: clear the stencil of the rectangles, then set each of its 8 bits where
+    // the guest stencil has it.
+    std::vector<VkClearRect> clear_rects;
+    clear_rects.reserve(draw.rectangles.size());
+    for (const VkRect2D& rect : draw.rectangles) {
+      clear_rects.push_back({rect, 0, 1});
+    }
+    VkClearAttachment clear{VK_IMAGE_ASPECT_STENCIL_BIT, 0, {}};
+    clear.clearValue.depthStencil = {0.0f, 0};
+    vk.vkCmdClearAttachments(commands, 1, &clear, uint32_t(clear_rects.size()),
+                             clear_rects.data());
+    vk.vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, stencil_bit_pipeline);
+    for (uint32_t bit = 0; bit < 8; ++bit) {
+      vk.vkCmdSetStencilWriteMask(commands, VK_STENCIL_FACE_FRONT_AND_BACK, 1u << bit);
+      draw_rectangles(1u << bit);
+    }
+  }
+  vk.vkCmdEndRendering(commands);
+  return true;
+}
+
+}  // namespace rex::graphics::native

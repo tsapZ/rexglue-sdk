@@ -23,6 +23,7 @@
 
 #include "color_resolve.h"
 #include "depth_resolve.h"
+#include "edram_transfer.h"
 #include "draw_input.h"
 #include "draw_pass.h"
 #include "image_readback.h"
@@ -122,6 +123,10 @@ class NativeCommandProcessor : public CommandProcessor {
     std::shared_ptr<ColorImage> source;
     std::shared_ptr<ColorImage> destination;
     std::vector<VkImageCopy> copies;
+    // A transfer from another format, sample count or pitch, drawn by edram_transfer_ with this
+    // descriptor set.
+    std::optional<EdramTransferDraw> draw;
+    size_t descriptor = SIZE_MAX;
   };
   struct QueuedMemexportCopy {
     VkBuffer dst_buffer = VK_NULL_HANDLE;
@@ -163,10 +168,14 @@ class NativeCommandProcessor : public CommandProcessor {
   std::shared_ptr<ColorImage> FindTarget(uint32_t tile, uint32_t pitch, xenos::MsaaSamples samples,
                                          VkFormat format, VkImageAspectFlags aspects,
                                          bool is_64bpp = false, uint32_t used_height = 0,
-                                         bool resolution_scaled = true);
+                                         bool resolution_scaled = true,
+                                         xenos::DepthRenderTargetFormat depth_format =
+                                             xenos::DepthRenderTargetFormat::kD24S8);
   ColorImage* FindTargetRaw(uint32_t tile, uint32_t pitch, xenos::MsaaSamples samples,
                             VkFormat format, VkImageAspectFlags aspects, bool is_64bpp = false,
-                            uint32_t used_height = 0, bool resolution_scaled = true);
+                            uint32_t used_height = 0, bool resolution_scaled = true,
+                            xenos::DepthRenderTargetFormat depth_format =
+                                xenos::DepthRenderTargetFormat::kD24S8);
   void QueueReplayDraw(const DrawInput& input, std::span<const uint32_t> indices,
                        const Shader::Translation& vertex, const Shader::Translation* pixel,
                        uint32_t rt_index, const std::shared_ptr<ColorImage>& image);
@@ -576,6 +585,7 @@ class NativeCommandProcessor : public CommandProcessor {
   std::shared_ptr<ColorImage> presented_;
   std::unique_ptr<OutputGamma> output_gamma_;
   std::unique_ptr<DepthResolve> depth_resolve_;
+  std::unique_ptr<EdramTransfer> edram_transfer_;
   std::unique_ptr<ColorResolve> color_resolve_;
   std::ofstream frame_timing_;
   void LogFrameTiming(const FrameTiming& frame, const char* result);
