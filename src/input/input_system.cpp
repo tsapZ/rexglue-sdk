@@ -161,6 +161,9 @@ void InputSystem::RefreshDevices() {
     device_owners_.push_back(owners[i]);
   }
 
+  if (changed) {
+    devices_generation_.fetch_add(1, std::memory_order_relaxed);
+  }
   if (changed && assignment_) {
     assignment_->OnDevicesChanged(devices_);
   }
