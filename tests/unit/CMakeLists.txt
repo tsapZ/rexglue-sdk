@@ -86,3 +86,15 @@ catch_discover_tests(unit_tests
         LABELS "unit"
         TIMEOUT 60
 )
+
+# The rexgpu-native SPIR-V headers must match their shader sources. Runs only where both
+# shader compilers are installed; regenerate with scripts/build_native_shaders.py.
+find_program(REXGLUE_GLSLC glslc)
+find_program(REXGLUE_GLSLANG_VALIDATOR glslangValidator)
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(REXGLUE_GLSLC AND REXGLUE_GLSLANG_VALIDATOR AND Python3_Interpreter_FOUND)
+    add_test(NAME unit.native_shaders_up_to_date
+        COMMAND ${Python3_EXECUTABLE} -I ${REXGLUE_ROOT}/scripts/build_native_shaders.py
+                --check --root ${REXGLUE_ROOT})
+    set_tests_properties(unit.native_shaders_up_to_date PROPERTIES LABELS "unit" TIMEOUT 60)
+endif()
