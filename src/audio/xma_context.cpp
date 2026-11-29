@@ -242,17 +242,20 @@ void XmaContext::SwapInputBuffer(XMA_CONTEXT_DATA* data) {
   data->input_buffer_read_offset = kBitsPerPacketHeader;
 }
 
+// Whether the read offset sits on the loop end. A loop end inside the packet header means the stream has none
+// (upstream rexglue-sdk f4ed3d73, #637: it was clamped up to the header's end, so a read offset there counted as
+// the loop end and jumped back to the loop start).
+static bool IsAtLoopEnd(const XMA_CONTEXT_DATA& data, uint32_t bits_per_packet_header) {
+  return data.loop_count > 0 && data.loop_end >= bits_per_packet_header &&
+         data.input_buffer_read_offset == data.loop_end;
+}
+
 void XmaContext::UpdateLoopStatus(XMA_CONTEXT_DATA* data) {
-  if (data->loop_count == 0) {
+  if (!IsAtLoopEnd(*data, kBitsPerPacketHeader)) {
     return;
   }
 
   const uint32_t loop_start = std::max(kBitsPerPacketHeader, data->loop_start);
-  const uint32_t loop_end = std::max(kBitsPerPacketHeader, data->loop_end);
-
-  if (data->input_buffer_read_offset != loop_end) {
-    return;
-  }
 
   data->input_buffer_read_offset = loop_start;
   loop_start_skip_pending_ = true;
@@ -609,11 +612,7 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
 
   // Loop-end frame: decode it here (output limited to loop_subframe_end),
   // jump to loop_start afterwards in the next-offset step.
-  bool is_loop_end_frame = false;
-  if (data->loop_count > 0) {
-    const uint32_t loop_end = std::max(kBitsPerPacketHeader, data->loop_end);
-    is_loop_end_frame = (data->input_buffer_read_offset == loop_end);
-  }
+  const bool is_loop_end_frame = IsAtLoopEnd(*data, kBitsPerPacketHeader);
 
   if (!data->output_buffer_block_count) {
     REXAPU_ERROR("XmaContext {}: Error - Received 0 for output_buffer_block_count!", id());
