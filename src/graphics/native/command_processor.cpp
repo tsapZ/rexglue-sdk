@@ -1865,7 +1865,8 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
       ComputeClippedDrawBounds(input.scissor, input.viewport, input.clip_disable, input.is_point);
   const uint32_t used_height = (draw_bounds.height + sy - 1) / sy;
   const uint32_t writes =
-      use_color ? draw_util::GetNormalizedColorMask(regs, ps->writes_color_targets()) : 0;
+      // ps is null when the pixel shader writes only targets the color mask hides.
+      use_color && ps ? draw_util::GetNormalizedColorMask(regs, ps->writes_color_targets()) : 0;
   std::array<bool, xenos::kMaxColorRenderTargets> bound_rt{};
   std::array<uint32_t, xenos::kMaxColorRenderTargets> bound_rt_tile{};
   std::array<bool, xenos::kMaxColorRenderTargets> bound_rt_64bpp{};
