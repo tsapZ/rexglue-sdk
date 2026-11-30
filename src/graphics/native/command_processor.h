@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <filesystem>
+#include <future>
 #include <fstream>
 #include <map>
 #include <memory>
@@ -238,7 +239,10 @@ class NativeCommandProcessor : public CommandProcessor {
                         const Shader::Translation& vertex, const Shader::Translation* pixel,
                         VkBuffer shared_vertex_buffer = VK_NULL_HANDLE,
                         const PreuploadedConstants* preuploaded_constants = nullptr);
-  void SavePipelineCache();
+  // Writes the pipeline cache file. In the background the data is copied here and the file is
+  // written on another thread (skipped while a previous background write still runs); otherwise
+  // it is written before returning, after any background write finished.
+  void SavePipelineCache(bool background = false);
 
   ui::vulkan::VulkanDevice* vulkan_device_ = nullptr;
   VmaAllocator vma_allocator_ = VK_NULL_HANDLE;
@@ -250,6 +254,10 @@ class NativeCommandProcessor : public CommandProcessor {
   // pipelines_ (which only the worker touches).
   std::atomic<size_t> pipeline_count_{0};
   std::atomic<size_t> saved_pipeline_count_{0};
+  // The background pipeline cache write, guarded by pipeline_cache_mutex_. Declared after what the
+  // write touches, so it is joined before those are destroyed.
+  std::future<void> pipeline_cache_writer_;
+  uint32_t pipeline_cache_write_count_ = 0;
   uint64_t last_pipeline_created_swap_ = 0;
   PFN_vkCmdResolveImage cmd_resolve_image_ = nullptr;
   PFN_vkCmdBlitImage cmd_blit_image_ = nullptr;

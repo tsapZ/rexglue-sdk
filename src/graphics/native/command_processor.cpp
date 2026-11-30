@@ -583,8 +583,42 @@ void NativeCommandProcessor::InitializeShaderStorage(const std::filesystem::path
   vk.vkDestroyPipelineCache(device, stored, nullptr);
 }
 
-void NativeCommandProcessor::SavePipelineCache() {
-  std::lock_guard<std::timed_mutex> lock(pipeline_cache_mutex_);
+namespace {
+
+// Written next to the cache and renamed over it, so a crash never leaves a half-written file.
+bool WritePipelineCacheFile(const std::filesystem::path& path,
+                            const std::filesystem::path& temporary,
+                            const std::vector<uint8_t>& bytes) {
+  {
+    std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
+    file.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
+    if (!file) {
+      REXLOG_WARN("Native Vulkan: could not write pipeline cache {}", temporary.string());
+      return false;
+    }
+  }
+  std::error_code error;
+  std::filesystem::rename(temporary, path, error);
+  if (error) {
+    REXLOG_WARN("Native Vulkan: could not replace pipeline cache {}: {}", path.string(),
+                error.message());
+    std::filesystem::remove(temporary, error);
+    return false;
+  }
+  return true;
+}
+
+}  // namespace
+
+void NativeCommandProcessor::SavePipelineCache(bool background) {
+  std::unique_lock<std::timed_mutex> lock(pipeline_cache_mutex_);
+  if (pipeline_cache_writer_.valid()) {
+    if (background &&
+        pipeline_cache_writer_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+      return;
+    }
+    pipeline_cache_writer_.get();
+  }
   if (!vulkan_device_ || pipeline_cache_path_.empty() || pipeline_cache_ == VK_NULL_HANDLE ||
       !get_pipeline_cache_data_) {
     return;
@@ -604,28 +638,24 @@ void NativeCommandProcessor::SavePipelineCache() {
   const auto& properties = vulkan_device_->properties();
   const auto header = MakePipelineCacheFileHeader(properties.vendorID, properties.deviceID,
                                                   GetPipelineCacheUuid(*vulkan_device_), data);
-  // Written next to the cache and renamed over it, so a crash never leaves a
-  // half-written file behind.
-  auto temporary = pipeline_cache_path_;
-  temporary += ".tmp";
-  {
-    std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
-    file.write(reinterpret_cast<const char*>(&header), sizeof(header));
-    file.write(reinterpret_cast<const char*>(data.data()), std::streamsize(data.size()));
-    if (!file) {
-      REXLOG_WARN("Native Vulkan: could not write pipeline cache {}", temporary.string());
-      return;
+  std::vector<uint8_t> bytes(sizeof(header) + data.size());
+  std::memcpy(bytes.data(), &header, sizeof(header));
+  std::memcpy(bytes.data() + sizeof(header), data.data(), data.size());
+  const auto path = pipeline_cache_path_;
+  // A file name per write: a background write and a later one never share a temporary file.
+  auto temporary = path;
+  temporary += fmt::format(".{}.tmp", pipeline_cache_write_count_++);
+  auto write = [this, path, temporary, bytes = std::move(bytes), pipeline_count] {
+    if (WritePipelineCacheFile(path, temporary, bytes)) {
+      saved_pipeline_count_.store(pipeline_count, std::memory_order_release);
     }
-  }
-  std::error_code error;
-  std::filesystem::rename(temporary, pipeline_cache_path_, error);
-  if (error) {
-    REXLOG_WARN("Native Vulkan: could not replace pipeline cache {}: {}",
-                pipeline_cache_path_.string(), error.message());
-    std::filesystem::remove(temporary, error);
+  };
+  if (background) {
+    pipeline_cache_writer_ = std::async(std::launch::async, std::move(write));
     return;
   }
-  saved_pipeline_count_.store(pipeline_count, std::memory_order_release);
+  lock.unlock();
+  write();
 }
 
 void NativeCommandProcessor::FlushShaderStorage() {
@@ -4336,7 +4366,8 @@ void NativeCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t width,
   if (pipelines_.size() > saved_pipelines &&
       (guest_frame_count() >= last_pipeline_created_swap_ + 120 ||
        pipelines_.size() - saved_pipelines >= 128)) {
-    SavePipelineCache();
+    // On another thread: the GPU worker does not wait for the file in the middle of a frame.
+    SavePipelineCache(true);
   }
   if (!frame_timing_.is_open()) {
     return;
