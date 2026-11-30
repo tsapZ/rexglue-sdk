@@ -185,26 +185,6 @@ void WriteSharedVertexSetDescriptors(const ui::vulkan::VulkanDevice& device, VkD
   device.functions().vkUpdateDescriptorSets(device.device(), 1, &write, 0, nullptr);
 }
 
-void WriteConstantSetDescriptors(const ui::vulkan::VulkanDevice& device, VkDescriptorSet set,
-                                 VkBuffer buffer) {
-  std::array<VkDescriptorBufferInfo, Translator::kConstantBufferCount> infos{};
-  std::array<VkWriteDescriptorSet, Translator::kConstantBufferCount> writes{};
-  for (uint32_t i = 0; i < infos.size(); ++i) {
-    infos[i] = {buffer, 0, kDynamicConstantBufferRanges[i]};
-    writes[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                 nullptr,
-                 set,
-                 i,
-                 0,
-                 1,
-                 VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
-                 nullptr,
-                 &infos[i]};
-  }
-  device.functions().vkUpdateDescriptorSets(device.device(), uint32_t(writes.size()),
-                                            writes.data(), 0, nullptr);
-}
-
 }  // namespace
 
 VkDescriptorSet DrawBindingCache::GetOrCreateSharedVertexSet(VkBuffer buffer,
@@ -244,7 +224,7 @@ VkDescriptorSet DrawBindingCache::GetOrCreateConstantSet(VkBuffer buffer) {
     return VK_NULL_HANDLE;
   }
   const VkDescriptorSet set = shared_set1_pool->Get(index);
-  WriteConstantSetDescriptors(*layout_device, set, buffer);
+  DrawBindings::WriteConstantSet(*layout_device, set, buffer);
   constant_sets.emplace(buffer, index);
   last_constant_buffer = buffer;
   last_constant_set = set;
@@ -281,7 +261,7 @@ VkDescriptorSet DrawBindings::GetOrCreateConstantSet(VkBuffer buffer) {
     return VK_NULL_HANDLE;
   }
   const VkDescriptorSet set = pools[1]->Get(index);
-  WriteConstantSet(set, buffer);
+  WriteConstantSet(device, set, buffer);
   constant_sets.emplace(buffer, index);
   last_constant_buffer = buffer;
   last_constant_set = set;
@@ -556,7 +536,8 @@ VkDescriptorSet DrawBindings::GetOrCreateTextureSet(size_t set_slot, uint32_t fr
   return set;
 }
 
-void DrawBindings::WriteConstantSet(VkDescriptorSet set, VkBuffer buffer) const {
+void DrawBindings::WriteConstantSet(const ui::vulkan::VulkanDevice& device, VkDescriptorSet set,
+                                    VkBuffer buffer) {
   std::array<VkDescriptorBufferInfo, Translator::kConstantBufferCount> infos{};
   std::array<VkWriteDescriptorSet, Translator::kConstantBufferCount> writes{};
   for (uint32_t i = 0; i < infos.size(); ++i) {
@@ -1031,7 +1012,7 @@ bool DrawPass::Initialize(const DrawInput& input, const IndexBinding& index_bind
       set1_from_cache_ = use_cache_set1;
       has_owned_resources_ = true;
       sets_[1] = set1_pool.Get(set_indices_[1]);
-      WriteConstantSetDescriptors(*device_, sets_[1], buffer_);
+      DrawBindings::WriteConstantSet(*device_, sets_[1], buffer_);
     } else {
       sets_[1] = binding_cache.shared_set1_pool
                      ? binding_cache.GetOrCreateConstantSet(buffer_)

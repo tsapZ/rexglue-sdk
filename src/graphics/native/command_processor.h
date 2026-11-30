@@ -463,19 +463,13 @@ class NativeCommandProcessor : public CommandProcessor {
     if (!page_count) {
       return;
     }
-    const uint32_t end_page =
-        std::min(first_page + page_count, uint32_t(current_run_vertex_read_pages_.size() * 64));
-    for (uint32_t page = first_page; page < end_page;) {
-      const uint32_t word = page >> 6;
-      const uint32_t bit = page & 63;
-      const uint32_t count = std::min(64 - bit, end_page - page);
-      const uint64_t mask = (count == 64 ? ~uint64_t(0) : ((uint64_t(1) << count) - 1)) << bit;
-      if (current_run_vertex_read_pages_[word] == 0) {
-        current_run_vertex_read_dirty_words_.push_back(word);
-      }
-      current_run_vertex_read_pages_[word] |= mask;
-      page += count;
-    }
+    ForEachPageRangeWord(current_run_vertex_read_pages_, first_page, page_count,
+                         [this](uint32_t word, uint64_t mask) {
+                           if (current_run_vertex_read_pages_[word] == 0) {
+                             current_run_vertex_read_dirty_words_.push_back(word);
+                           }
+                           current_run_vertex_read_pages_[word] |= mask;
+                         });
   }
   bool OverlapsCurrentRunVertexReads(uint32_t address, uint32_t size) const {
     const auto [first_page, page_count] = GetPhysicalPageRange(address, size);

@@ -1488,6 +1488,23 @@ TEST_CASE("Native inline 2D tiling and block swap match reference", "[gpu][nativ
     }
   }
 
+  // The row state is hoisted out of the x loop; check it against the reference for every block
+  // size, including pitches that do not need 32-block alignment.
+  for (uint32_t bpb_log2 = 0; bpb_log2 <= 4; ++bpb_log2) {
+    for (uint32_t pitch : {32u, 960u, 1600u, 8000u}) {
+      const uint32_t pitch_blocks = pitch >> bpb_log2;
+      const uint32_t pitch_aligned = (pitch_blocks + 31u) & ~31u;
+      for (int32_t y = 0; y <= 64; ++y) {
+        const native::Tiled2DRowState row =
+            native::MakeTiled2DRowState(y, pitch_aligned, bpb_log2);
+        for (int32_t x = 0; x <= 64; ++x) {
+          CHECK(native::GetTiledOffset2DFromRow(x, row, bpb_log2) ==
+                texture_util::GetTiledOffset2D(x, y, pitch_aligned, bpb_log2));
+        }
+      }
+    }
+  }
+
   std::array<uint8_t, 32> src{};
   for (size_t i = 0; i < src.size(); ++i) {
     src[i] = uint8_t(i + 1);
@@ -1857,6 +1874,23 @@ TEST_CASE("Native Phase 1 physical page bitmap range helpers", "[gpu][native]") 
   native::ClearPageRangeBits(pages, 62, 4);
   CHECK_FALSE(native::HasAnyPageBitSet(pages, 62, 4));
   CHECK(native::HasAnyPageBitSet(pages, 1, 3));
+}
+
+TEST_CASE("Native page bitmap word masks match the range helpers", "[gpu][native]") {
+  for (uint32_t first : {0u, 1u, 62u, 63u, 64u, 127u, 128u, 190u}) {
+    for (uint32_t count : {0u, 1u, 2u, 64u, 65u, 130u, 200u}) {
+      // The word mask must cover exactly the in-word entries the vector helpers set.
+      std::vector<uint64_t> bitmap(3, 0);
+      native::SetPageRangeBits(bitmap, first, count);
+      std::array<uint64_t, 3> fixed{bitmap[0], bitmap[1], bitmap[2]};
+      for (uint32_t i = 0; i < bitmap.size(); ++i) {
+        CHECK(bitmap[i] == native::GetBitmapRangeWordMask(first, count, i));
+      }
+      for (uint32_t bit = 0; bit < 192; ++bit) {
+        CHECK(native::BitmapTest(fixed, bit) == native::HasAnyPageBitSet(bitmap, bit, 1));
+      }
+    }
+  }
 }
 
 TEST_CASE("Native Phase 2 early-Z hint and shader read stages", "[gpu][native]") {

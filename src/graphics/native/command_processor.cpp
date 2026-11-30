@@ -52,17 +52,12 @@ void PurgeDrawBindingsSampler(void* context, VkSampler sampler) {
 
 bool BitmapOverlapsVec4Range(const std::array<uint64_t, 4>& bitmap, uint32_t first_vec4,
                              uint32_t end_vec4_exclusive) {
-  for (uint32_t v = first_vec4; v < end_vec4_exclusive;) {
-    const uint32_t word = v >> 6;
-    const uint32_t bit = v & 63;
-    const uint32_t count = std::min(64 - bit, end_vec4_exclusive - v);
-    const uint64_t mask = (count == 64 ? ~uint64_t(0) : ((uint64_t(1) << count) - 1)) << bit;
-    if (bitmap[word] & mask) {
-      return true;
-    }
-    v += count;
-  }
-  return false;
+  bool overlap = false;
+  ForEachBitmapRangeWord(bitmap, first_vec4, end_vec4_exclusive - first_vec4,
+                         [&](uint32_t word, uint32_t mask) {
+                           overlap = (bitmap[word] & mask) != 0 || overlap;
+                         });
+  return overlap;
 }
 
 }  // namespace
@@ -692,14 +687,14 @@ void NativeCommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
   if (index >= XE_GPU_REG_SHADER_CONSTANT_000_X && index <= XE_GPU_REG_SHADER_CONSTANT_255_W) {
     const uint32_t vec4 = (index - XE_GPU_REG_SHADER_CONSTANT_000_X) >> 2;
     if (!has_last_float_bitmaps_ ||
-        (last_vs_float_bitmap_[vec4 >> 6] & (UINT64_C(1) << (vec4 & 63))) != 0) {
+        BitmapTest(last_vs_float_bitmap_, vec4)) {
       dirty_constants_ |= UINT32_C(1) << Translator::kConstantBufferFloatVertex;
     }
   } else if (index >= XE_GPU_REG_SHADER_CONSTANT_256_X &&
              index <= XE_GPU_REG_SHADER_CONSTANT_511_W) {
     const uint32_t vec4 = (index - XE_GPU_REG_SHADER_CONSTANT_256_X) >> 2;
     if (!has_last_float_bitmaps_ ||
-        (last_ps_float_bitmap_[vec4 >> 6] & (UINT64_C(1) << (vec4 & 63))) != 0) {
+        BitmapTest(last_ps_float_bitmap_, vec4)) {
       dirty_constants_ |= UINT32_C(1) << Translator::kConstantBufferFloatPixel;
     }
   } else if (index >= XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031 &&

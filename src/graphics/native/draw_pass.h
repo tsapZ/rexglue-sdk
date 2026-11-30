@@ -291,7 +291,10 @@ struct DrawBindings {
   // Dynamic constant buffer set of an upload pool page. Pool pages live until
   // the pool is destroyed, so the set is kept as long as these bindings.
   VkDescriptorSet GetOrCreateConstantSet(VkBuffer buffer);
-  void WriteConstantSet(VkDescriptorSet set, VkBuffer buffer) const;
+  // Writes the dynamic constant buffers of `buffer` to a set of the constant layout, which is
+  // shared, so it needs only the device.
+  static void WriteConstantSet(const ui::vulkan::VulkanDevice& device, VkDescriptorSet set,
+                               VkBuffer buffer);
   // The single set shared by every draw for a layout without bindings, or
   // VK_NULL_HANDLE when the layout has bindings (or allocation failed).
   VkDescriptorSet GetEmptySet(size_t index);

@@ -1708,7 +1708,7 @@ bool NativeTextureCache::DecodeTextureLevels(const xenos::xe_gpu_texture_fetch_t
     const uint32_t z_stride_bytes =
         level_layout.row_pitch_bytes * level_layout.z_slice_stride_block_rows;
     const uint32_t pitch_blocks = level_layout.row_pitch_bytes >> bpb_log2;
-    const uint32_t pitch_aligned =
+    const uint32_t pitch_blocks_aligned =
         (pitch_blocks + (xenos::kTextureTileWidthHeight - 1)) &
         ~(xenos::kTextureTileWidthHeight - 1);
     const bool use_row_scratch = row_scratch && !info.decompresses_blocks();
@@ -1719,9 +1719,6 @@ bool NativeTextureCache::DecodeTextureLevels(const xenos::xe_gpu_texture_fetch_t
       uint8_t* const slice_data = dst + size_t(slice) * plan.slice_bytes;
       for (uint32_t y = 0; y < plan.blocks_y; ++y) {
         const int32_t gy = int32_t(y + plan.start_y);
-        const Tiled2DRowState row_state =
-            (!is_3d && fetch.tiled) ? MakeTiled2DRowState(gy, pitch_aligned, bpb_log2)
-                                    : Tiled2DRowState{};
         uint8_t* const row_dst = slice_data + size_t(y) * row_bytes;
         uint8_t* const out_row = use_row_scratch ? row_scratch : row_dst;
         for (uint32_t x = 0; x < plan.blocks_x; ++x) {
@@ -1731,7 +1728,8 @@ bool NativeTextureCache::DecodeTextureLevels(const xenos::xe_gpu_texture_fetch_t
             offset += is_3d ? size_t(texture_util::GetTiledOffset3D(
                                   gx, gy, int32_t(z), pitch_blocks,
                                   level_layout.z_slice_stride_block_rows, bpb_log2))
-                            : size_t(GetTiledOffset2DFromRow(gx, row_state, bpb_log2));
+                            : size_t(texture_util::GetTiledOffset2D(gx, gy, pitch_blocks_aligned,
+                                                                    bpb_log2));
           } else {
             offset += size_t(z) * z_stride_bytes + size_t(gy) * level_layout.row_pitch_bytes +
                       size_t(gx) * block_size;

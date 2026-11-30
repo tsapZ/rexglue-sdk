@@ -9,6 +9,7 @@
 #include <cstring>
 #include <optional>
 #include <span>
+#include <type_traits>
 #include <vector>
 
 #include <vulkan/vulkan_core.h>
@@ -132,55 +133,89 @@ constexpr std::pair<uint32_t, uint32_t> GetPhysicalPageRange(uint32_t address, u
   return {first_page, last_page - first_page + 1};
 }
 
-inline void ClearPageRangeBits(std::vector<uint64_t>& valid_words, uint32_t first_page,
-                               uint32_t page_count) {
-  if (!page_count) {
-    return;
+// Bit mask of the entries [first, first + count) that fall in bitmap word `word_index`. Entries
+// outside the word contribute nothing.
+constexpr uint64_t GetBitmapRangeWordMask(uint32_t first, uint32_t count, uint32_t word_index) {
+  const uint64_t word_first = uint64_t(word_index) << 6;
+  const uint64_t lo = std::max<uint64_t>(first, word_first);
+  const uint64_t hi = std::min<uint64_t>(uint64_t(first) + count, word_first + 64);
+  if (lo >= hi) {
+    return 0;
   }
-  const uint32_t end_page = std::min(first_page + page_count, uint32_t(valid_words.size() * 64));
-  for (uint32_t page = first_page; page < end_page;) {
-    const uint32_t word = page >> 6;
-    const uint32_t bit = page & 63;
-    const uint32_t count = std::min(64 - bit, end_page - page);
-    const uint64_t mask = (count == 64 ? ~uint64_t(0) : ((uint64_t(1) << count) - 1)) << bit;
-    valid_words[word] &= ~mask;
-    page += count;
-  }
+  const uint64_t bits = hi - lo;
+  return (bits == 64 ? ~uint64_t(0) : ((uint64_t(1) << bits) - 1)) << (lo - word_first);
 }
 
-inline void SetPageRangeBits(std::vector<uint64_t>& valid_words, uint32_t first_page,
-                             uint32_t page_count) {
-  if (!page_count) {
-    return;
-  }
-  const uint32_t end_page = std::min(first_page + page_count, uint32_t(valid_words.size() * 64));
-  for (uint32_t page = first_page; page < end_page;) {
-    const uint32_t word = page >> 6;
-    const uint32_t bit = page & 63;
-    const uint32_t count = std::min(64 - bit, end_page - page);
-    const uint64_t mask = (count == 64 ? ~uint64_t(0) : ((uint64_t(1) << count) - 1)) << bit;
-    valid_words[word] |= mask;
-    page += count;
-  }
-}
-
-inline bool HasAnyPageBitSet(const std::vector<uint64_t>& words, uint32_t first_page,
-                             uint32_t page_count) {
+// Calls `op(word_index, mask)` for each 64-page word overlapping
+// [first_page, first_page + page_count), clamped to the bitmap, so the plain and atomic range
+// helpers share the iteration and only choose how to access the word.
+template <typename WordOp>
+constexpr void ForEachPageRangeWord(const std::vector<uint64_t>& words, uint32_t first_page,
+                                    uint32_t page_count, WordOp&& op) {
   if (!page_count || words.empty()) {
-    return false;
+    return;
   }
   const uint32_t end_page = std::min(first_page + page_count, uint32_t(words.size() * 64));
   for (uint32_t page = first_page; page < end_page;) {
     const uint32_t word = page >> 6;
-    const uint32_t bit = page & 63;
-    const uint32_t count = std::min(64 - bit, end_page - page);
-    const uint64_t mask = (count == 64 ? ~uint64_t(0) : ((uint64_t(1) << count) - 1)) << bit;
-    if ((words[word] & mask) != 0) {
-      return true;
+    const uint32_t count = std::min(64 - (page & 63), end_page - page);
+    const uint64_t mask = GetBitmapRangeWordMask(page, count, word);
+    // An op returning bool stops the walk by returning false.
+    if constexpr (std::is_same_v<std::invoke_result_t<WordOp&, uint32_t, uint64_t>, bool>) {
+      if (!op(word, mask)) {
+        return;
+      }
+    } else {
+      op(word, mask);
     }
     page += count;
   }
-  return false;
+}
+
+// Calls `op(word_index, mask)` for each word of the fixed-size bitmap word array `words` that the
+// entries [first, first + count) touch.
+template <size_t WordCount, typename WordOp>
+constexpr void ForEachBitmapRangeWord(const std::array<uint64_t, WordCount>& words, uint32_t first,
+                                      uint32_t count, WordOp&& op) {
+  if (!count) {
+    return;
+  }
+  const uint32_t end = uint32_t(std::min<uint64_t>(uint64_t(first) + count,
+                                                   uint64_t(WordCount) << 6));
+  for (uint32_t entry = first; entry < end;) {
+    const uint32_t word = entry >> 6;
+    const uint32_t word_count = std::min(64u, end - (word << 6));
+    op(word, uint64_t(GetBitmapRangeWordMask(entry, word_count, word)));
+    entry = std::min(64 * (word + 1), end);
+  }
+}
+
+// Whether entry `bit` of the bitmap word array `words` is set, for fixed-size bitmaps.
+template <size_t WordCount>
+constexpr bool BitmapTest(const std::array<uint64_t, WordCount>& words, uint32_t bit) {
+  return (words[bit >> 6] & (UINT64_C(1) << (bit & 63))) != 0;
+}
+
+inline void ClearPageRangeBits(std::vector<uint64_t>& valid_words, uint32_t first_page,
+                               uint32_t page_count) {
+  ForEachPageRangeWord(valid_words, first_page, page_count,
+                       [&](uint32_t word, uint64_t mask) { valid_words[word] &= ~mask; });
+}
+
+inline void SetPageRangeBits(std::vector<uint64_t>& valid_words, uint32_t first_page,
+                             uint32_t page_count) {
+  ForEachPageRangeWord(valid_words, first_page, page_count,
+                       [&](uint32_t word, uint64_t mask) { valid_words[word] |= mask; });
+}
+
+inline bool HasAnyPageBitSet(const std::vector<uint64_t>& words, uint32_t first_page,
+                             uint32_t page_count) {
+  bool any = false;
+  ForEachPageRangeWord(words, first_page, page_count, [&](uint32_t word, uint64_t mask) {
+    any = (words[word] & mask) != 0;
+    return !any;
+  });
+  return any;
 }
 
 inline bool AreAllPageBitsSet(const std::vector<uint64_t>& words, uint32_t first_page,
@@ -192,71 +227,40 @@ inline bool AreAllPageBitsSet(const std::vector<uint64_t>& words, uint32_t first
   if (first_page >= limit || page_count > limit - first_page) {
     return false;
   }
-  const uint32_t end_page = first_page + page_count;
-  for (uint32_t page = first_page; page < end_page;) {
-    const uint32_t word = page >> 6;
-    const uint32_t bit = page & 63;
-    const uint32_t count = std::min(64 - bit, end_page - page);
-    const uint64_t mask = (count == 64 ? ~uint64_t(0) : ((uint64_t(1) << count) - 1)) << bit;
-    if ((words[word] & mask) != mask) {
-      return false;
-    }
-    page += count;
-  }
-  return true;
+  bool all = true;
+  ForEachPageRangeWord(words, first_page, page_count, [&](uint32_t word, uint64_t mask) {
+    all = (words[word] & mask) == mask;
+    return all;
+  });
+  return all;
 }
 
 inline void AtomicSetPageRangeBits(std::vector<uint64_t>& words, uint32_t first_page,
-                                     uint32_t page_count) {
-  if (!page_count || words.empty()) {
-    return;
-  }
-  const uint32_t end_page = std::min(first_page + page_count, uint32_t(words.size() * 64));
-  for (uint32_t page = first_page; page < end_page;) {
-    const uint32_t word = page >> 6;
-    const uint32_t bit = page & 63;
-    const uint32_t count = std::min(64 - bit, end_page - page);
-    const uint64_t mask = (count == 64 ? ~uint64_t(0) : ((uint64_t(1) << count) - 1)) << bit;
+                                   uint32_t page_count) {
+  ForEachPageRangeWord(words, first_page, page_count, [&](uint32_t word, uint64_t mask) {
     // Release: a guest-thread reader that sees these bits also sees the state they publish.
     std::atomic_ref<uint64_t>(words[word]).fetch_or(mask, std::memory_order_release);
-    page += count;
-  }
+  });
 }
 
 inline void AtomicClearPageRangeBits(std::vector<uint64_t>& words, uint32_t first_page,
-                                       uint32_t page_count) {
-  if (!page_count || words.empty()) {
-    return;
-  }
-  const uint32_t end_page = std::min(first_page + page_count, uint32_t(words.size() * 64));
-  for (uint32_t page = first_page; page < end_page;) {
-    const uint32_t word = page >> 6;
-    const uint32_t bit = page & 63;
-    const uint32_t count = std::min(64 - bit, end_page - page);
-    const uint64_t mask = (count == 64 ? ~uint64_t(0) : ((uint64_t(1) << count) - 1)) << bit;
+                                     uint32_t page_count) {
+  ForEachPageRangeWord(words, first_page, page_count, [&](uint32_t word, uint64_t mask) {
     std::atomic_ref<uint64_t>(words[word]).fetch_and(~mask, std::memory_order_release);
-    page += count;
-  }
+  });
 }
 
 inline bool AtomicHasAnyPageBitSet(const std::vector<uint64_t>& words, uint32_t first_page,
                                    uint32_t page_count) {
-  if (!page_count || words.empty()) {
-    return false;
-  }
-  const uint32_t end_page = std::min(first_page + page_count, uint32_t(words.size() * 64));
-  for (uint32_t page = first_page; page < end_page;) {
-    const uint32_t word = page >> 6;
-    const uint32_t bit = page & 63;
-    const uint32_t count = std::min(64 - bit, end_page - page);
-    const uint64_t mask = (count == 64 ? ~uint64_t(0) : ((uint64_t(1) << count) - 1)) << bit;
-    if ((std::atomic_ref<uint64_t>(const_cast<uint64_t&>(words[word])).load(std::memory_order_relaxed) & mask) !=
-        0) {
-      return true;
-    }
-    page += count;
-  }
-  return false;
+  bool any = false;
+  ForEachPageRangeWord(
+      words, first_page, page_count, [&](uint32_t word, uint64_t mask) {
+        any = (std::atomic_ref<uint64_t>(const_cast<uint64_t&>(words[word]))
+                   .load(std::memory_order_relaxed) &
+               mask) != 0;
+        return !any;
+      });
+  return any;
 }
 
 inline bool AtomicFindNextUnsetPageRun(const std::vector<uint64_t>& words, uint32_t& cursor,
