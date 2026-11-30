@@ -27,6 +27,16 @@ if(REXGLUE_USE_VULKAN)
     )
 endif()
 
+# rexgpu-native is installed only when built (REXGLUE_BUILD_NATIVE_GPU), and it stays
+# opt-in: hosting applications stage it explicitly with
+# rexglue_configure_target(<target> GPU_PLUGINS native) and select it at
+# runtime with the gpu_plugin=native cvar.
+if(REXGLUE_BUILD_NATIVE_GPU)
+    list(APPEND REXGLUE_INSTALL_TARGETS
+        rexgpu-native  # experimental from-scratch Vulkan renderer, opt-in
+    )
+endif()
+
 if(REXGLUE_USE_D3D12)
     list(APPEND REXGLUE_INSTALL_TARGETS dxc-headers)
 endif()
