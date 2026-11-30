@@ -102,8 +102,8 @@ endif()
 # rexgpu-native units that need a Vulkan device (NativeTargetCache, ColorImage). The plugin
 # hides its symbols, so the units are compiled into their own test executable. A test skips
 # when no Vulkan device is available; where Mesa's lavapipe is installed, the tests run on it
-# so results do not depend on the host GPU.
-if(REXGLUE_USE_VULKAN)
+# so results do not depend on the host GPU. Built with the plugin (REXGLUE_BUILD_NATIVE_GPU).
+if(REXGLUE_BUILD_NATIVE_GPU)
     add_executable(native_vulkan_tests
         graphics/native_vulkan_test.cpp
         ${PROJECT_SOURCE_DIR}/src/graphics/native/color_image.cpp

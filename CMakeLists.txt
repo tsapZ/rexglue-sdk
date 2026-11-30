@@ -42,6 +42,13 @@ else()
     option(REXGLUE_USE_VULKAN "Enable Vulkan graphics backend" ON)
 endif()
 
+# The experimental native Vulkan renderer plugin (rexgpu-native, gpu_plugin=native). Off by default,
+# so builds that include the SDK, and the Xenos renderer they use, never compile it.
+option(REXGLUE_BUILD_NATIVE_GPU "Build the experimental native Vulkan renderer plugin" OFF)
+if(REXGLUE_BUILD_NATIVE_GPU AND NOT REXGLUE_USE_VULKAN)
+    message(FATAL_ERROR "REXGLUE_BUILD_NATIVE_GPU needs REXGLUE_USE_VULKAN")
+endif()
+
 if(NOT REXGLUE_USE_D3D12 AND NOT REXGLUE_USE_VULKAN)
     message(FATAL_ERROR "At least one graphics backend must be enabled (REXGLUE_USE_D3D12 or REXGLUE_USE_VULKAN)")
 endif()
@@ -287,7 +294,7 @@ message(STATUS "  Compiler: ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSIO
 message(STATUS "  Configurations: ${CMAKE_CONFIGURATION_TYPES}")
 message(STATUS "  Output Dir: ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}")
 message(STATUS "  C++ Standard: C++${CMAKE_CXX_STANDARD}")
-message(STATUS "  Graphics: D3D12=${REXGLUE_USE_D3D12} Vulkan=${REXGLUE_USE_VULKAN}")
+message(STATUS "  Graphics: D3D12=${REXGLUE_USE_D3D12} Vulkan=${REXGLUE_USE_VULKAN} Native plugin=${REXGLUE_BUILD_NATIVE_GPU}")
 message(STATUS "  FidelityFX: ${REXGLUE_ENABLE_FIDELITYFX}")
 message(STATUS "  Tracy: ${REXGLUE_ENABLE_TRACY}")
 message(STATUS "  Perf Counters: ${REXGLUE_ENABLE_PERF_COUNTERS}")

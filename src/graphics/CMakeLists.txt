@@ -178,11 +178,10 @@ if(REXGLUE_USE_D3D12)
 endif()
 
 # rexgpu-native: experimental from-scratch Vulkan renderer plugin.
-# Opt-in only. Consumers stage it next to the host with
+# Opt-in only: built with REXGLUE_BUILD_NATIVE_GPU=ON. Consumers stage it next to the host with
 # rexglue_configure_target(<target> GPU_PLUGINS native) and select it with
-# gpu_plugin=native; it is installed/exported with the SDK when Vulkan is
-# enabled, but nothing links or stages it by default.
-if(REXGLUE_USE_VULKAN)
+# gpu_plugin=native; nothing links or stages it by default.
+if(REXGLUE_BUILD_NATIVE_GPU)
     set(REXGPU_NATIVE_SOURCES
         native/plugin_main.cpp
         native/graphics_system.cpp
