@@ -714,6 +714,7 @@ DrawPass& DrawPass::operator=(DrawPass&& other) noexcept {
   edram_depth_clear_color_ = other.edram_depth_clear_color_;
   edram_clear_constants_ = other.edram_clear_constants_;
   rasterizer_discard_ = other.rasterizer_discard_;
+  memexport_ = other.memexport_;
   clip_disable_ = other.clip_disable_;
   is_point_ = other.is_point_;
   has_owned_resources_ = std::exchange(other.has_owned_resources_, false);
@@ -824,6 +825,7 @@ bool DrawPass::Initialize(const DrawInput& input, const IndexBinding& index_bind
   edram_depth_clear_color_ = input.edram_depth_clear_color;
   edram_clear_constants_ = {input.edram_clear_stencil, input.edram_clear_format};
   rasterizer_discard_ = input.rasterizer_discard;
+  memexport_ = input.memexport;
   clip_disable_ = input.clip_disable;
   is_point_ = input.is_point;
 
@@ -1451,21 +1453,28 @@ void RecordDrawTextureOp(const ui::vulkan::VulkanDevice& device, DepthResolve* d
 }
 
 void DrawPass::Record(VkCommandBuffer commands, VkExtent2D extent, DrawRenderState& state) {
-  if (!rasterizer_discard_ &&
-      (!viewport_.xy_extent[0] || !viewport_.xy_extent[1] || scissor_.offset[0] >= extent.width ||
-       scissor_.offset[1] >= extent.height)) {
+  // Nothing of the draw lands on the target.
+  const bool culled = !viewport_.xy_extent[0] || !viewport_.xy_extent[1] ||
+                      scissor_.offset[0] >= extent.width || scissor_.offset[1] >= extent.height;
+  if (culled && !rasterizer_discard_ && !memexport_) {
     return;
   }
   const auto& vk = device_->functions();
-  const VkViewport viewport{float(viewport_.xy_offset[0]),
-                            float(viewport_.xy_offset[1]),
-                            float(viewport_.xy_extent[0]),
-                            float(viewport_.xy_extent[1]),
-                            viewport_.z_min,
-                            viewport_.z_max};
-  const VkRect2D scissor{{int32_t(scissor_.offset[0]), int32_t(scissor_.offset[1])},
-                         {std::min(scissor_.extent[0], extent.width - scissor_.offset[0]),
-                          std::min(scissor_.extent[1], extent.height - scissor_.offset[1])}};
+  VkViewport viewport{float(viewport_.xy_offset[0]),
+                      float(viewport_.xy_offset[1]),
+                      float(viewport_.xy_extent[0]),
+                      float(viewport_.xy_extent[1]),
+                      viewport_.z_min,
+                      viewport_.z_max};
+  VkRect2D scissor{{int32_t(scissor_.offset[0]), int32_t(scissor_.offset[1])},
+                   {std::min(scissor_.extent[0], extent.width - scissor_.offset[0]),
+                    std::min(scissor_.extent[1], extent.height - scissor_.offset[1])}};
+  if (culled) {
+    // The shaders still run for their memexport writes: a valid viewport with an empty scissor
+    // rasterizes nothing.
+    viewport = {0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f};
+    scissor = {{0, 0}, {0, 0}};
+  }
   if (state.SetPipeline(pipeline_)) {
     vk.vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_);
   }

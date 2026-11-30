@@ -556,6 +556,8 @@ class DrawPass {
   bool edram_depth_clear_color_ = false;
   std::array<uint32_t, 2> edram_clear_constants_{};
   bool rasterizer_discard_ = false;
+  // The vertex or pixel shader memexports: the draw runs even when nothing is rasterized.
+  bool memexport_ = false;
   bool clip_disable_ = false;
   bool is_point_ = false;
   bool has_owned_resources_ = false;
