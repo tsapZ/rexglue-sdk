@@ -540,6 +540,9 @@ void NativeCommandProcessor::InitializeShaderStorage(const std::filesystem::path
   }
   // A new title: keep what the previous one built before switching files.
   SavePipelineCache();
+  // The path is read by FlushShaderStorage on the UI thread, and the merge target is the cache
+  // pipeline creation uses, so both change under the cache mutex.
+  std::lock_guard<std::timed_mutex> lock(pipeline_cache_mutex_);
   const auto directory = cache_root / "shaders" / "local";
   std::error_code error;
   std::filesystem::create_directories(directory, error);
