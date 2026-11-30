@@ -114,6 +114,8 @@ if(REXGLUE_USE_VULKAN)
         ${PROJECT_SOURCE_DIR}/include
         ${PROJECT_SOURCE_DIR}/src
         ${PROJECT_SOURCE_DIR}/src/graphics/native
+        # renderdoc_app.h, through the Vulkan headers of rex/ui; not installed on Windows.
+        ${PROJECT_SOURCE_DIR}/thirdparty/renderdoc
         ${CMAKE_CURRENT_SOURCE_DIR}
     )
     target_link_libraries(native_vulkan_tests PRIVATE
