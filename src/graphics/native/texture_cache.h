@@ -193,7 +193,9 @@ class NativeTextureCache {
                            uint64_t submission = 0);
   // Turns a copy of an unsigned texture into its view for signed components.
   bool MakeSignedView(DrawTexture& texture, VkFormat signed_format);
-  bool IsLinearFilterable(xenos::TextureFormat guest_format, VkFormat format);
+  // `format` is the host format of the guest format's unsigned or signed view (`is_signed`); the
+  // answer is cached per guest format and view.
+  bool IsLinearFilterable(xenos::TextureFormat guest_format, bool is_signed, VkFormat format);
   VkSampler GetSampler(const DrawSampler& key, uint64_t** last_use_out = nullptr);
   bool InitializeNullTextures();
   void DestroyNullTextures();
@@ -230,8 +232,9 @@ class NativeTextureCache {
   VkDeviceMemory null_texture_3d_memory_ = VK_NULL_HANDLE;
   VkImageView null_texture_3d_view_ = VK_NULL_HANDLE;
   bool null_textures_initialized_ = false;
-  std::array<int8_t, 64> linear_filterable_ = [] {
-    std::array<int8_t, 64> a{};
+  // Indexed by guest format * 2 + signed view.
+  std::array<int8_t, 128> linear_filterable_ = [] {
+    std::array<int8_t, 128> a{};
     a.fill(-1);
     return a;
   }();

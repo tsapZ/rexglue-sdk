@@ -534,9 +534,9 @@ bool NativeTextureCache::ReadTextures(const SpirvShader& shader, bool vertex, Dr
     const TextureFormatInfo& info = slot_info.info;
     const bool any_signed = texture_util::IsAnySignSigned(slot_info.swizzle_signs);
     const bool linear_filterable =
-        info.format != VK_FORMAT_UNDEFINED && IsLinearFilterable(fetch.format, info.format) &&
+        info.format != VK_FORMAT_UNDEFINED && IsLinearFilterable(fetch.format, false, info.format) &&
         (!any_signed || info.signed_format == VK_FORMAT_UNDEFINED ||
-         IsLinearFilterable(fetch.format, info.signed_format));
+         IsLinearFilterable(fetch.format, true, info.signed_format));
     uint64_t* last_use_ptr = nullptr;
     const VkSampler handle =
         GetSampler(NormalizeDrawSampler(out, linear_filterable), &last_use_ptr);
@@ -577,8 +577,9 @@ bool NativeTextureCache::MakeSignedView(DrawTexture& texture, VkFormat signed_fo
   return texture.cached_view != VK_NULL_HANDLE;
 }
 
-bool NativeTextureCache::IsLinearFilterable(xenos::TextureFormat guest_format, VkFormat format) {
-  const size_t idx = size_t(guest_format);
+bool NativeTextureCache::IsLinearFilterable(xenos::TextureFormat guest_format, bool is_signed,
+                                            VkFormat format) {
+  const size_t idx = size_t(guest_format) * 2 + size_t(is_signed);
   if (idx < linear_filterable_.size() && linear_filterable_[idx] >= 0) {
     return linear_filterable_[idx] != 0;
   }
