@@ -4,6 +4,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstring>
@@ -20,10 +21,9 @@
 #include "edram_transfer.h"
 #include "target_cache.h"
 
-#include <rex/ui/vulkan/util.h>
-
-#include <cstring>
+#include <cstdio>
 #include <random>
+#include <string>
 
 using namespace rex;
 using namespace rex::graphics;
@@ -1003,6 +1003,79 @@ std::vector<uint8_t> MakePattern(size_t bytes, uint32_t seed) {
   return out;
 }
 
+// A pattern of 32-bit guest words full of f16 / f32 NaNs, infinities, denormals and -0. A word
+// is two f16 halves or one f32 depending on the source format it is uploaded to, so the same
+// words probe every float format; words whose top byte is 0xFF are also an opaque RGBA8 alpha
+// byte whose corresponding f16 half (0xFFxx) is a NaN.
+std::vector<uint8_t> MakeNanBitPattern(size_t bytes) {
+  static constexpr uint32_t kWords[] = {
+      // f16 NaN halves: 0x7C01, 0x7E00, 0x7FFF, 0xFC01, 0xFFFF and neighbours.
+      0x7C017C01, 0x7E007E00, 0x7FFF7FFF, 0xFC01FC01, 0xFFFFFFFF, 0x7C017E00, 0xFC01FFFF,
+      0x7FFF7C01, 0x7E00FFFF,
+      // A NaN half next to a finite, denormal or infinite one.
+      0x3C007C01, 0x7E000001, 0x01FF7FFF, 0xFC003C00,
+      // f16 +-Inf.
+      0x7C007C00, 0xFC00FC00, 0x7C00FC00, 0xFC007C00,
+      // f16 denormals 0x0001..0x03FF and f16 -0.
+      0x00010001, 0x000203FF, 0x010003FF, 0x03FF03FF, 0x00017C00, 0x7C0003FF, 0x80008000,
+      0x80000001,
+      // Opaque RGBA8 alpha (0xFF) words: the high f16 half is 0xFFxx.
+      0xFF01FFFF, 0xFF7E7E7E, 0xFF0001FF,
+      // Small f16 values and RGBA8 bytes.
+      0x000000FF, 0x010203FF,
+      // f32 NaNs with payloads and f32 +-Inf.
+      0x7F800001, 0x7FC00000, 0x7FFFFFFF, 0xFFC00001, 0xFF800001, 0x7F800000, 0xFF800000,
+      // f32 denormals and +-0.
+      0x00000001, 0x00400000, 0x007FFFFF, 0x80000001, 0x80000000, 0x00000000,
+  };
+  constexpr size_t kWordCount = sizeof(kWords) / sizeof(kWords[0]);
+  std::vector<uint8_t> out(bytes);
+  for (size_t i = 0; i < bytes; i += 4) {
+    const uint32_t word = kWords[(i / 4) % kWordCount];
+    std::memcpy(&out[i], &word, std::min<size_t>(4, bytes - i));
+  }
+  return out;
+}
+
+const char* EdramFormatName(uint32_t format) {
+  switch (format) {
+    case native::kEdramTransferRgba8:
+      return "RGBA8";
+    case native::kEdramTransferRg16f:
+      return "RG16F";
+    case native::kEdramTransferRgba16f:
+      return "RGBA16F";
+    case native::kEdramTransferR32f:
+      return "R32F";
+    default:
+      return "?";
+  }
+}
+
+// Counts differing 32-bit words and formats up to six (expected -> got) examples.
+std::string DescribeWordDiff(const std::vector<uint8_t>& expected,
+                             const std::vector<uint8_t>& actual, size_t* mismatches) {
+  *mismatches = 0;
+  std::string examples;
+  const size_t words = std::min(expected.size(), actual.size()) / 4;
+  for (size_t i = 0; i < words; ++i) {
+    uint32_t want, got;
+    std::memcpy(&want, &expected[i * 4], 4);
+    std::memcpy(&got, &actual[i * 4], 4);
+    if (want == got) {
+      continue;
+    }
+    if (*mismatches < 6) {
+      char buffer[48];
+      std::snprintf(buffer, sizeof(buffer), "%s0x%08X->0x%08X", examples.empty() ? "" : ", ",
+                    want, got);
+      examples += buffer;
+    }
+    ++*mismatches;
+  }
+  return examples;
+}
+
 }  // namespace
 
 TEST_CASE("Native EDRAM transfers keep guest words through every format and sample count",
@@ -1072,6 +1145,54 @@ TEST_CASE("Native EDRAM transfers keep guest words through every format and samp
     }
     CHECK(round_trips >= (stencil_bits ? 6u : 21u));
   }
+}
+
+// Round trips a pattern of NaNs, infinities, denormals and -0 through every float middle format
+// and sample count; every guest word must come back unchanged.
+TEST_CASE("Native EDRAM transfers keep NaN, infinity and denormal bits",
+          "[gpu][native][vulkan]") {
+  REQUIRE_VULKAN();
+  native::EdramTransfer transfer(Context().device(), Context().allocator);
+  REQUIRE(transfer.Initialize());
+  Commands commands;
+  const std::array<uint32_t, 4> sources{
+      native::kEdramTransferRgba8, native::kEdramTransferRg16f,
+      native::kEdramTransferRgba16f, native::kEdramTransferR32f};
+  const std::array<uint32_t, 4> middles{
+      native::kEdramTransferRgba8, native::kEdramTransferRg16f,
+      native::kEdramTransferRgba16f, native::kEdramTransferR32f};
+  size_t combinations = 0;
+  for (uint32_t source_format : sources) {
+    for (uint32_t middle_format : middles) {
+      for (uint32_t msaa = 0; msaa < 3; ++msaa) {
+        if (msaa && !transfer.SupportsDestinationSamples(VkSampleCountFlagBits(1u << msaa))) {
+          continue;
+        }
+        auto src = MakeTarget(source_format, 0, 2);
+        auto mid = MakeTarget(middle_format, msaa, 4);  // Another pitch than the source.
+        auto back = MakeTarget(source_format, 0, 2);
+        if (!src || !mid || !back) {
+          continue;
+        }
+        const auto pattern = MakeNanBitPattern(size_t(src->extent.width) * src->extent.height *
+                                               TexelBytes(source_format));
+        Upload(commands, *src, pattern);
+        REQUIRE(Transfer(commands, transfer, *src, *mid));
+        REQUIRE(Transfer(commands, transfer, *mid, *back));
+        const auto result = Read(commands, *back);
+        REQUIRE(result.size() == pattern.size());
+        size_t mismatches = 0;
+        const std::string examples = DescribeWordDiff(pattern, result, &mismatches);
+        INFO("source " << EdramFormatName(source_format) << " via "
+                       << EdramFormatName(middle_format) << " at " << (1u << msaa) << "x: "
+                       << mismatches << " of " << (pattern.size() / 4)
+                       << " words differ; e.g. " << examples);
+        CHECK(mismatches == 0);
+        ++combinations;
+      }
+    }
+  }
+  CHECK(combinations > 0);
 }
 
 TEST_CASE("Native EDRAM transfers keep host depth exactly between sample counts",

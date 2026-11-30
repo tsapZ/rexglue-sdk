@@ -54,16 +54,24 @@ class EdramTransfer {
     uint64_t draws = 0;
     uint64_t depth_before_copies = 0;
     uint64_t depth_before_samples = 0;
+    // Transfers whose f16 source or destination went through a UINT scratch image.
+    uint64_t f16_scratch_copies = 0;
   };
   const Stats& stats() const { return stats_; }
 
  private:
-  enum class Output : uint32_t { kColor, kDepth, kDepthStencil, kStencilBit };
-  VkShaderModule GetFragmentModule(bool source_depth, bool source_ms, bool dest_ms, Output output);
-  VkPipeline GetPipeline(bool source_depth, bool source_ms, Output output, VkFormat dest_format,
-                         VkSampleCountFlagBits dest_samples);
+  enum class Output : uint32_t { kColor, kColorUint, kDepth, kDepthStencil, kStencilBit };
+  VkShaderModule GetFragmentModule(bool source_depth, bool source_uint, bool source_ms,
+                                   bool dest_ms, Output output);
+  VkPipeline GetPipeline(bool source_depth, bool source_uint, bool source_ms, Output output,
+                         VkFormat dest_format, VkSampleCountFlagBits dest_samples);
   // A scratch depth image like `destination`, holding its depth from before a transfer.
   ColorImage* GetDepthBefore(const ColorImage& destination);
+  // A scratch color image like `image` in a UINT format, for raw f16 bits: sources are copied
+  // into it before the draw, destinations are drawn into it and copied back afterwards.
+  using ScratchImages = std::map<std::tuple<VkFormat, VkSampleCountFlagBits, uint32_t, uint32_t>,
+                                 std::unique_ptr<ColorImage>>;
+  ColorImage* GetScratch(ScratchImages& scratch, const ColorImage& image, VkFormat format);
 
   const ui::vulkan::VulkanDevice& device_;
   VmaAllocator allocator_;
@@ -74,12 +82,15 @@ class EdramTransfer {
   VkPipelineLayout pipeline_layout_ = VK_NULL_HANDLE;
   VkSampler sampler_ = VK_NULL_HANDLE;
   VkShaderModule vertex_module_ = VK_NULL_HANDLE;
-  // Indexed by (source_depth, source_ms, dest_ms, output).
-  std::array<VkShaderModule, 32> fragment_modules_{};
-  std::map<std::tuple<bool, bool, Output, VkFormat, VkSampleCountFlagBits>, VkPipeline> pipelines_;
+  // Indexed by source_depth * 40 + source_uint * 20 + source_ms * 10 + dest_ms * 5 + output.
+  std::array<VkShaderModule, 60> fragment_modules_{};
+  std::map<std::tuple<bool, bool, bool, Output, VkFormat, VkSampleCountFlagBits>, VkPipeline>
+      pipelines_;
   std::map<std::tuple<VkFormat, VkSampleCountFlagBits, uint32_t, uint32_t>,
            std::unique_ptr<ColorImage>>
       depth_before_;
+  ScratchImages source_uint_scratch_;
+  ScratchImages dest_uint_scratch_;
   Stats stats_;
 };
 

@@ -27,19 +27,39 @@ struct ShaderCode {
   size_t size;
 };
 
+// The UINT format with the same texel bits as a f16 color format, for copying its bits around
+// untouched.
+VkFormat UintColorFormat(VkFormat format) {
+  switch (format) {
+    case VK_FORMAT_R16G16_SFLOAT:
+      return VK_FORMAT_R16G16_UINT;
+    case VK_FORMAT_R16G16B16A16_SFLOAT:
+      return VK_FORMAT_R16G16B16A16_UINT;
+    default:
+      return VK_FORMAT_UNDEFINED;
+  }
+}
+
 #define REX_EDRAM_TRANSFER_VARIANT(name) ShaderCode{name, sizeof(name)}
-#define REX_EDRAM_TRANSFER_OUTPUTS(prefix, suffix)                         \
-  REX_EDRAM_TRANSFER_VARIANT(kEdramTransfer##prefix##ToColor##suffix),      \
-      REX_EDRAM_TRANSFER_VARIANT(kEdramTransfer##prefix##ToDepth##suffix),  \
+#define REX_EDRAM_TRANSFER_OUTPUTS(prefix, suffix)                              \
+  REX_EDRAM_TRANSFER_VARIANT(kEdramTransfer##prefix##ToColor##suffix),          \
+      REX_EDRAM_TRANSFER_VARIANT(kEdramTransfer##prefix##ToColorUint##suffix),  \
+      REX_EDRAM_TRANSFER_VARIANT(kEdramTransfer##prefix##ToDepth##suffix),      \
       REX_EDRAM_TRANSFER_VARIANT(kEdramTransfer##prefix##ToDepthStencil##suffix), \
       REX_EDRAM_TRANSFER_VARIANT(kEdramTransfer##prefix##ToStencilBit##suffix)
 
-// Indexed by source_depth * 16 + source_ms * 8 + dest_ms * 4 + output.
-const std::array<ShaderCode, 32> kFragmentCode{
+// Indexed by source_depth * 40 + source_uint * 20 + source_ms * 10 + dest_ms * 5 + output.
+// Depth sources have no uint variant, so the last 20 entries are the depth ones.
+const std::array<ShaderCode, 60> kFragmentCode{
+    // Source color, then the same through a raw uint scratch image.
     REX_EDRAM_TRANSFER_OUTPUTS(Color, ),     REX_EDRAM_TRANSFER_OUTPUTS(Color, DstMs),
     REX_EDRAM_TRANSFER_OUTPUTS(ColorMs, ),   REX_EDRAM_TRANSFER_OUTPUTS(ColorMs, DstMs),
-    REX_EDRAM_TRANSFER_OUTPUTS(Depth, ),     REX_EDRAM_TRANSFER_OUTPUTS(Depth, DstMs),
-    REX_EDRAM_TRANSFER_OUTPUTS(DepthMs, ),   REX_EDRAM_TRANSFER_OUTPUTS(DepthMs, DstMs),
+    REX_EDRAM_TRANSFER_OUTPUTS(ColorUint, ), REX_EDRAM_TRANSFER_OUTPUTS(ColorUint, DstMs),
+    REX_EDRAM_TRANSFER_OUTPUTS(ColorUintMs, ),
+    REX_EDRAM_TRANSFER_OUTPUTS(ColorUintMs, DstMs),
+    // Source depth.
+    REX_EDRAM_TRANSFER_OUTPUTS(Depth, ),    REX_EDRAM_TRANSFER_OUTPUTS(Depth, DstMs),
+    REX_EDRAM_TRANSFER_OUTPUTS(DepthMs, ),  REX_EDRAM_TRANSFER_OUTPUTS(DepthMs, DstMs),
 };
 
 #undef REX_EDRAM_TRANSFER_OUTPUTS
@@ -51,6 +71,8 @@ EdramTransfer::~EdramTransfer() {
   const auto& vk = device_.functions();
   const VkDevice device = device_.device();
   depth_before_.clear();
+  source_uint_scratch_.clear();
+  dest_uint_scratch_.clear();
   for (const auto& [key, pipeline] : pipelines_) {
     vk.vkDestroyPipeline(device, pipeline, nullptr);
   }
@@ -126,10 +148,27 @@ ColorImage* EdramTransfer::GetDepthBefore(const ColorImage& destination) {
   return image.get();
 }
 
-VkShaderModule EdramTransfer::GetFragmentModule(bool source_depth, bool source_ms, bool dest_ms,
-                                                Output output) {
-  const size_t index = size_t(source_depth) * 16 + size_t(source_ms) * 8 + size_t(dest_ms) * 4 +
-                       size_t(output);
+ColorImage* EdramTransfer::GetScratch(ScratchImages& scratch, const ColorImage& image,
+                                      VkFormat format) {
+  const VkExtent2D extent = image.extent();
+  const auto key = std::make_tuple(format, image.samples(), extent.width, extent.height);
+  auto& image_entry = scratch[key];
+  if (!image_entry) {
+    image_entry = std::make_unique<ColorImage>(device_, allocator_);
+    if (!image_entry->Initialize(extent, format, image.samples(), VK_IMAGE_ASPECT_COLOR_BIT, 1,
+                                 false)) {
+      image_entry.reset();
+      scratch.erase(key);
+      return nullptr;
+    }
+  }
+  return image_entry.get();
+}
+
+VkShaderModule EdramTransfer::GetFragmentModule(bool source_depth, bool source_uint, bool source_ms,
+                                                bool dest_ms, Output output) {
+  const size_t index = (size_t(source_depth) * 2 + size_t(source_uint)) * 20 +
+                       size_t(source_ms) * 10 + size_t(dest_ms) * 5 + size_t(output);
   VkShaderModule& module = fragment_modules_[index];
   if (module == VK_NULL_HANDLE) {
     module = ui::vulkan::util::CreateShaderModule(&device_, kFragmentCode[index].code,
@@ -138,15 +177,17 @@ VkShaderModule EdramTransfer::GetFragmentModule(bool source_depth, bool source_m
   return module;
 }
 
-VkPipeline EdramTransfer::GetPipeline(bool source_depth, bool source_ms, Output output,
-                                      VkFormat dest_format, VkSampleCountFlagBits dest_samples) {
-  const auto key = std::make_tuple(source_depth, source_ms, output, dest_format, dest_samples);
+VkPipeline EdramTransfer::GetPipeline(bool source_depth, bool source_uint, bool source_ms,
+                                      Output output, VkFormat dest_format,
+                                      VkSampleCountFlagBits dest_samples) {
+  const auto key =
+      std::make_tuple(source_depth, source_uint, source_ms, output, dest_format, dest_samples);
   if (const auto it = pipelines_.find(key); it != pipelines_.end()) {
     return it->second;
   }
   const bool dest_ms = dest_samples != VK_SAMPLE_COUNT_1_BIT;
   const VkShaderModule fragment_module =
-      GetFragmentModule(source_depth, source_ms, dest_ms, output);
+      GetFragmentModule(source_depth, source_uint, source_ms, dest_ms, output);
   if (fragment_module == VK_NULL_HANDLE) {
     return VK_NULL_HANDLE;
   }
@@ -156,7 +197,7 @@ VkPipeline EdramTransfer::GetPipeline(bool source_depth, bool source_ms, Output 
       {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
        VK_SHADER_STAGE_FRAGMENT_BIT, fragment_module, "main", nullptr},
   }};
-  const bool color_output = output == Output::kColor;
+  const bool color_output = output == Output::kColor || output == Output::kColorUint;
   VkPipelineRenderingCreateInfo rendering{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
   if (color_output) {
     rendering.colorAttachmentCount = 1;
@@ -250,19 +291,35 @@ bool EdramTransfer::Record(VkCommandBuffer commands, size_t descriptor, const Dr
   const bool dest_depth = (draw.destination->aspects() & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
   const VkFormat dest_format = draw.destination->format();
   const VkSampleCountFlagBits dest_samples = draw.destination->samples();
-  const Output output =
-      !dest_depth ? Output::kColor : (stencil_export_ ? Output::kDepthStencil : Output::kDepth);
+  // f16 color bits go through UINT scratch images in both directions: reading or writing them as
+  // floats lets drivers canonicalize NaNs (RADV also turns any NaN written to RG16F into 0xFE00).
+  const bool source_uint =
+      !source_depth && UintColorFormat(draw.source->format()) != VK_FORMAT_UNDEFINED;
+  const bool dest_uint = !dest_depth && UintColorFormat(dest_format) != VK_FORMAT_UNDEFINED;
+  const Output output = !dest_depth
+                            ? (dest_uint ? Output::kColorUint : Output::kColor)
+                            : (stencil_export_ ? Output::kDepthStencil : Output::kDepth);
+  const VkFormat pipeline_format = dest_uint ? UintColorFormat(dest_format) : dest_format;
   const VkPipeline pipeline =
-      GetPipeline(source_depth, source_ms, output, dest_format, dest_samples);
+      GetPipeline(source_depth, source_uint, source_ms, output, pipeline_format, dest_samples);
   const VkPipeline stencil_bit_pipeline =
       dest_depth && !stencil_export_
-          ? GetPipeline(source_depth, source_ms, Output::kStencilBit, dest_format, dest_samples)
+          ? GetPipeline(source_depth, source_uint, source_ms, Output::kStencilBit, dest_format,
+                        dest_samples)
           : VK_NULL_HANDLE;
-  const VkImageView source_view = draw.source->GetPlainView();
+  ColorImage* source_scratch =
+      source_uint ? GetScratch(source_uint_scratch_, *draw.source,
+                               UintColorFormat(draw.source->format()))
+                  : nullptr;
+  ColorImage* dest_scratch =
+      dest_uint ? GetScratch(dest_uint_scratch_, *draw.destination, pipeline_format) : nullptr;
+  const VkImageView source_view =
+      source_scratch ? source_scratch->GetPlainView() : draw.source->GetPlainView();
   const VkImageView source_stencil = source_depth ? draw.source->GetStencilView() : VK_NULL_HANDLE;
   ColorImage* depth_before = dest_depth ? GetDepthBefore(*draw.destination) : nullptr;
   const VkImageView depth_before_view = depth_before ? depth_before->GetPlainView() : VK_NULL_HANDLE;
   if (pipeline == VK_NULL_HANDLE || (dest_depth && !stencil_export_ && !stencil_bit_pipeline) ||
+      (source_uint && !source_scratch) || (dest_uint && !dest_scratch) ||
       source_view == VK_NULL_HANDLE || (source_depth && source_stencil == VK_NULL_HANDLE) ||
       (dest_depth && depth_before_view == VK_NULL_HANDLE)) {
     return false;
@@ -285,6 +342,20 @@ bool EdramTransfer::Record(VkCommandBuffer commands, size_t descriptor, const Dr
                              nullptr};
   }
   vk.vkUpdateDescriptorSets(device_.device(), write_count, writes.data(), 0, nullptr);
+
+  if (source_uint) {
+    // The shader can fetch any source texel, so copy the whole source rather than its bounds.
+    const VkExtent2D source_extent = draw.source->extent();
+    draw.source->Transition(commands, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    source_scratch->Transition(commands, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                               VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+    VkImageCopy copy{};
+    copy.srcSubresource = copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    copy.extent = {source_extent.width, source_extent.height, 1};
+    vk.vkCmdCopyImage(commands, draw.source->image(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                      source_scratch->image(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+  }
 
   const bool dest_initialized = draw.destination->initialized();
   // Keep the destination's depth from before the transfer, over the rectangles the transfer
@@ -333,12 +404,26 @@ bool EdramTransfer::Record(VkCommandBuffer commands, size_t descriptor, const Dr
   }
   draw.source->Transition(commands, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                           VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+  if (source_scratch) {
+    source_scratch->Transition(commands, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                               VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+  }
   if (dest_depth) {
     draw.destination->Transition(commands, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
                                  VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
                                      VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
                                  VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
                                      VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+  } else if (dest_scratch) {
+    // Copying back only the drawn rectangles must not touch the rest of the destination, so a
+    // destination that holds nothing yet is cleared here like the draw's loadOp CLEAR did.
+    if (!dest_initialized) {
+      draw.destination->Clear(commands, {});
+    }
+    dest_scratch->Transition(commands, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                             VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                                 VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
   } else {
     draw.destination->Transition(commands, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                                  VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
@@ -347,11 +432,13 @@ bool EdramTransfer::Record(VkCommandBuffer commands, size_t descriptor, const Dr
   }
   const VkExtent2D extent = draw.destination->extent();
   VkRenderingAttachmentInfo attachment{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
-  attachment.imageView = draw.destination->view();
+  attachment.imageView = dest_scratch ? dest_scratch->view() : draw.destination->view();
   attachment.imageLayout = dest_depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
                                       : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-  // A destination that holds nothing yet starts zeroed outside the copied tiles.
-  attachment.loadOp = dest_initialized ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
+  // A destination that holds nothing yet starts zeroed outside the copied tiles. The scratch
+  // image is always cleared: only its drawn rectangles are copied back.
+  attachment.loadOp = dest_scratch || !dest_initialized ? VK_ATTACHMENT_LOAD_OP_CLEAR
+                                                        : VK_ATTACHMENT_LOAD_OP_LOAD;
   attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
   VkRenderingInfo rendering{VK_STRUCTURE_TYPE_RENDERING_INFO};
   rendering.renderArea = {{0, 0}, extent};
@@ -378,6 +465,9 @@ bool EdramTransfer::Record(VkCommandBuffer commands, size_t descriptor, const Dr
   constants.tile_mask = draw.tile_mask;
   constants.flags = flags;
   ++stats_.draws;
+  if (source_uint || dest_uint) {
+    ++stats_.f16_scratch_copies;
+  }
   const auto draw_rectangles = [&](uint32_t stencil_mask) {
     constants.stencil_mask = stencil_mask;
     for (const VkRect2D& rect : draw.rectangles) {
@@ -412,6 +502,32 @@ bool EdramTransfer::Record(VkCommandBuffer commands, size_t descriptor, const Dr
     }
   }
   vk.vkCmdEndRendering(commands);
+  if (dest_scratch) {
+    // Copy exactly the drawn rectangles back so pixels outside them keep the destination's bits.
+    dest_scratch->Transition(commands, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    draw.destination->Transition(commands, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                 VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+    const VkExtent2D dest_extent = draw.destination->extent();
+    for (const VkRect2D& rect : draw.rectangles) {
+      const int32_t x0 = std::clamp(rect.offset.x, 0, int32_t(dest_extent.width));
+      const int32_t y0 = std::clamp(rect.offset.y, 0, int32_t(dest_extent.height));
+      const int32_t x1 =
+          std::clamp(rect.offset.x + int32_t(rect.extent.width), 0, int32_t(dest_extent.width));
+      const int32_t y1 =
+          std::clamp(rect.offset.y + int32_t(rect.extent.height), 0, int32_t(dest_extent.height));
+      if (x1 <= x0 || y1 <= y0) {
+        continue;
+      }
+      VkImageCopy copy{};
+      copy.srcSubresource = copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+      copy.srcOffset = copy.dstOffset = {x0, y0, 0};
+      copy.extent = {uint32_t(x1 - x0), uint32_t(y1 - y0), 1};
+      vk.vkCmdCopyImage(commands, dest_scratch->image(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                        draw.destination->image(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                        &copy);
+    }
+  }
   return true;
 }
 

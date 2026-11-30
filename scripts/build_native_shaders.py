@@ -53,10 +53,13 @@ _COLOR_RESOLVE_FORMATS = (
 
 # EDRAM ownership transfers between render targets of different formats or sample counts:
 # source kind, source / destination multisampling and output kind (OUT_DEPTH writes stencil only
-# with STENCIL_EXPORT; otherwise stencil comes from OUT_STENCILBIT passes).
+# with STENCIL_EXPORT; otherwise stencil comes from OUT_STENCILBIT passes). SRC_UINT reads a f16
+# color source through a raw uint scratch image, OUT_COLOR_UINT writes a f16 color destination
+# through one.
 _EDRAM_TRANSFER_SOURCES = (("Color", ()), ("Depth", ("SRC_DEPTH",)))
 _EDRAM_TRANSFER_OUTPUTS = (
     ("Color", ("OUT_COLOR",)),
+    ("ColorUint", ("OUT_COLOR_UINT",)),
     ("Depth", ("OUT_DEPTH",)),
     ("DepthStencil", ("OUT_DEPTH", "STENCIL_EXPORT")),
     ("StencilBit", ("OUT_STENCILBIT",)),
@@ -66,15 +69,23 @@ _EDRAM_TRANSFER_OUTPUTS = (
 def _edram_transfer_variants() -> tuple[Variant, ...]:
     variants = []
     for source, source_defines in _EDRAM_TRANSFER_SOURCES:
-        for src_ms, src_ms_defines in (("", ()), ("Ms", ("SRC_MS",))):
-            for dst_ms, dst_ms_defines in (("", ()), ("DstMs", ("DST_MS",))):
-                for output, output_defines in _EDRAM_TRANSFER_OUTPUTS:
-                    variants.append(
-                        Variant(
-                            f"kEdramTransfer{source}{src_ms}To{output}{dst_ms}",
-                            source_defines + src_ms_defines + dst_ms_defines + output_defines,
+        for src_uint, src_uint_defines in (("", ()), ("Uint", ("SRC_UINT",))):
+            # Depth sources keep their bits through the existing depth path.
+            if source == "Depth" and src_uint:
+                continue
+            for src_ms, src_ms_defines in (("", ()), ("Ms", ("SRC_MS",))):
+                for dst_ms, dst_ms_defines in (("", ()), ("DstMs", ("DST_MS",))):
+                    for output, output_defines in _EDRAM_TRANSFER_OUTPUTS:
+                        variants.append(
+                            Variant(
+                                f"kEdramTransfer{source}{src_uint}{src_ms}To{output}{dst_ms}",
+                                source_defines
+                                + src_uint_defines
+                                + src_ms_defines
+                                + dst_ms_defines
+                                + output_defines,
+                            )
                         )
-                    )
     return tuple(variants)
 
 

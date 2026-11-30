@@ -531,7 +531,7 @@ void NativeCommandProcessor::LogFrameStats(const FrameStats& stats, uint64_t fra
       "draw_ms={} swap_ms={} watch_faults={} watch_fault_pages={} watch_arms={} "
       "watch_arm_pages={} pipelines_new={} pipeline_ms={} pipeline_max_ms={} "
       "pipeline_jobs_ms={} draws_dropped={} transfer_draws={} depth_keep_copies={} "
-      "depth_keep_ksamples={}",
+      "depth_keep_ksamples={} transfer_f16={}",
       frame, stats.render_passes, stats.recorded_draws, stats.inline_resolves,
       stats.separate_resolves, stats.compute_color_resolves, stats.depth_resolves,
       stats.dont_care_color, stats.dont_care_depth, stats.load_clear_folded, stats.hoist_blocked,
@@ -542,7 +542,8 @@ void NativeCommandProcessor::LogFrameStats(const FrameStats& stats, uint64_t fra
       stats.pipeline_max_us / 1000, stats.pipeline_job_us / 1000, stats.draws_dropped,
       edram_transfer_ ? edram_transfer_->stats().draws : 0,
       edram_transfer_ ? edram_transfer_->stats().depth_before_copies : 0,
-      edram_transfer_ ? edram_transfer_->stats().depth_before_samples / 1000 : 0);
+      edram_transfer_ ? edram_transfer_->stats().depth_before_samples / 1000 : 0,
+      edram_transfer_ ? edram_transfer_->stats().f16_scratch_copies : 0);
 }
 
 void NativeCommandProcessor::DestroyCachedPipelines() {

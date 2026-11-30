@@ -3,8 +3,10 @@
 // another format, sample count or pitch, reinterpreting the guest EDRAM bits like the hardware.
 // One fragment per destination sample. Variants: SRC_MS / DST_MS (multisampled source /
 // destination), SRC_DEPTH (depth /
-// stencil source, else color), OUT_COLOR / OUT_DEPTH / OUT_STENCILBIT, STENCIL_EXPORT (with
+// stencil source, else color), SRC_UINT (f16 color source read as raw uint bits from a scratch
+// image), OUT_COLOR / OUT_COLOR_UINT / OUT_DEPTH / OUT_STENCILBIT, STENCIL_EXPORT (with
 // OUT_DEPTH: the shader writes stencil; without it stencil comes from 8 OUT_STENCILBIT passes).
+// OUT_COLOR_UINT writes raw uint bits into a f16 destination's scratch image.
 //
 // Ported from the Xenos backend's transfer shaders (render_target_cache.cpp GetTransferShader)
 // for the native host formats, with native 2x MSAA (host sample 1 is the guest's top sample).
@@ -41,15 +43,30 @@ layout(set = 0, binding = 0) uniform sampler2D source_depth;
 layout(set = 0, binding = 1) uniform usampler2D source_stencil;
 #endif
 #else
+#ifdef SRC_UINT
+// The f16 source copied to a UINT scratch image, so its bits survive: reading it as floats lets
+// lavapipe canonicalize NaNs and RADV quiet signalling NaNs.
+#ifdef SRC_MS
+layout(set = 0, binding = 0) uniform usampler2DMS source_color;
+#else
+layout(set = 0, binding = 0) uniform usampler2D source_color;
+#endif
+#else
 #ifdef SRC_MS
 layout(set = 0, binding = 0) uniform sampler2DMS source_color;
 #else
 layout(set = 0, binding = 0) uniform sampler2D source_color;
 #endif
 #endif
+#endif
 
 #ifdef OUT_COLOR
 layout(location = 0) out vec4 out_color;
+#endif
+#ifdef OUT_COLOR_UINT
+// Raw bits into the f16 destination's UINT scratch image: writing floats into RG16F / RGBA16F
+// lets RADV turn any NaN into 0xFE00.
+layout(location = 0) out uvec4 out_color;
 #endif
 
 #ifdef OUT_DEPTH
@@ -147,6 +164,15 @@ uint LoadSourceWord(ivec2 pixel, uint s, uint format) {
   return (stencil & 0xFFu) | (DepthEncode(format, depth) << 8);
 }
 #else
+#ifdef SRC_UINT
+uvec4 LoadSourceColor(ivec2 pixel, uint s) {
+#ifdef SRC_MS
+  return texelFetch(source_color, pixel, int(s));
+#else
+  return texelFetch(source_color, pixel, 0);
+#endif
+}
+#else
 vec4 LoadSourceColor(ivec2 pixel, uint s) {
 #ifdef SRC_MS
   return texelFetch(source_color, pixel, int(s));
@@ -154,6 +180,7 @@ vec4 LoadSourceColor(ivec2 pixel, uint s) {
   return texelFetch(source_color, pixel, 0);
 #endif
 }
+#endif
 #endif
 
 void main() {
@@ -168,6 +195,9 @@ void main() {
   const uint tile_h = 16u * bitfieldExtract(pc.formats, 16, 4);
   const bool src64 = src_format == kRgba16f;
 #ifdef OUT_COLOR
+  const bool dst64 = dst_format == kRgba16f;
+  const bool dst_is_color = true;
+#elif defined(OUT_COLOR_UINT)
   const bool dst64 = dst_format == kRgba16f;
   const bool dst_is_color = true;
 #else
@@ -282,6 +312,25 @@ void main() {
                            : LoadSourceWord(ivec2(src_pixel.x | 1, src_pixel.y), ss, src_format);
   }
 #else
+#ifdef SRC_UINT
+  // Raw f16 bits from the UINT scratch image: the two halves of word0 are the low/high half.
+  const uvec4 c0 = LoadSourceColor(src_pixel, ss);
+  uint word0 = c0.r | (c0.g << 16);
+  uint word1 = 0u;
+  if (src64) {
+    const uint high = c0.b | (c0.a << 16);
+    if (dst64) {
+      word1 = high;
+    } else if (half_select != 0u) {
+      word0 = high;
+    }
+  } else if (dst64) {
+    // Two 32bpp source samples or pixels make one 64bpp destination sample.
+    const uvec4 c1 = src_msaa == 2u ? LoadSourceColor(src_pixel, ss | 1u)
+                                    : LoadSourceColor(ivec2(src_pixel.x | 1, src_pixel.y), ss);
+    word1 = c1.r | (c1.g << 16);
+  }
+#else
   const vec4 c0 = LoadSourceColor(src_pixel, ss);
   uint word0 = PackColor(src_format, c0);
   uint word1 = 0u;
@@ -299,12 +348,21 @@ void main() {
     word1 = PackColor(src_format, c1);
   }
 #endif
+#endif
 
 #ifdef OUT_COLOR
   if (dst64) {
     out_color = vec4(unpackHalf2x16(word0), unpackHalf2x16(word1));
   } else {
     out_color = UnpackColor(dst_format, word0);
+  }
+#endif
+#ifdef OUT_COLOR_UINT
+  // RGBA16F takes four halves; RG16F takes two (the extra output components are ignored).
+  if (dst64) {
+    out_color = uvec4(word0 & 0xFFFFu, word0 >> 16, word1 & 0xFFFFu, word1 >> 16);
+  } else {
+    out_color = uvec4(word0 & 0xFFFFu, word0 >> 16, 0u, 0u);
   }
 #endif
 #ifdef OUT_DEPTH
