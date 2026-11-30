@@ -4685,6 +4685,8 @@ bool NativeCommandProcessor::RenderGuestOutput(ui::Presenter::GuestOutputRefresh
       resolved->second.image->extent().width >= extent.width &&
       resolved->second.image->extent().height >= extent.height) {
     presented_ = resolved->second.image;
+    // The output pass samples it in this submission; a later copy may erase the resolve entry.
+    KeepAliveImage(presented_);
     resolved->second.last_use_submission = clock_.next;
     presented_resolve_address() = resolved->first;
   } else {
