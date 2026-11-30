@@ -733,6 +733,10 @@ Shader* NativeCommandProcessor::LoadShader(xenos::ShaderType shader_type,
   if (!host_address || !dword_count) {
     return nullptr;
   }
+  // Guest writes queued since the last draw may have replaced the microcode at this address (a
+  // new level loading its shaders where the old ones were); drain them so the address caches
+  // below do not return the old shader. Returns at once when nothing is queued.
+  DrainMemoryInvalidations();
   const size_t stage = shader_type == xenos::ShaderType::kPixel ? 1 : 0;
   const uint64_t fast_hash =
       (uint64_t(uintptr_t(host_address)) * 0x9E3779B97F4A7C15ull) ^
