@@ -1616,6 +1616,16 @@ TEST_CASE("Native linear texture decode stops at the end of the source", "[gpu][
   }
 }
 
+TEST_CASE("Native linear texture decode keeps swapped reads inside the source", "[gpu][native]") {
+  // 2-byte blocks swapped 8in32 read the other half of their 32-bit word: a block whose own bytes
+  // fit but whose word does not decodes as zeros.
+  const std::vector<uint8_t> source{1, 2, 3, 4, 5, 6};
+  std::vector<uint8_t> got(3 * 2, 0xCD);
+  native::DecodeLinear2DCopyLevel<2, 2>(source.data(), source.size(), got.data(), 1, 3, 1, 0, 0,
+                                        8, 0, got.size());
+  CHECK(got == std::vector<uint8_t>{3, 4, 1, 2, 0, 0});
+}
+
 TEST_CASE("Native chunked tiled texture decode matches byte-by-byte reference", "[gpu][native]") {
   auto run_case = [&](auto tag_bs, auto tag_sw, uint32_t pitch, uint32_t sx, uint32_t sy,
                       uint32_t w, uint32_t h) {
