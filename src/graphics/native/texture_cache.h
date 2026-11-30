@@ -195,6 +195,11 @@ class NativeTextureCache {
   void AddTextureToBuckets(const GuestTextureKey& key, const CachedTexture& texture);
   void RemoveTextureFromBuckets(const GuestTextureKey& key, const CachedTexture& texture,
                                 std::vector<uint32_t>* dirty_buckets = nullptr);
+  // Refills texture_evictions_ with one scan when it is empty for the least recently used
+  // batches of entries that can be evicted.
+  void SelectTextureEvictions();
+  // Erases up to `count` entries the scan selected, skipping the ones used since.
+  void EvictTextures(size_t count);
   void RecomputeTexturePageWord(uint32_t block);
   void RecomputeResolvedPages();
 
@@ -224,6 +229,9 @@ class NativeTextureCache {
   }();
   uint32_t custom_border_color_samplers_ = 0;
   std::unordered_map<uint32_t, CachedResolve> resolved_images_;
+  // Entries a scan selected to evict, least recently used last. Entries are rechecked when
+  // evicted, since a selected entry may have been used or dropped in the meantime.
+  std::vector<GuestTextureKey> texture_evictions_;
   std::optional<uint32_t> presented_resolve_address_;
   std::unordered_map<DrawSampler, CachedSampler, DrawSamplerHash> samplers_;
   std::unordered_map<GuestTextureKey, CachedTextureEntry, GuestTextureKeyHash> cached_textures_;

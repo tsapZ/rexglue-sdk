@@ -1754,6 +1754,56 @@ std::optional<typename EntryMap::key_type> SelectRetiredEviction(
   return victim;
 }
 
+// How many evictions one scan for SelectRetiredEvictions provides for: each creation evicts one
+// entry, so the creations after the scan repay it.
+constexpr size_t kRetiredEvictionBatch = 16;
+
+// The same choice as SelectRetiredEviction, made for a batch of evictions: fills `victims_out`
+// with up to `count` of the least recently used entries whose GPU work has retired and that
+// may_evict accepts, least recently used first, so the next insertions evict them without
+// scanning the map again. A max-heap keeps the peak at one candidate per eviction. The ordinal
+// breaks ties by the map's iteration order, matching SelectRetiredEviction's first minimum.
+template <typename EntryMap, typename Predicate>
+void SelectRetiredEvictions(const EntryMap& entries, uint64_t first_protected_submission,
+                            Predicate may_evict, size_t count,
+                            std::vector<typename EntryMap::key_type>& victims_out) {
+  victims_out.clear();
+  if (!count) {
+    return;
+  }
+  using Key = typename EntryMap::key_type;
+  struct Candidate {
+    uint64_t last_use_submission;
+    size_t ordinal;
+    Key key;
+  };
+  const auto older_first = [](const Candidate& a, const Candidate& b) {
+    return a.last_use_submission < b.last_use_submission ||
+           (a.last_use_submission == b.last_use_submission && a.ordinal < b.ordinal);
+  };
+  std::vector<Candidate> oldest;
+  oldest.reserve(count);
+  size_t ordinal = 0;
+  for (const auto& [key, entry] : entries) {
+    if (entry.last_use_submission >= first_protected_submission || !may_evict(key, entry)) {
+      continue;
+    }
+    Candidate candidate{entry.last_use_submission, ordinal++, key};
+    if (oldest.size() < count) {
+      oldest.push_back(candidate);
+      std::push_heap(oldest.begin(), oldest.end(), older_first);
+    } else if (candidate.last_use_submission < oldest.front().last_use_submission) {
+      std::pop_heap(oldest.begin(), oldest.end(), older_first);
+      oldest.back() = candidate;
+      std::push_heap(oldest.begin(), oldest.end(), older_first);
+    }
+  }
+  std::sort_heap(oldest.begin(), oldest.end(), older_first);
+  for (const Candidate& candidate : oldest) {
+    victims_out.push_back(candidate.key);
+  }
+}
+
 // Place a resolve in the cached image at its absolute guest texture coordinates.
 inline std::optional<ResolveRectangle> GetCachedResolveRectangle(const draw_util::ResolveInfo& copy,
                                                                  uint32_t image_width,

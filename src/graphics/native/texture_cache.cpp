@@ -75,6 +75,7 @@ bool NativeTextureCache::Initialize(bool watch_pages) {
 
 void NativeTextureCache::InvalidateAll() {
   cached_textures_.clear();
+  texture_evictions_.clear();
   for (auto& bucket : texture_buckets_) {
     bucket.clear();
   }
@@ -786,6 +787,59 @@ void NativeTextureCache::RemoveTextureFromBuckets(const GuestTextureKey& key,
   remove_range(texture.mip_start, texture.mip_length);
 }
 
+void NativeTextureCache::SelectTextureEvictions() {
+  std::erase_if(texture_evictions_, [this](const GuestTextureKey& victim) {
+    const auto it = cached_textures_.find(victim);
+    return it == cached_textures_.end() || it->second.last_use_submission > clock_.retired;
+  });
+  if (!texture_evictions_.empty()) {
+    return;
+  }
+  std::vector<GuestTextureKey> victims;
+  SelectRetiredEvictions(cached_textures_, clock_.retired + 1,
+                         [](const GuestTextureKey&, const CachedTextureEntry&) { return true; },
+                         kRetiredEvictionBatch, victims);
+  texture_evictions_.assign(victims.rbegin(), victims.rend());
+}
+
+void NativeTextureCache::EvictTextures(size_t count) {
+  std::vector<GuestTextureKey> victims;
+  std::vector<const CachedTextureEntry*> erased_entries;
+  while (count && !texture_evictions_.empty()) {
+    const GuestTextureKey victim = texture_evictions_.back();
+    texture_evictions_.pop_back();
+    const auto it = cached_textures_.find(victim);
+    if (it == cached_textures_.end() || it->second.last_use_submission > clock_.retired) {
+      continue;
+    }
+    victims.push_back(victim);
+    erased_entries.push_back(&it->second);
+    --count;
+  }
+  if (victims.empty()) {
+    return;
+  }
+  // Raw fetch slots still point into these entries, so clear them before the map nodes go.
+  InvalidateRawFetchEntries(erased_entries);
+  std::vector<uint32_t> dirty_buckets;
+  for (const GuestTextureKey& victim : victims) {
+    const auto it = cached_textures_.find(victim);
+    if (it == cached_textures_.end()) {
+      continue;
+    }
+    RemoveTextureFromBuckets(it->first, *it->second.texture, &dirty_buckets);
+    cached_textures_.erase(it);
+  }
+  if (!cached_only_pages_.empty()) {
+    std::sort(dirty_buckets.begin(), dirty_buckets.end());
+    dirty_buckets.erase(std::unique(dirty_buckets.begin(), dirty_buckets.end()),
+                        dirty_buckets.end());
+    for (uint32_t b : dirty_buckets) {
+      RecomputeTexturePageWord(b);
+    }
+  }
+}
+
 void NativeTextureCache::RecomputeTexturePageWord(uint32_t block) {
   if (block >= cached_only_pages_.size()) {
     return;
@@ -976,26 +1030,12 @@ std::shared_ptr<CachedTexture> NativeTextureCache::GetOrCreateCachedTexture(
     return found->second.texture;
   }
   if (cache.size() >= max_entries) {
-    const auto victim = SelectRetiredEviction(
-        cache, clock_.retired + 1, [](const Key&, const CachedTextureEntry&) { return true; });
-    if (victim) {
-      if constexpr (std::is_same_v<Key, GuestTextureKey>) {
-        if (auto vit = cache.find(*victim); vit != cache.end()) {
-          std::vector<uint32_t> dirty_buckets;
-          const CachedTextureEntry* erased_ptr = &vit->second;
-          RemoveTextureFromBuckets(vit->first, *vit->second.texture, &dirty_buckets);
-          cache.erase(vit);
-          InvalidateRawFetchEntries({&erased_ptr, 1});
-          if (!cached_only_pages_.empty()) {
-            std::sort(dirty_buckets.begin(), dirty_buckets.end());
-            dirty_buckets.erase(std::unique(dirty_buckets.begin(), dirty_buckets.end()),
-                                dirty_buckets.end());
-            for (uint32_t b : dirty_buckets) {
-              RecomputeTexturePageWord(b);
-            }
-          }
-        }
-      } else {
+    // The texture cache makes room in batches before calling this; the small resolved cube and
+    // crop caches still pick one victim here.
+    if constexpr (!std::is_same_v<Key, GuestTextureKey>) {
+      const auto victim = SelectRetiredEviction(
+          cache, clock_.retired + 1, [](const Key&, const CachedTextureEntry&) { return true; });
+      if (victim) {
         cache.erase(*victim);
       }
     }
@@ -1398,61 +1438,71 @@ bool NativeTextureCache::ReadTexture(const SlotSubresourceCache& slot_info, Draw
   }
 
   if (!entry) {
-    VkImageCreateInfo image{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-    image.imageType = is_3d ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
-    image.format = texture.format;
-    image.extent = {texture.width, texture.height, texture.depth};
-    image.mipLevels = level_count;
-    image.arrayLayers = view_layers;
-    image.samples = VK_SAMPLE_COUNT_1_BIT;
-    image.tiling = VK_IMAGE_TILING_OPTIMAL;
-    image.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-    if (cube) {
-      image.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+    bool cacheable = cached_textures_.size() < kMaxCachedTextures;
+    if (!cacheable) {
+      // Evict a batch of retired textures, so the following creations do not scan the map each.
+      // If nothing can be evicted yet, the texture is still decoded into the draw's own upload.
+      SelectTextureEvictions();
+      EvictTextures(cached_textures_.size() + 1 - kMaxCachedTextures);
+      cacheable = cached_textures_.size() < kMaxCachedTextures;
     }
-    if (texture.mutable_format) {
-      // Signed components sample the same texels through an SNORM view.
-      image.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
-    }
-    bool failed = false;
-    entry = GetOrCreateCachedTexture(
-        cached_textures_, kMaxCachedTextures, key, image,
-        [&](CachedTexture& created) {
-          created.base_start = address;
-          created.base_length = base_length;
-          created.mip_start = mip_start;
-          created.mip_length = mip_length;
-          if (!cached_only_pages_.empty()) {
-            if (base_length) {
-              const auto [base_first, base_count] = GetPhysicalPageRange(address, base_length);
-              AtomicSetPageRangeBits(cached_only_pages_, base_first, base_count);
+    if (cacheable) {
+      VkImageCreateInfo image{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+      image.imageType = is_3d ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
+      image.format = texture.format;
+      image.extent = {texture.width, texture.height, texture.depth};
+      image.mipLevels = level_count;
+      image.arrayLayers = view_layers;
+      image.samples = VK_SAMPLE_COUNT_1_BIT;
+      image.tiling = VK_IMAGE_TILING_OPTIMAL;
+      image.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+      if (cube) {
+        image.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+      }
+      if (texture.mutable_format) {
+        // Signed components sample the same texels through an SNORM view.
+        image.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+      }
+      bool failed = false;
+      entry = GetOrCreateCachedTexture(
+          cached_textures_, kMaxCachedTextures, key, image,
+          [&](CachedTexture& created) {
+            created.base_start = address;
+            created.base_length = base_length;
+            created.mip_start = mip_start;
+            created.mip_length = mip_length;
+            if (!cached_only_pages_.empty()) {
+              if (base_length) {
+                const auto [base_first, base_count] = GetPhysicalPageRange(address, base_length);
+                AtomicSetPageRangeBits(cached_only_pages_, base_first, base_count);
+              }
+              if (mip_length) {
+                const auto [mip_first, mip_count] = GetPhysicalPageRange(mip_start, mip_length);
+                AtomicSetPageRangeBits(cached_only_pages_, mip_first, mip_count);
+              }
             }
-            if (mip_length) {
-              const auto [mip_first, mip_count] = GetPhysicalPageRange(mip_start, mip_length);
-              AtomicSetPageRangeBits(cached_only_pages_, mip_first, mip_count);
+            // Watch the guest pages before reading them, so a write between the read and
+            // the next frame invalidates this entry.
+            if (watch_range_) {
+              if (base_length) {
+                watch_range_(address, base_length);
+              }
+              if (mip_length) {
+                watch_range_(mip_start, mip_length);
+              }
+            } else {
+              if (base_length) {
+                memory_.EnablePhysicalMemoryAccessCallbacks(address, base_length, true, false);
+              }
+              if (mip_length) {
+                memory_.EnablePhysicalMemoryAccessCallbacks(mip_start, mip_length, true, false);
+              }
             }
-          }
-          // Watch the guest pages before reading them, so a write between the read and
-          // the next frame invalidates this entry.
-          if (watch_range_) {
-            if (base_length) {
-              watch_range_(address, base_length);
-            }
-            if (mip_length) {
-              watch_range_(mip_start, mip_length);
-            }
-          } else {
-            if (base_length) {
-              memory_.EnablePhysicalMemoryAccessCallbacks(address, base_length, true, false);
-            }
-            if (mip_length) {
-              memory_.EnablePhysicalMemoryAccessCallbacks(mip_start, mip_length, true, false);
-            }
-          }
-        },
-        failed);
-    if (failed) {
-      return false;
+          },
+          failed);
+      if (failed) {
+        return false;
+      }
     }
   }
 

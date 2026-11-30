@@ -2378,6 +2378,42 @@ TEST_CASE("Native memexport merge keeps bytes the guest CPU wrote", "[gpu][nativ
   CHECK(runs.empty());
 }
 
+TEST_CASE("Native retired eviction batches the least recently used entries", "[gpu][native]") {
+  struct Entry {
+    uint64_t last_use_submission = 0;
+  };
+  std::unordered_map<int, Entry> entries;
+  entries.emplace(1, Entry{90});
+  entries.emplace(2, Entry{10});
+  entries.emplace(3, Entry{99});
+  entries.emplace(4, Entry{20});
+  entries.emplace(5, Entry{5});
+  entries.emplace(6, Entry{100});  // Not retired yet.
+  const auto all = [](int, const Entry&) { return true; };
+
+  std::vector<int> victims;
+  native::SelectRetiredEvictions(entries, 100, all, 3, victims);
+  // Least recently used first, and nothing from a protected submission.
+  CHECK(victims == std::vector<int>{5, 2, 4});
+
+  native::SelectRetiredEvictions(
+      entries, 100, [](int key, const Entry&) { return key != 2; }, 10, victims);
+  CHECK(victims == std::vector<int>{5, 4, 1, 3});
+
+  native::SelectRetiredEvictions(entries, 100, all, 0, victims);
+  CHECK(victims.empty());
+
+  // The batch's first choice is the same victim the single-entry scan picks.
+  const auto single = native::SelectRetiredEviction(entries, 100, all);
+  REQUIRE(single);
+  CHECK(*single == 5);
+
+  // Equal last uses keep the map's order, like the single-entry scan's first minimum.
+  const std::map<int, Entry> tied{{1, {7}}, {2, {7}}, {3, {7}}};
+  native::SelectRetiredEvictions(tied, 8, all, 2, victims);
+  CHECK(victims == std::vector<int>{1, 2});
+}
+
 TEST_CASE("Native index cache recycles the chunk with the least live data", "[gpu][native]") {
   using native::IndexChunkUse;
   // Chunk 1 holds one hot 64 KiB buffer in 4 MiB of dead space: it is drained, not the
