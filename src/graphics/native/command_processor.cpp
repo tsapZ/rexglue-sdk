@@ -1072,8 +1072,9 @@ bool NativeCommandProcessor::EnsureSharedVertexRange(uint32_t address, uint32_t 
         WatchPhysicalRange(chunk_addr, chunk_size);
         std::memcpy(dst, bytes.data(), chunk_size);
         // A refill that needs memexport output restored stays in order with the restore.
-        const bool hoist_safe = !OverlapsCurrentRunVertexReads(chunk_addr, chunk_size) &&
-                                !memexport_gpu_newer_.Overlaps(chunk_addr, chunk_size);
+        const bool memexport_newer = memexport_gpu_newer_.Overlaps(chunk_addr, chunk_size);
+        const bool hoist_safe =
+            !OverlapsCurrentRunVertexReads(chunk_addr, chunk_size) && !memexport_newer;
         if (!hoist_safe) {
           ++stat_hoist_blocked_;
         }
@@ -1081,6 +1082,9 @@ bool NativeCommandProcessor::EnsureSharedVertexRange(uint32_t address, uint32_t 
             QueuedBufferUpload{src_buffer, src_offset, chunk_addr, chunk_size, hoist_safe});
         if (!hoist_safe) {
           ClearCurrentRunVertexReadPages();
+        }
+        if (!memexport_newer) {
+          return true;
         }
         // Guest RAM is older than the GPU's memexport output in these bytes: put the output
         // back over the refill from the slot that holds it.
