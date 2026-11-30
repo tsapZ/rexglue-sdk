@@ -116,6 +116,14 @@ REXCVAR_DECLARE(bool, d3d12_readback_resolve);
 #endif  // REX_HAS_D3D12
 
 namespace rex::graphics {
+
+// Hard limit of the draw resolution scale, originating from the half-pixel offset filling hack in
+// the resolve shaders only filling up to 3 pixels, due to the bit counts used for passing the
+// scale to shaders, and because the full 490 MB EDRAM buffer is within the minimum Direct3D 12
+// requirement of 128 * 2^20 texels in a single buffer binding (counted as R32 for a byte address
+// buffer).
+inline constexpr uint32_t kMaxDrawResolutionScaleAlongAxis = 7;
+
 // resolution_scale / draw_resolution_scale_{x,y}, clamped to the supported maximum. Returns
 // whether the actual scale is not smaller than the requested one.
 bool GetConfigDrawResolutionScale(uint32_t& x_out, uint32_t& y_out);

@@ -10,7 +10,6 @@
  */
 
 #include <rex/graphics/flags.h>
-#include <rex/graphics/pipeline/texture/cache.h>
 #include <rex/logging.h>
 #include <rex/ui/renderdoc_api.h>
 
@@ -121,8 +120,8 @@ bool GetConfigDrawResolutionScale(uint32_t& x_out, uint32_t& y_out) {
   uint32_t config_y = use_shared_scale && !rex::cvar::HasNonDefaultValue("draw_resolution_scale_y")
                           ? shared_scale
                           : uint32_t(std::max(INT32_C(1), REXCVAR_GET(draw_resolution_scale_y)));
-  uint32_t clamped_x = std::min(TextureCache::kMaxDrawResolutionScaleAlongAxis, config_x);
-  uint32_t clamped_y = std::min(TextureCache::kMaxDrawResolutionScaleAlongAxis, config_y);
+  uint32_t clamped_x = std::min(kMaxDrawResolutionScaleAlongAxis, config_x);
+  uint32_t clamped_y = std::min(kMaxDrawResolutionScaleAlongAxis, config_y);
   x_out = clamped_x;
   y_out = clamped_y;
   return clamped_x == config_x && clamped_y == config_y;
