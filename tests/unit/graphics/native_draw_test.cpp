@@ -2147,6 +2147,26 @@ TEST_CASE("Native duplicate resolve elision", "[gpu][native]") {
   CHECK_FALSE(recent.IsDuplicate(into_source));
 }
 
+TEST_CASE("Native memexport tracker tracks only bytes with a shadow", "[gpu][native]") {
+  native::MemexportTracker tracker;
+  // The range runs past guest memory: 0x10 of its 0x40 bytes could be read.
+  const std::vector<uint8_t> guest(0x10, 0xAB);
+  tracker.Add(0x1000, 0x40, {1, 0, 0}, guest);
+  CHECK(tracker.Overlaps(0x100F, 1));
+  CHECK_FALSE(tracker.Overlaps(0x1010, 0x30));
+  size_t seen = 0;
+  tracker.ForEachOverlap(0x1000, 0x40, [&](const native::MemexportTracker::Segment& s) {
+    CHECK(s.length == 0x10);
+    CHECK(s.shadow[0x0F] == 0xAB);
+    ++seen;
+  });
+  CHECK(seen == 1);
+  // Nothing readable: nothing tracked.
+  tracker.clear();
+  tracker.Add(0x2000, 0x40, {1, 0, 0}, {});
+  CHECK(tracker.empty());
+}
+
 TEST_CASE("Native memexport tracker keeps the newest source per byte", "[gpu][native]") {
   using Tracker = native::MemexportTracker;
   Tracker tracker;

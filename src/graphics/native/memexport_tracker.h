@@ -42,16 +42,16 @@ class MemexportTracker {
   void clear() { segments_.clear(); }
 
   // The newest output for [start, start + length) is now `source`; `shadow` holds the guest RAM
-  // bytes of the range now (length bytes).
+  // bytes of the range now. Only bytes with a shadow are tracked: a shorter shadow (the range runs
+  // past guest memory) shortens the segment, since a made-up shadow byte would read as a CPU write.
   void Add(uint32_t start, uint32_t length, Source source, std::span<const uint8_t> shadow) {
+    length = uint32_t(std::min<size_t>(length, shadow.size()));
     if (!length) {
       return;
     }
     Erase(start, length);
     Value value{uint64_t(start) + length, source,
-                std::vector<uint8_t>(shadow.begin(), shadow.begin() + std::min<size_t>(
-                                                                          shadow.size(), length))};
-    value.shadow.resize(length);
+                std::vector<uint8_t>(shadow.begin(), shadow.begin() + length)};
     segments_.emplace(start, std::move(value));
   }
 
