@@ -72,13 +72,6 @@ class NativeIndexCache {
   void Invalidate(uint32_t start, uint32_t length);
   void InvalidateAll();
   void ClearRecentInvalidations();
-  uint64_t ProtectedPagesWord(uint32_t block) const {
-    return block < cached_pages_.size()
-               ? std::atomic_ref<uint64_t>(const_cast<uint64_t&>(cached_pages_[block]))
-                     .load(std::memory_order_relaxed)
-               : 0;
-  }
-  std::pair<uint32_t, uint32_t> WidenInvalidation(uint32_t start, uint32_t length);
 
   static constexpr uint32_t kMinCachedIndices = 64;
 

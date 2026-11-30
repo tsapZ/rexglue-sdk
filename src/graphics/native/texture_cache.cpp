@@ -111,17 +111,6 @@ void NativeTextureCache::MarkCachedPages(uint32_t start, uint32_t length) {
   AtomicSetPageRangeBits(resolved_pages_, first_page, page_count);
 }
 
-std::pair<uint32_t, uint32_t> NativeTextureCache::WidenInvalidation(uint32_t start,
-                                                                    uint32_t length) {
-  if (cached_only_pages_.empty() && resolved_pages_.empty()) {
-    return {start, 0};
-  }
-  const uint32_t max_blocks =
-      uint32_t(std::max(cached_only_pages_.size(), resolved_pages_.size()));
-  return WidenInvalidationPageRangeWithMask(
-      [this](uint32_t b) { return ProtectedPagesWord(b); }, max_blocks, start, length);
-}
-
 bool NativeTextureCache::InitializeNullTextures() {
   const auto& vk = device_.functions();
   const VkDevice device = device_.device();

@@ -90,15 +90,6 @@ void NativeIndexCache::ClearRecentInvalidations() {
   std::fill(recent_invalidated_pages_.begin(), recent_invalidated_pages_.end(), 0);
 }
 
-std::pair<uint32_t, uint32_t> NativeIndexCache::WidenInvalidation(uint32_t start, uint32_t length) {
-  if (cached_pages_.empty()) {
-    return {start, 0};
-  }
-  return WidenInvalidationPageRangeWithMask(
-      [this](uint32_t b) { return ProtectedPagesWord(b); }, uint32_t(cached_pages_.size()), start,
-      length);
-}
-
 void NativeIndexCache::RebuildCachedPages() {
   if (cached_pages_.empty()) {
     return;

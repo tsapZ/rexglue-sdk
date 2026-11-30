@@ -113,22 +113,6 @@ class NativeTextureCache {
                      .load(std::memory_order_acquire)
                : 0;
   }
-  // Lock-free atomic read of a 256 KiB block's protected-page mask (textures | resolves).
-  uint64_t ProtectedPagesWord(uint32_t block) const {
-    uint64_t word = 0;
-    if (block < cached_only_pages_.size()) {
-      word |= std::atomic_ref<uint64_t>(const_cast<uint64_t&>(cached_only_pages_[block]))
-                  .load(std::memory_order_relaxed);
-    }
-    if (block < resolved_pages_.size()) {
-      word |=
-          std::atomic_ref<uint64_t>(const_cast<uint64_t&>(resolved_pages_[block])).load(std::memory_order_relaxed);
-    }
-    return word;
-  }
-  // Called from guest threads: widens [start, start + length) to the cached
-  // pages it touches, or returns a zero length when it touches none.
-  std::pair<uint32_t, uint32_t> WidenInvalidation(uint32_t start, uint32_t length);
 
   std::unordered_map<uint32_t, CachedResolve>& resolved_images() { return resolved_images_; }
   // Physical front buffer address of the last presented resolve. Kept across
@@ -246,7 +230,7 @@ class NativeTextureCache {
   std::unordered_map<ResolvedCubeKey, CachedTextureEntry, ResolvedCubeKeyHash> resolved_cubes_;
   std::unordered_map<ResolvedCropKey, CachedTextureEntry, ResolvedCropKeyHash> resolved_crops_;
   std::array<std::vector<const GuestTextureKey*>, kBucketCount> texture_buckets_;
-  // Fixed-size bitsets read atomically from guest threads by ProtectedPagesWord.
+  // Fixed-size bitsets; resolved_pages_ is read atomically from guest threads (ResolvedPagesWord).
   std::vector<uint64_t> cached_only_pages_;
   std::vector<uint64_t> resolved_pages_;
   std::vector<uint64_t> scratch_resolved_pages_;
