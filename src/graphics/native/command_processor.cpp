@@ -3390,7 +3390,10 @@ bool NativeCommandProcessor::ReadBackResolvedRange(uint32_t address, uint32_t le
   if (!CaptureResolveImage(*best->image, src_offset, src_extent, sx, sy, pixels)) {
     return false;
   }
-  std::vector<uint8_t> tiled(entry_end - best_base);
+  // Only the last rectangle comes from the GPU; the rest of the range (earlier resolves into the
+  // same surface, padding inside the tiles) keeps its guest bytes.
+  const uint8_t* guest = memory_->TranslatePhysical(best_base);
+  std::vector<uint8_t> tiled(guest, guest + (entry_end - best_base));
   if (!StoreTiledResolveRgba8(tiled, best->copy_dest_pitch, best->last_rect, best->endian,
                               pixels)) {
     return false;
