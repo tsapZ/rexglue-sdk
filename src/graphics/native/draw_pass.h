@@ -171,6 +171,8 @@ struct DrawInput {
     system = {};
     float_constants[0].clear();
     float_constants[1].clear();
+    bool_loop.fill(0);
+    fetch.fill(0);
     viewport = {};
     scissor = {};
     primitive_restart = false;
