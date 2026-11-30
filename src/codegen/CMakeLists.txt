@@ -81,13 +81,35 @@ add_custom_command(
 
 add_custom_target(embed_templates DEPENDS ${EMBEDDED_HEADERS})
 
+# The generator's own sources, hashed into the module fingerprint (project_recompiler.cpp): a codegen fix makes every
+# module anew, not only a template change or a new version number. The header is rewritten only when the hash changes.
+file(GLOB_RECURSE CODEGEN_HEADER_FILES CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/*.h" "${REXGLUE_ROOT}/include/rex/codegen/*.h")
+set(CODEGEN_HASHED_FILES ${CODEGEN_HEADER_FILES})
+foreach(source IN LISTS CODEGEN_CORE_SOURCES CODEGEN_PPC_SOURCES CODEGEN_BUILDER_SOURCES)
+    list(APPEND CODEGEN_HASHED_FILES "${CMAKE_CURRENT_SOURCE_DIR}/${source}")
+endforeach()
+set(CODEGEN_SOURCES_HASH_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/codegen_sources_hash.h")
+add_custom_command(
+    OUTPUT ${CODEGEN_SOURCES_HASH_HEADER}
+    COMMAND ${CMAKE_COMMAND}
+        "-DSOURCES=${CODEGEN_HASHED_FILES}"
+        -DROOT=${REXGLUE_ROOT}
+        -DOUTPUT=${CODEGEN_SOURCES_HASH_HEADER}
+        -P ${REXGLUE_ROOT}/cmake/hash_codegen_sources.cmake
+    DEPENDS ${CODEGEN_HASHED_FILES} ${REXGLUE_ROOT}/cmake/hash_codegen_sources.cmake
+    COMMENT "Hashing the code generator's sources"
+    VERBATIM
+)
+add_custom_target(hash_codegen_sources DEPENDS ${CODEGEN_SOURCES_HASH_HEADER})
+
 add_library(rexcodegen STATIC
     ${CODEGEN_CORE_SOURCES}
     ${CODEGEN_PPC_SOURCES}
     ${CODEGEN_BUILDER_SOURCES}
 )
 add_library(rex::codegen ALIAS rexcodegen)
-add_dependencies(rexcodegen embed_templates)
+add_dependencies(rexcodegen embed_templates hash_codegen_sources)
 
 rex_target_pch(rexcodegen <rex/codegen/function_types.h>)
 
@@ -102,6 +124,7 @@ target_include_directories(rexcodegen
         ${CMAKE_CURRENT_SOURCE_DIR}
         ${CMAKE_CURRENT_SOURCE_DIR}/builders
         ${CMAKE_CURRENT_BINARY_DIR}/generated/templates
+        ${CMAKE_CURRENT_BINARY_DIR}/generated
 )
 
 target_link_libraries(rexcodegen

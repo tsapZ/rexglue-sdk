@@ -32,6 +32,8 @@
 #include <rex/kernel/init.h>
 #include <rex/logging.h>
 #include <rex/runtime.h>
+
+#include "codegen_sources_hash.h"  // build time: cmake/hash_codegen_sources.cmake
 #include <rex/system/user_module.h>
 #include <rex/system/xex_module.h>
 
@@ -81,6 +83,9 @@ std::string FingerprintModule(const RecompilerConfig& cfg,
                               std::string_view sdkVersion) {
   std::vector<std::string> flags{
       fmt::format("templates={}", EmbeddedTemplatesHash()),
+      // The generator's own code: a fix in how an instruction is generated must make the module anew (the version
+      // number alone stays the same across such fixes).
+      fmt::format("codegen_sources={}", kCodegenSourcesHash),
       fmt::format("generate_exception_handlers={}", cfg.generateExceptionHandlers),
       fmt::format("max_jump_extension={}", cfg.maxJumpExtension),
       fmt::format("data_region_threshold={}", cfg.dataRegionThreshold),
