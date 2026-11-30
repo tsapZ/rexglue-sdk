@@ -332,7 +332,7 @@ bool NativeCommandProcessor::SetupContext() {
   output_gamma_ = std::make_unique<OutputGamma>(*vulkan_device_);
   depth_resolve_ = std::make_unique<DepthResolve>(*vulkan_device_);
   color_resolve_ = std::make_unique<ColorResolve>(*vulkan_device_);
-  edram_transfer_ = std::make_unique<EdramTransfer>(*vulkan_device_);
+  edram_transfer_ = std::make_unique<EdramTransfer>(*vulkan_device_, vma_allocator_);
   if (!output_gamma_->Initialize() || !depth_resolve_->Initialize() ||
       !color_resolve_->Initialize() || !edram_transfer_->Initialize() ||
       vk.vkCreatePipelineCache(device, &pipeline_cache, nullptr, &pipeline_cache_) != VK_SUCCESS) {
@@ -530,7 +530,8 @@ void NativeCommandProcessor::LogFrameStats(const FrameStats& stats, uint64_t fra
       "fence_blocks={} fence_wait_ms={} record_ms={} resolve_captures={} "
       "draw_ms={} swap_ms={} watch_faults={} watch_fault_pages={} watch_arms={} "
       "watch_arm_pages={} pipelines_new={} pipeline_ms={} pipeline_max_ms={} "
-      "pipeline_jobs_ms={} draws_dropped={}",
+      "pipeline_jobs_ms={} draws_dropped={} transfer_draws={} depth_keep_copies={} "
+      "depth_keep_ksamples={}",
       frame, stats.render_passes, stats.recorded_draws, stats.inline_resolves,
       stats.separate_resolves, stats.compute_color_resolves, stats.depth_resolves,
       stats.dont_care_color, stats.dont_care_depth, stats.load_clear_folded, stats.hoist_blocked,
@@ -538,7 +539,10 @@ void NativeCommandProcessor::LogFrameStats(const FrameStats& stats, uint64_t fra
       stats.record_us / 1000, stats.resolve_captures,
       stats.draw_us / 1000, stats.swap_us / 1000, stats.watch_faults, stats.watch_fault_pages,
       stats.watch_arms, stats.watch_arm_pages, stats.pipelines_created, stats.pipeline_us / 1000,
-      stats.pipeline_max_us / 1000, stats.pipeline_job_us / 1000, stats.draws_dropped);
+      stats.pipeline_max_us / 1000, stats.pipeline_job_us / 1000, stats.draws_dropped,
+      edram_transfer_ ? edram_transfer_->stats().draws : 0,
+      edram_transfer_ ? edram_transfer_->stats().depth_before_copies : 0,
+      edram_transfer_ ? edram_transfer_->stats().depth_before_samples / 1000 : 0);
 }
 
 void NativeCommandProcessor::DestroyCachedPipelines() {

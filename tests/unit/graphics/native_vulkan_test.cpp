@@ -929,15 +929,17 @@ std::optional<TransferTarget> MakeTarget(uint32_t format, uint32_t msaa_log2,
 
 uint32_t TexelBytes(uint32_t format) { return native::IsEdramTransferFormat64bpp(format) ? 8 : 4; }
 
-// Uploads `bytes` (tightly packed texels) into a 1x color target.
-void Upload(Commands& commands, TransferTarget& target, const std::vector<uint8_t>& bytes) {
+// Uploads `bytes` (tightly packed texels) into a 1x color target, or into the depth (as float) or
+// stencil of a 1x depth target.
+void Upload(Commands& commands, TransferTarget& target, const std::vector<uint8_t>& bytes,
+            VkImageAspectFlagBits aspect = VK_IMAGE_ASPECT_COLOR_BIT) {
   HostBuffer staging(bytes.size());
   std::memcpy(staging.mapped, bytes.data(), bytes.size());
   VkCommandBuffer cb = commands.Begin();
   target.image->Transition(cb, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
   VkBufferImageCopy copy{};
-  copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+  copy.imageSubresource = {VkImageAspectFlags(aspect), 0, 0, 1};
   copy.imageExtent = {target.extent.width, target.extent.height, 1};
   Context().device().functions().vkCmdCopyBufferToImage(
       cb, staging.buffer, target.image->image(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
@@ -1007,7 +1009,7 @@ TEST_CASE("Native EDRAM transfers keep guest words through every format and samp
           "[gpu][native][vulkan]") {
   REQUIRE_VULKAN();
   for (const bool stencil_bits : {false, true}) {
-    native::EdramTransfer transfer(Context().device());
+    native::EdramTransfer transfer(Context().device(), Context().allocator);
     REQUIRE(transfer.Initialize());
     if (stencil_bits) {
       transfer.DisableStencilExport();
@@ -1072,10 +1074,95 @@ TEST_CASE("Native EDRAM transfers keep guest words through every format and samp
   }
 }
 
+TEST_CASE("Native EDRAM transfers keep host depth exactly between sample counts",
+          "[gpu][native][vulkan]") {
+  REQUIRE_VULKAN();
+  native::EdramTransfer transfer(Context().device(), Context().allocator);
+  REQUIRE(transfer.Initialize());
+  Commands commands;
+  for (const uint32_t format : {native::kEdramTransferD24S8, native::kEdramTransferD24FS8}) {
+    for (uint32_t msaa = 1; msaa < 3; ++msaa) {
+      if (!transfer.SupportsDestinationSamples(VkSampleCountFlagBits(1u << msaa))) {
+        continue;
+      }
+      auto src = MakeTarget(format, 0, 2);
+      auto mid = MakeTarget(format, msaa, 2);
+      auto back = MakeTarget(format, 0, 2);
+      if (!src || !mid || !back) {
+        continue;
+      }
+      // Host depths that 24 bits cannot hold, different in every pixel; stencil from the index.
+      const size_t pixels = size_t(src->extent.width) * src->extent.height;
+      std::vector<uint8_t> depth(pixels * 4), stencil(pixels);
+      for (size_t i = 0; i < pixels; ++i) {
+        const float value = 0.25f + float(i) * (0.5f / float(pixels)) + 1.0e-7f * float(i % 7);
+        std::memcpy(&depth[i * 4], &value, 4);
+        stencil[i] = uint8_t(i * 37);
+      }
+      Upload(commands, *src, depth, VK_IMAGE_ASPECT_DEPTH_BIT);
+      Upload(commands, *src, stencil, VK_IMAGE_ASPECT_STENCIL_BIT);
+      REQUIRE(Transfer(commands, transfer, *src, *mid));
+      REQUIRE(Transfer(commands, transfer, *mid, *back));
+      const auto depth_back = Read(commands, *back, VK_IMAGE_ASPECT_DEPTH_BIT);
+      const auto stencil_back = Read(commands, *back, VK_IMAGE_ASPECT_STENCIL_BIT);
+      INFO("format " << format << " via " << (1u << msaa) << "x");
+      size_t depth_mismatches = 0, stencil_mismatches = 0, first = pixels;
+      for (size_t i = 0; i < pixels; ++i) {
+        const bool bad = std::memcmp(&depth[i * 4], &depth_back[i * 4], 4) != 0;
+        depth_mismatches += bad;
+        stencil_mismatches += stencil[i] != stencil_back[i];
+        if (bad && first == pixels) {
+          first = i;
+        }
+      }
+      INFO("first depth mismatch at pixel " << first << " of " << pixels << " (width "
+                                            << src->extent.width << ")");
+      CHECK(depth_mismatches == 0);
+      CHECK(stencil_mismatches == 0);
+    }
+  }
+}
+
+TEST_CASE("Native EDRAM transfers keep host depth through a round trip in another format",
+          "[gpu][native][vulkan]") {
+  REQUIRE_VULKAN();
+  native::EdramTransfer transfer(Context().device(), Context().allocator);
+  REQUIRE(transfer.Initialize());
+  Commands commands;
+  for (const uint32_t format : {native::kEdramTransferD24S8, native::kEdramTransferD24FS8}) {
+    for (const uint32_t middle_format : {native::kEdramTransferRgba8, native::kEdramTransferR32f}) {
+      auto depth = MakeTarget(format, 0, 2);
+      auto middle = MakeTarget(middle_format, 0, 4);
+      REQUIRE(depth);
+      REQUIRE(middle);
+      // Host depths that 24 bits cannot hold, different in every pixel.
+      const size_t pixels = size_t(depth->extent.width) * depth->extent.height;
+      std::vector<uint8_t> values(pixels * 4), stencil(pixels);
+      for (size_t i = 0; i < pixels; ++i) {
+        const float value = 0.25f + float(i) * (0.5f / float(pixels)) + 1.0e-7f * float(i % 7);
+        std::memcpy(&values[i * 4], &value, 4);
+        stencil[i] = uint8_t(i * 37);
+      }
+      Upload(commands, *depth, values, VK_IMAGE_ASPECT_DEPTH_BIT);
+      Upload(commands, *depth, stencil, VK_IMAGE_ASPECT_STENCIL_BIT);
+      // The tiles go to a color target that draws nothing there, then back.
+      REQUIRE(Transfer(commands, transfer, *depth, *middle));
+      REQUIRE(Transfer(commands, transfer, *middle, *depth));
+      const auto back = Read(commands, *depth, VK_IMAGE_ASPECT_DEPTH_BIT);
+      size_t mismatches = 0;
+      for (size_t i = 0; i < pixels; ++i) {
+        mismatches += std::memcmp(&values[i * 4], &back[i * 4], 4) != 0;
+      }
+      INFO("format " << format << " via " << middle_format);
+      CHECK(mismatches == 0);
+    }
+  }
+}
+
 TEST_CASE("Native EDRAM transfers reinterpret guest bits across formats",
           "[gpu][native][vulkan]") {
   REQUIRE_VULKAN();
-  native::EdramTransfer transfer(Context().device());
+  native::EdramTransfer transfer(Context().device(), Context().allocator);
   REQUIRE(transfer.Initialize());
   Commands commands;
   auto src = MakeTarget(native::kEdramTransferRgba8, 0, 2);

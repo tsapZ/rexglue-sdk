@@ -1,5 +1,6 @@
 #include "edram_transfer.h"
 
+#include <algorithm>
 #include <vector>
 
 #include <rex/ui/vulkan/util.h>
@@ -18,6 +19,7 @@ struct TransferConstants {
   uint32_t formats;
   uint32_t stencil_mask;
   uint32_t tile_mask;
+  uint32_t flags;
 };
 
 struct ShaderCode {
@@ -48,6 +50,7 @@ const std::array<ShaderCode, 32> kFragmentCode{
 EdramTransfer::~EdramTransfer() {
   const auto& vk = device_.functions();
   const VkDevice device = device_.device();
+  depth_before_.clear();
   for (const auto& [key, pipeline] : pipelines_) {
     vk.vkDestroyPipeline(device, pipeline, nullptr);
   }
@@ -68,9 +71,12 @@ bool EdramTransfer::Initialize() {
   stencil_export_ = device_.extensions().ext_EXT_shader_stencil_export;
   constexpr VkDescriptorType sampled = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
   constexpr auto fragment = VK_SHADER_STAGE_FRAGMENT_BIT;
-  // Binding 0: source color or depth; binding 1: source stencil.
-  constexpr std::array<VkDescriptorSetLayoutBinding, 2> bindings{
-      {{0, sampled, 1, fragment, nullptr}, {1, sampled, 1, fragment, nullptr}}};
+  // Binding 0: source color or depth; binding 1: source stencil; binding 2: a depth
+  // destination's depth from before the transfer.
+  constexpr std::array<VkDescriptorSetLayoutBinding, 3> bindings{
+      {{0, sampled, 1, fragment, nullptr},
+       {1, sampled, 1, fragment, nullptr},
+       {2, sampled, 1, fragment, nullptr}}};
   VkDescriptorSetLayoutCreateInfo layout{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
   layout.bindingCount = uint32_t(bindings.size());
   layout.pBindings = bindings.data();
@@ -97,10 +103,27 @@ bool EdramTransfer::Initialize() {
   if (vertex_module_ == VK_NULL_HANDLE) {
     return false;
   }
-  constexpr std::array<VkDescriptorPoolSize, 1> sizes{{{sampled, 2}}};
+  constexpr std::array<VkDescriptorPoolSize, 1> sizes{{{sampled, 3}}};
   descriptors_ = std::make_unique<ui::vulkan::SingleLayoutDescriptorSetPool>(
       &device_, 64, uint32_t(sizes.size()), sizes.data(), set_layout_);
   return true;
+}
+
+ColorImage* EdramTransfer::GetDepthBefore(const ColorImage& destination) {
+  const VkExtent2D extent = destination.extent();
+  const auto key =
+      std::make_tuple(destination.format(), destination.samples(), extent.width, extent.height);
+  auto& image = depth_before_[key];
+  if (!image) {
+    image = std::make_unique<ColorImage>(device_, allocator_);
+    if (!image->Initialize(extent, destination.format(), destination.samples(),
+                           VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 1, false)) {
+      image.reset();
+      depth_before_.erase(key);
+      return nullptr;
+    }
+  }
+  return image.get();
 }
 
 VkShaderModule EdramTransfer::GetFragmentModule(bool source_depth, bool source_ms, bool dest_ms,
@@ -237,25 +260,77 @@ bool EdramTransfer::Record(VkCommandBuffer commands, size_t descriptor, const Dr
           : VK_NULL_HANDLE;
   const VkImageView source_view = draw.source->GetPlainView();
   const VkImageView source_stencil = source_depth ? draw.source->GetStencilView() : VK_NULL_HANDLE;
+  ColorImage* depth_before = dest_depth ? GetDepthBefore(*draw.destination) : nullptr;
+  const VkImageView depth_before_view = depth_before ? depth_before->GetPlainView() : VK_NULL_HANDLE;
   if (pipeline == VK_NULL_HANDLE || (dest_depth && !stencil_export_ && !stencil_bit_pipeline) ||
-      source_view == VK_NULL_HANDLE || (source_depth && source_stencil == VK_NULL_HANDLE)) {
+      source_view == VK_NULL_HANDLE || (source_depth && source_stencil == VK_NULL_HANDLE) ||
+      (dest_depth && depth_before_view == VK_NULL_HANDLE)) {
     return false;
   }
 
   const VkDescriptorSet set = descriptors_->Get(descriptor);
-  const std::array<VkDescriptorImageInfo, 2> images{{
+  const std::array<VkDescriptorImageInfo, 3> images{{
       {sampler_, source_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
       {sampler_, source_stencil, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+      {sampler_, depth_before_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
   }};
-  const std::array<VkWriteDescriptorSet, 2> writes{{
-      {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 0, 0, 1,
-       VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &images[0], nullptr, nullptr},
-      {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 1, 0, 1,
-       VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &images[1], nullptr, nullptr},
-  }};
-  vk.vkUpdateDescriptorSets(device_.device(), source_depth ? 2 : 1, writes.data(), 0, nullptr);
+  std::array<VkWriteDescriptorSet, 3> writes{};
+  uint32_t write_count = 0;
+  for (uint32_t binding = 0; binding < 3; ++binding) {
+    if ((binding == 1 && !source_depth) || (binding == 2 && !dest_depth)) {
+      continue;
+    }
+    writes[write_count++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, binding, 0, 1,
+                             VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &images[binding], nullptr,
+                             nullptr};
+  }
+  vk.vkUpdateDescriptorSets(device_.device(), write_count, writes.data(), 0, nullptr);
 
   const bool dest_initialized = draw.destination->initialized();
+  // Keep the destination's depth from before the transfer, over the rectangles the transfer
+  // writes, for the shader to compare with.
+  uint32_t flags = 0;
+  if (depth_before) {
+    if (dest_initialized) {
+      VkRect2D bounds = draw.rectangles.front();
+      for (const VkRect2D& rect : draw.rectangles) {
+        const int32_t x0 = std::min(bounds.offset.x, rect.offset.x);
+        const int32_t y0 = std::min(bounds.offset.y, rect.offset.y);
+        const int32_t x1 = std::max(bounds.offset.x + int32_t(bounds.extent.width),
+                                    rect.offset.x + int32_t(rect.extent.width));
+        const int32_t y1 = std::max(bounds.offset.y + int32_t(bounds.extent.height),
+                                    rect.offset.y + int32_t(rect.extent.height));
+        bounds = {{x0, y0}, {uint32_t(x1 - x0), uint32_t(y1 - y0)}};
+      }
+      const VkExtent2D dest_extent = draw.destination->extent();
+      const uint32_t x = uint32_t(std::clamp(bounds.offset.x, 0, int32_t(dest_extent.width)));
+      const uint32_t y = uint32_t(std::clamp(bounds.offset.y, 0, int32_t(dest_extent.height)));
+      const uint32_t w =
+          std::min(uint32_t(std::max(bounds.offset.x + int32_t(bounds.extent.width), 0)),
+                   dest_extent.width) - x;
+      const uint32_t h =
+          std::min(uint32_t(std::max(bounds.offset.y + int32_t(bounds.extent.height), 0)),
+                   dest_extent.height) - y;
+      if (w && h) {
+        draw.destination->Transition(commands, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                     VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        depth_before->Transition(commands, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                 VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+        VkImageCopy copy{};
+        copy.srcSubresource = copy.dstSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
+        copy.srcOffset = copy.dstOffset = {int32_t(x), int32_t(y), 0};
+        copy.extent = {w, h, 1};
+        vk.vkCmdCopyImage(commands, draw.destination->image(),
+                          VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, depth_before->image(),
+                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+        flags |= 1u;
+        ++stats_.depth_before_copies;
+        stats_.depth_before_samples += uint64_t(w) * h * uint32_t(draw.destination->samples());
+      }
+    }
+    depth_before->Transition(commands, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+  }
   draw.source->Transition(commands, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                           VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
   if (dest_depth) {
@@ -301,6 +376,8 @@ bool EdramTransfer::Record(VkCommandBuffer commands, size_t descriptor, const Dr
   constants.address = draw.address;
   constants.formats = draw.formats;
   constants.tile_mask = draw.tile_mask;
+  constants.flags = flags;
+  ++stats_.draws;
   const auto draw_rectangles = [&](uint32_t stencil_mask) {
     constants.stencil_mask = stencil_mask;
     for (const VkRect2D& rect : draw.rectangles) {

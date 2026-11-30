@@ -17,7 +17,8 @@ namespace rex::graphics::native {
 // bits of the source (same-format, same-layout copies are plain image copies instead).
 class EdramTransfer {
  public:
-  explicit EdramTransfer(const ui::vulkan::VulkanDevice& device) : device_(device) {}
+  EdramTransfer(const ui::vulkan::VulkanDevice& device, VmaAllocator allocator)
+      : device_(device), allocator_(allocator) {}
   ~EdramTransfer();
   EdramTransfer(const EdramTransfer&) = delete;
   EdramTransfer& operator=(const EdramTransfer&) = delete;
@@ -48,13 +49,24 @@ class EdramTransfer {
   // rectangles into the destination (cleared first if it holds nothing yet).
   bool Record(VkCommandBuffer commands, size_t descriptor, const Draw& draw);
 
+  // Totals since start, for the stats line.
+  struct Stats {
+    uint64_t draws = 0;
+    uint64_t depth_before_copies = 0;
+    uint64_t depth_before_samples = 0;
+  };
+  const Stats& stats() const { return stats_; }
+
  private:
   enum class Output : uint32_t { kColor, kDepth, kDepthStencil, kStencilBit };
   VkShaderModule GetFragmentModule(bool source_depth, bool source_ms, bool dest_ms, Output output);
   VkPipeline GetPipeline(bool source_depth, bool source_ms, Output output, VkFormat dest_format,
                          VkSampleCountFlagBits dest_samples);
+  // A scratch depth image like `destination`, holding its depth from before a transfer.
+  ColorImage* GetDepthBefore(const ColorImage& destination);
 
   const ui::vulkan::VulkanDevice& device_;
+  VmaAllocator allocator_;
   bool sample_rate_shading_ = false;
   bool stencil_export_ = false;
   VkDescriptorSetLayout set_layout_ = VK_NULL_HANDLE;
@@ -65,6 +77,10 @@ class EdramTransfer {
   // Indexed by (source_depth, source_ms, dest_ms, output).
   std::array<VkShaderModule, 32> fragment_modules_{};
   std::map<std::tuple<bool, bool, Output, VkFormat, VkSampleCountFlagBits>, VkPipeline> pipelines_;
+  std::map<std::tuple<VkFormat, VkSampleCountFlagBits, uint32_t, uint32_t>,
+           std::unique_ptr<ColorImage>>
+      depth_before_;
+  Stats stats_;
 };
 
 }  // namespace rex::graphics::native

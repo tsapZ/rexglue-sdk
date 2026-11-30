@@ -23,6 +23,9 @@ layout(push_constant) uniform Transfer {
   uint formats;
   uint stencil_mask;  // OUT_STENCILBIT: the stencil bit of this pass.
   uint tile_mask;     // EDRAM tile count - 1.
+  // OUT_DEPTH: bit 0 set when dest_depth_before holds the destination's depth from before the
+  // transfer.
+  uint flags;
 } pc;
 
 // Format codes (GetEdramTransferFormat).
@@ -47,6 +50,15 @@ layout(set = 0, binding = 0) uniform sampler2D source_color;
 
 #ifdef OUT_COLOR
 layout(location = 0) out vec4 out_color;
+#endif
+
+#ifdef OUT_DEPTH
+// The destination's host depth before the transfer, to keep where the guest value is unchanged.
+#ifdef DST_MS
+layout(set = 0, binding = 2) uniform sampler2DMS dest_depth_before;
+#else
+layout(set = 0, binding = 2) uniform sampler2D dest_depth_before;
+#endif
 #endif
 
 uint UnormEncode(float value, float scale) { return uint(value * scale + 0.5); }
@@ -296,19 +308,32 @@ void main() {
   }
 #endif
 #ifdef OUT_DEPTH
+  float depth = DepthDecode(dst_format, word0 >> 8);
+  uint guest_depth = word0 >> 8;
 #ifdef SRC_DEPTH
   if (src_format == dst_format) {
 #ifdef SRC_MS
-    gl_FragDepth = texelFetch(source_depth, src_pixel, int(ss)).r;
+    depth = texelFetch(source_depth, src_pixel, int(ss)).r;
 #else
-    gl_FragDepth = texelFetch(source_depth, src_pixel, 0).r;
+    depth = texelFetch(source_depth, src_pixel, 0).r;
 #endif
-  } else {
-    gl_FragDepth = DepthDecode(dst_format, word0 >> 8);
+    guest_depth = DepthEncode(dst_format, depth);
   }
-#else
-  gl_FragDepth = DepthDecode(dst_format, word0 >> 8);
 #endif
+  // Host depth is more precise than the 24 guest bits. Where the guest value is the one the
+  // destination already held (for example after a round trip through a color target that did not
+  // draw there), keep the destination's own host depth so depth-equal passes still match.
+  if ((pc.flags & 1u) != 0u) {
+#ifdef DST_MS
+    const float before = texelFetch(dest_depth_before, ivec2(dp), int(ds)).r;
+#else
+    const float before = texelFetch(dest_depth_before, ivec2(dp), 0).r;
+#endif
+    if (DepthEncode(dst_format, before) == guest_depth) {
+      depth = before;
+    }
+  }
+  gl_FragDepth = depth;
 #ifdef STENCIL_EXPORT
   gl_FragStencilRefARB = int(word0 & 0xFFu);
 #endif
