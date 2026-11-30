@@ -2476,6 +2476,17 @@ void NativeCommandProcessor::QueueReplayDraw(const DrawInput& input,
   } else {
     draw.colors[rt_index] = image.get();
     draw.color_count = rt_index + 1;
+    if (input.edram_depth_clear_color) {
+      // A replayed EDRAM depth clear of a float target renders into its integer
+      // view, or into the target's own view when it was created without one.
+      const VkImageView color_view = image->GetColorAttachmentView(input.color_formats[rt_index]);
+      if (color_view == VK_NULL_HANDLE) {
+        return;
+      }
+      if (color_view != image->view()) {
+        draw.color_views[rt_index] = color_view;
+      }
+    }
   }
   const IndexBinding index_binding{true, VK_NULL_HANDLE, 0, VK_INDEX_TYPE_UINT32,
                                    uint32_t(indices.size())};
@@ -3907,11 +3918,16 @@ bool NativeCommandProcessor::RecordDraws(std::span<const FrameCommand> commands,
   std::array<VkRect2D, xenos::kMaxColorRenderTargets + 1> clear_areas{};
   uint32_t deferred_count = 0;
   bool has_uninitialized_sibling = false;
+  // A deferred color clear is recorded with the image's own view, so it cannot
+  // be folded into a pass whose attachment is a different (integer) view of the
+  // same image: the clear value is in the image's float format.
+  bool has_integer_attachment = false;
   for (uint32_t i = 0; i < draw.color_count; ++i) {
     ColorImage* image = draw.colors[i];
     if (!image) {
       continue;
     }
+    has_integer_attachment |= draw.color_views[i] != VK_NULL_HANDLE;
     const auto ext = image->extent();
     attachment_extent.width = std::min(attachment_extent.width, ext.width);
     attachment_extent.height = std::min(attachment_extent.height, ext.height);
@@ -3936,7 +3952,7 @@ bool NativeCommandProcessor::RecordDraws(std::span<const FrameCommand> commands,
     attachment_extent = draw.memexport ? VkExtent2D{1, 1} : VkExtent2D{};
   }
   const bool fold_deferred =
-      deferred_count > 0 &&
+      deferred_count > 0 && !has_integer_attachment &&
       CanFoldDeferredClears(std::span<const VkRect2D>(clear_areas.data(), deferred_count),
                             covered, attachment_extent, has_uninitialized_sibling);
   if (fold_deferred) {
@@ -3978,7 +3994,7 @@ bool NativeCommandProcessor::RecordDraws(std::span<const FrameCommand> commands,
     }
     needs_full_clear |= color.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR && !fold_deferred;
     color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-    color.imageView = image->view();
+    color.imageView = draw.color_views[i] != VK_NULL_HANDLE ? draw.color_views[i] : image->view();
     color.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     VkPipelineStageFlags src_s = 0;
     constexpr VkPipelineStageFlags kColorStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
@@ -4660,7 +4676,10 @@ size_t NativeCommandProcessor::RecordPending() {
       for (; end < pending_.size() && !draw->memexport; ++end) {
         const auto& candidate = pending_[end];
         if (const auto* next = std::get_if<QueuedDraw>(&candidate)) {
-          if (next->memexport || next->colors != draw->colors || next->depth != draw->depth) {
+          // A replayed depth clear renders through an integer view of a float target; draws with
+          // the target's own view need a pass of their own (the attachment formats differ).
+          if (next->memexport || next->colors != draw->colors || next->depth != draw->depth ||
+              next->color_views != draw->color_views) {
             break;
           }
           last_draw_end = end + 1;

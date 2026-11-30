@@ -31,10 +31,15 @@ class ColorImage {
   ColorImage& operator=(const ColorImage&) = delete;
 
   // array_layers > 1 for resolves into slices of an array destination.
+  // view_format: an additional format the image can be viewed as when it is
+  // created with VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT (and a format list where the
+  // implementation supports one), which the replayed EDRAM depth clear renders
+  // float targets through; VK_FORMAT_UNDEFINED (the default) for a single-format
+  // image.
   bool Initialize(VkExtent2D extent, VkFormat format = kFormat,
                   VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT,
-                  VkImageAspectFlags aspects = VK_IMAGE_ASPECT_COLOR_BIT,
-                  uint32_t array_layers = 1, bool allow_storage = true);
+                  VkImageAspectFlags aspects = VK_IMAGE_ASPECT_COLOR_BIT, uint32_t array_layers = 1,
+                  bool allow_storage = true, VkFormat view_format = VK_FORMAT_UNDEFINED);
   void Transition(VkCommandBuffer commands, VkImageLayout layout, VkPipelineStageFlags stage,
                   VkAccessFlags access);
   // Populates `barrier` and updates tracked layout/stage/access for batched barriers.
@@ -46,6 +51,13 @@ class ColorImage {
   VkImageAspectFlags aspects() const { return aspects_; }
   VkSampleCountFlagBits samples() const { return samples_; }
   VkFormat format() const { return format_; }
+  // The integer view format of an image created for the EDRAM depth clear, or
+  // VK_FORMAT_UNDEFINED.
+  VkFormat view_format() const { return view_format_; }
+  // The full-array view of the image. `view_format` is `format`, or `view_format()`
+  // of an image created with one. Returns VK_NULL_HANDLE for any other format an
+  // image is not compatible with; such views are not retried.
+  VkImageView GetColorAttachmentView(VkFormat view_format);
   bool storage_enabled() const { return storage_enabled_; }
   VkImage image() const { return image_; }
   VkImageView view() const { return view_; }
@@ -86,6 +98,10 @@ class ColorImage {
   VkDeviceMemory memory_ = VK_NULL_HANDLE;
   VkImageView view_ = VK_NULL_HANDLE;
   VkImageView depth_view_ = VK_NULL_HANDLE;
+  // View of a view_format_ image, for the color attachment.
+  VkImageView uint_view_ = VK_NULL_HANDLE;
+  VkFormat view_format_ = VK_FORMAT_UNDEFINED;
+  bool uint_view_supported_ = true;
   // Sampler views keyed by PackTextureComponentMapping, created on demand when
   // the image is sampled with different component swizzles.
   std::map<uint32_t, VkImageView> sampled_views_;

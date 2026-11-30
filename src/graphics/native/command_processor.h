@@ -66,6 +66,9 @@ class NativeCommandProcessor : public CommandProcessor {
   std::span<const uint8_t> ReadPhysical(uint32_t address, size_t size);
   struct QueuedDraw {
     std::array<ColorImage*, xenos::kMaxColorRenderTargets> colors{};
+    // Views the color slots render into, when not the image's own view: the
+    // integer view a replayed EDRAM depth clear writes float targets through.
+    std::array<VkImageView, xenos::kMaxColorRenderTargets> color_views{};
     ColorImage* depth = nullptr;
     uint32_t color_count = 0;
     // Index into the passes recorded with the same commands.

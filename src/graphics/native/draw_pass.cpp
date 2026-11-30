@@ -675,6 +675,7 @@ DrawPass& DrawPass::operator=(DrawPass&& other) noexcept {
   stencil_write_mask_ = other.stencil_write_mask_;
   stencil_reference_ = other.stencil_reference_;
   edram_depth_clear_color_ = other.edram_depth_clear_color_;
+  edram_clear_uint_shader_ = other.edram_clear_uint_shader_;
   edram_clear_constants_ = other.edram_clear_constants_;
   rasterizer_discard_ = other.rasterizer_discard_;
   memexport_ = other.memexport_;
@@ -787,6 +788,11 @@ bool DrawPass::Initialize(const DrawInput& input, const IndexBinding& index_bind
                                                              : index_binding.count;
   const bool upload_inline_indices = indexed_ && index_buffer_ == VK_NULL_HANDLE;
   edram_depth_clear_color_ = input.edram_depth_clear_color;
+  // The clear of a float target renders into its integer view, packed by a
+  // shader variant that writes the word as integers.
+  edram_clear_uint_shader_ =
+      edram_depth_clear_color_ ? GetEdramClearColorUintShader(input.color_formats[0])
+                               : EdramClearColorUintShader::kNone;
   edram_clear_constants_ = {input.edram_clear_stencil, input.edram_clear_format};
   rasterizer_discard_ = input.rasterizer_discard;
   memexport_ = input.memexport;
@@ -1192,7 +1198,8 @@ bool DrawPass::Initialize(const DrawInput& input, const IndexBinding& index_bind
                ((uint64_t(shared_buffer_count) & 0x3Fu) << 45) |
                (uint64_t(input.edram_depth_clear_color != 0) << 51) |
                (uint64_t(input.depth_clamp_enable != 0) << 52) |
-               (uint64_t(input.rasterizer_discard != 0) << 53);
+               (uint64_t(input.rasterizer_discard != 0) << 53) |
+               (uint64_t(edram_clear_uint_shader_ != EdramClearColorUintShader::kNone) << 54);
   key.state1 = uint64_t(uint32_t(input.depth_format));
   for (uint32_t i = 0; i < input.color_count; ++i) {
     const auto& color = input.blend[i];
@@ -1221,8 +1228,17 @@ bool DrawPass::Initialize(const DrawInput& input, const IndexBinding& index_bind
   const bool fragment_required = pixel || input.edram_depth_clear_color;
   bool has_fragment = false;
   if (input.edram_depth_clear_color) {
-    const std::span<const uint8_t> clear_binary(
-        reinterpret_cast<const uint8_t*>(kEdramDepthClear), sizeof(kEdramDepthClear));
+    const uint32_t* clear_shader = kEdramDepthClear;
+    size_t clear_shader_size = sizeof(kEdramDepthClear);
+    if (edram_clear_uint_shader_ == EdramClearColorUintShader::kRg16f) {
+      clear_shader = kEdramDepthClearRg16fUint;
+      clear_shader_size = sizeof(kEdramDepthClearRg16fUint);
+    } else if (edram_clear_uint_shader_ == EdramClearColorUintShader::kR32f) {
+      clear_shader = kEdramDepthClearR32fUint;
+      clear_shader_size = sizeof(kEdramDepthClearR32fUint);
+    }
+    const std::span<const uint8_t> clear_binary(reinterpret_cast<const uint8_t*>(clear_shader),
+                                                clear_shader_size);
     has_fragment = CopyShaderBinary(clear_binary, job->ps_code);
   } else if (pixel) {
     has_fragment = CopyShaderBinary(*pixel, job->ps_code);

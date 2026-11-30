@@ -23,6 +23,10 @@
 #include <rex/graphics/util/draw.h>
 #include <rex/graphics/xenos.h>
 
+namespace rex::ui::vulkan {
+class VulkanDevice;
+}  // namespace rex::ui::vulkan
+
 namespace rex::graphics::native {
 
 constexpr uint32_t kPhysicalMemorySize = 512 * 1024 * 1024;
@@ -1697,6 +1701,53 @@ constexpr std::optional<uint32_t> GetEdramClearColorFormatMode(VkFormat format) 
       return std::nullopt;
   }
 }
+
+// The packed depth-stencil word an aliased EDRAM depth clear writes into a color
+// target is usually a NaN pattern in the 16- and 32-bit float formats, and
+// drivers may canonicalize NaNs written through a float attachment. Such a
+// target is rendered through an integer view of the same image instead, so the
+// word keeps its bits. The unorm formats (RGBA8, RGB10A2) are exact through
+// floats and keep the float path.
+//
+// The integer format whose texels share the layout of `image_format`. Both
+// formats are in one Vulkan format compatibility class (same texel size), so
+// an image of `image_format` can be viewed as it after being created with
+// VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT. Nullopt for the other formats.
+constexpr std::optional<VkFormat> GetEdramClearColorUintViewFormat(VkFormat image_format) {
+  switch (image_format) {
+    case VK_FORMAT_R16G16_SFLOAT:
+      return VK_FORMAT_R16G16_UINT;
+    case VK_FORMAT_R32_SFLOAT:
+      return VK_FORMAT_R32_UINT;
+    default:
+      return std::nullopt;
+  }
+}
+
+// Which edram_depth_clear fragment shader variant writes a clear attachment:
+// the integer variants pack the word into the two halves of the R16G16_UINT
+// texel or into the R32_UINT texel.
+enum class EdramClearColorUintShader : uint8_t {
+  kNone,
+  kRg16f,
+  kR32f,
+};
+constexpr EdramClearColorUintShader GetEdramClearColorUintShader(VkFormat attachment_format) {
+  switch (attachment_format) {
+    case VK_FORMAT_R16G16_UINT:
+      return EdramClearColorUintShader::kRg16f;
+    case VK_FORMAT_R32_UINT:
+      return EdramClearColorUintShader::kR32f;
+    default:
+      return EdramClearColorUintShader::kNone;
+  }
+}
+
+// Whether an image of `format` can be viewed as its integer format: the view's
+// format must support the features of all of the image's usages, which are
+// sampling (EDRAM targets are sampled as textures) and color attachment, per
+// VUID-VkImageViewCreateInfo-usage-02274 and VUID-VkImageViewCreateInfo-usage-08931.
+bool IsEdramClearColorUintViewSupported(const ui::vulkan::VulkanDevice& device, VkFormat format);
 
 // Picks the host depth-stencil format for a guest depth render target. D24S8
 // maps to D24_UNORM_S8_UINT only when the device supports it as both a sampled

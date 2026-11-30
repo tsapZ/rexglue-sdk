@@ -89,7 +89,13 @@ SHADERS = (
         "glslangValidator",
         "frag",
         (),
-        (Variant("kEdramDepthClear"),),
+        (
+            Variant("kEdramDepthClear"),
+            # RG16F and R32F targets take the word through an integer view of the
+            # same image, so NaN bit patterns survive.
+            Variant("kEdramDepthClearRg16fUint", ("CLEAR_UINT_RG16F",)),
+            Variant("kEdramDepthClearR32fUint", ("CLEAR_UINT_R32F",)),
+        ),
     ),
     Shader(
         "output_gamma.comp",

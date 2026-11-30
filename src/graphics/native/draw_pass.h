@@ -163,7 +163,9 @@ struct DrawInput {
   bool rasterizer_discard = false;
   // When set, the draw has no pixel shader and instead a fragment shader that
   // packs the EDRAM depth-stencil word of a fast clear into an aliased color
-  // target; the stencil is written and the format selects the unpacking.
+  // target; the stencil is written and `edram_clear_format` selects the
+  // unpacking. color_formats[0] and the attachment are the integer view of a
+  // float target when one was created for it, otherwise the target's own format.
   bool edram_depth_clear_color = false;
   uint32_t edram_clear_stencil = 0;
   uint32_t edram_clear_format = 0;
@@ -544,6 +546,8 @@ class DrawPass {
   std::array<uint32_t, 2> stencil_write_mask_{};
   std::array<uint32_t, 2> stencil_reference_{};
   bool edram_depth_clear_color_ = false;
+  // The clear renders into an integer view of a float color target.
+  EdramClearColorUintShader edram_clear_uint_shader_ = EdramClearColorUintShader::kNone;
   std::array<uint32_t, 2> edram_clear_constants_{};
   bool rasterizer_discard_ = false;
   // The vertex or pixel shader memexports: the draw runs even when nothing is rasterized.

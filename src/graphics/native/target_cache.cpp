@@ -70,9 +70,14 @@ void NativeTargetCache::ReplayAliasedFastClear(const PendingFastClear& clear,
                                           target_scaled);
   if (!depth_target) {
     // The clear writes a 32-bit EDRAM depth-stencil word into an aliased color
-    // target; the fragment shader unpacks it for the target format.
+    // target; the fragment shader unpacks it for the target format. The float
+    // formats render through an integer view, when the image was created with
+    // one, so NaN-pattern words keep their bits.
+    const std::optional<VkFormat> uint_view_format =
+        GetEdramClearColorUintViewFormat(image->format());
+    const bool uint_view = uint_view_format && image->view_format() == *uint_view_format;
     input.color_count = 1;
-    input.color_formats[0] = image->format();
+    input.color_formats[0] = uint_view ? *uint_view_format : image->format();
     VkPipelineColorBlendAttachmentState blend{};
     blend.blendEnable = VK_FALSE;
     blend.colorWriteMask = 0xF;
@@ -373,10 +378,20 @@ std::shared_ptr<ColorImage> NativeTargetCache::FindTarget(uint32_t tile, uint32_
   }
   const uint32_t height =
       GetTargetHeight(pitch, samples, edram_tile_count, max_height / sy, is_64bpp);
+  // Float color targets take a replayed EDRAM depth clear through an integer
+  // view, so they are created with that view. Only 1x and 2x ones: the view needs a
+  // mutable-format image, which loses color compression on some drivers, and replays land on
+  // 4x targets only after a skipped 4x pass (those keep the float path).
+  const VkFormat view_format =
+      (aspects & VK_IMAGE_ASPECT_COLOR_BIT) != 0 && samples <= xenos::MsaaSamples::k2X &&
+              IsEdramClearColorUintViewSupported(device_, format)
+          ? *GetEdramClearColorUintViewFormat(format)
+          : VK_FORMAT_UNDEFINED;
   auto image = std::make_shared<ColorImage>(device_, allocator_);
   image->set_view_purger(view_purger_);
   if (!image->Initialize({pitch * sx, height * sy}, format,
-                         VkSampleCountFlagBits(1u << uint32_t(samples)), aspects, 1, false)) {
+                         VkSampleCountFlagBits(1u << uint32_t(samples)), aspects, 1, false,
+                         view_format)) {
     return {};
   }
   // ponytail: only same-format, same-sample, same-pitch aliases transfer their

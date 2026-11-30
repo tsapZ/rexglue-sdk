@@ -1,5 +1,8 @@
 #include "color_image.h"
 
+#include <array>
+#include <optional>
+
 #include <rex/ui/vulkan/util.h>
 
 namespace rex::graphics::native {
@@ -35,13 +38,45 @@ void DestroyDeviceImage(const ui::vulkan::VulkanDevice& device, VmaAllocator all
   device.functions().vkFreeMemory(device.device(), memory, nullptr);
 }
 
+namespace {
+
+// Whether the location of a format's texels allows an image of `format` to be
+// viewed as `view_format`: the two must be the compatible pair the EDRAM depth
+// clear uses (see GetEdramClearColorUintViewFormat).
+bool IsViewFormatCompatible(const ui::vulkan::VulkanDevice& device, VkFormat format,
+                            VkFormat view_format) {
+  const std::optional<VkFormat> uint_format = GetEdramClearColorUintViewFormat(format);
+  if (format == view_format) {
+    return true;
+  }
+  if (!uint_format || *uint_format != view_format) {
+    return false;
+  }
+  VkFormatProperties properties{};
+  device.vulkan_instance()->functions().vkGetPhysicalDeviceFormatProperties(
+      device.physical_device(), view_format, &properties);
+  // Every EDRAM color image is created with VK_IMAGE_USAGE_SAMPLED_BIT and
+  // VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, and a mutable-format image's views
+  // must support the features of all of the image's usages.
+  constexpr VkFormatFeatureFlags kRequiredFeatures =
+      VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
+  return (properties.optimalTilingFeatures & kRequiredFeatures) == kRequiredFeatures;
+}
+
+}  // namespace
+
+bool IsEdramClearColorUintViewSupported(const ui::vulkan::VulkanDevice& device, VkFormat format) {
+  const std::optional<VkFormat> view_format = GetEdramClearColorUintViewFormat(format);
+  return view_format && IsViewFormatCompatible(device, format, *view_format);
+}
+
 ColorImage::~ColorImage() {
   if (view_purger_ && view_purger_->purge_views) {
     std::array<VkImageView, 8> inline_views{};
     std::vector<VkImageView> heap_views;
-    const size_t total =
-        (view_ != VK_NULL_HANDLE ? 1 : 0) + (depth_view_ != VK_NULL_HANDLE ? 1 : 0) +
-        sampled_views_.size();
+    const size_t total = (view_ != VK_NULL_HANDLE ? 1 : 0) +
+                         (depth_view_ != VK_NULL_HANDLE ? 1 : 0) +
+                         (uint_view_ != VK_NULL_HANDLE ? 1 : 0) + sampled_views_.size();
     size_t count = 0;
     auto push_view = [&](VkImageView v) {
       if (v == VK_NULL_HANDLE) {
@@ -59,6 +94,7 @@ ColorImage::~ColorImage() {
     };
     push_view(view_);
     push_view(depth_view_);
+    push_view(uint_view_);
     for (const auto& entry : sampled_views_) {
       push_view(entry.second);
     }
@@ -74,7 +110,32 @@ ColorImage::~ColorImage() {
   }
   vk.vkDestroyImageView(device_.device(), view_, nullptr);
   vk.vkDestroyImageView(device_.device(), depth_view_, nullptr);
+  vk.vkDestroyImageView(device_.device(), uint_view_, nullptr);
   DestroyDeviceImage(device_, allocator_, image_, memory_, allocation_);
+}
+
+VkImageView ColorImage::GetColorAttachmentView(VkFormat view_format) {
+  if (view_format == format_) {
+    return view_;
+  }
+  if (view_format == VK_FORMAT_UNDEFINED || view_format != view_format_ || !uint_view_supported_) {
+    return VK_NULL_HANDLE;
+  }
+  if (uint_view_ != VK_NULL_HANDLE) {
+    return uint_view_;
+  }
+  VkImageViewCreateInfo info{};
+  info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+  info.image = image_;
+  info.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+  info.format = view_format;
+  info.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, array_layers_};
+  if (device_.functions().vkCreateImageView(device_.device(), &info, nullptr, &uint_view_) !=
+      VK_SUCCESS) {
+    uint_view_ = VK_NULL_HANDLE;
+    uint_view_supported_ = false;
+  }
+  return uint_view_;
 }
 
 VkImageView ColorImage::GetSampledView(VkComponentMapping swizzle) {
@@ -109,8 +170,11 @@ VkImageView ColorImage::GetSampledView(VkComponentMapping swizzle) {
 }
 
 bool ColorImage::Initialize(VkExtent2D extent, VkFormat format, VkSampleCountFlagBits samples,
-                            VkImageAspectFlags aspects, uint32_t array_layers,
-                            bool allow_storage) {
+                            VkImageAspectFlags aspects, uint32_t array_layers, bool allow_storage,
+                            VkFormat view_format) {
+  if (view_format != VK_FORMAT_UNDEFINED && !IsViewFormatCompatible(device_, format, view_format)) {
+    return false;
+  }
   const auto& properties = device_.properties();
   if (!extent.width || !extent.height || extent.width > properties.maxImageDimension2D ||
       extent.height > properties.maxImageDimension2D || !array_layers ||
@@ -126,6 +190,20 @@ bool ColorImage::Initialize(VkExtent2D extent, VkFormat format, VkSampleCountFla
   info.arrayLayers = array_layers;
   info.samples = samples;
   info.tiling = VK_IMAGE_TILING_OPTIMAL;
+  // The EDRAM depth clear renders float targets through an integer view.
+  VkImageFormatListCreateInfo format_list{VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO};
+  std::array<VkFormat, 2> view_formats{};
+  if (view_format != VK_FORMAT_UNDEFINED) {
+    info.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+    // The list is only a hint (the two formats are in one compatibility class
+    // anyway), and needs its own extension on 1.0/1.1 implementations.
+    if (device_.extensions().ext_1_2_KHR_image_format_list) {
+      view_formats = {format, view_format};
+      format_list.viewFormatCount = uint32_t(view_formats.size());
+      format_list.pViewFormats = view_formats.data();
+      info.pNext = &format_list;
+    }
+  }
   // Compute resolves write single-sample color images as storage images.
   // Disabling STORAGE_BIT on render targets and non-storage resolves preserves DCC compression.
   bool storage_supported = false;
@@ -172,6 +250,7 @@ bool ColorImage::Initialize(VkExtent2D extent, VkFormat format, VkSampleCountFla
   format_ = format;
   samples_ = samples;
   aspects_ = aspects;
+  view_format_ = view_format;
   return true;
 }
 
