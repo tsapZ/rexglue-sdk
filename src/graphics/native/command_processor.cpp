@@ -4774,7 +4774,7 @@ bool NativeCommandProcessor::RenderGuestOutput(ui::Presenter::GuestOutputRefresh
     const auto ramp = use_pwl ? std::as_bytes(std::span(gamma_ramp_pwl_rgb(), 128 * 3))
                               : std::as_bytes(std::span(gamma_ramp_256_entry_table(), 256));
     if (!output_gamma_->Record(command_buffer_, current_frame_, presented_->view(),
-                               output.image_view(), extent, ramp, use_pwl)) {
+                               output.image_view(), extent, presented_->extent(), ramp, use_pwl)) {
       AbandonRecording();
       return false;
     }

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstring>
 
 #include <rex/ui/vulkan/util.h>
@@ -14,6 +15,14 @@ namespace {
 constexpr size_t kTableBytes = 128 * 3 * sizeof(uint32_t);
 constexpr uint32_t kWorkgroupWidth = 16;
 constexpr uint32_t kWorkgroupHeight = 8;
+
+// Matches the push constant block in output_gamma.comp, where the ivec2 is 8-byte aligned.
+struct ModeConstants {
+  uint32_t pwl;
+  uint32_t padding;
+  VkExtent2D source_extent;
+};
+static_assert(offsetof(ModeConstants, source_extent) == 8 && sizeof(ModeConstants) == 16);
 
 }  // namespace
 
@@ -48,7 +57,7 @@ bool OutputGamma::Initialize() {
     return false;
   }
 
-  constexpr VkPushConstantRange mode{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(uint32_t)};
+  constexpr VkPushConstantRange mode{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ModeConstants)};
   VkPipelineLayoutCreateInfo pipeline_layout{};
   pipeline_layout.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
   pipeline_layout.setLayoutCount = 1;
@@ -120,7 +129,7 @@ bool OutputGamma::Initialize() {
 }
 
 bool OutputGamma::Record(VkCommandBuffer commands, uint32_t slot, VkImageView source,
-                         VkImageView output, VkExtent2D extent,
+                         VkImageView output, VkExtent2D extent, VkExtent2D source_extent,
                          std::span<const std::byte> register_values, bool pwl) {
   if (slot >= kSlotCount || register_values.size() != (pwl ? kTableBytes : 256 * sizeof(uint32_t))) {
     return false;
@@ -159,7 +168,7 @@ bool OutputGamma::Record(VkCommandBuffer commands, uint32_t slot, VkImageView so
   vk.vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_);
   vk.vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout_, 0, 1,
                              &set, 0, nullptr);
-  const uint32_t mode = pwl ? 1 : 0;
+  const ModeConstants mode{pwl ? 1u : 0u, 0, source_extent};
   vk.vkCmdPushConstants(commands, pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(mode),
                         &mode);
   vk.vkCmdDispatch(commands, (extent.width + kWorkgroupWidth - 1) / kWorkgroupWidth,

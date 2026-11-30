@@ -18,8 +18,10 @@ class OutputGamma {
   static constexpr uint32_t kSlotCount = 3;
 
   bool Initialize();
+  // extent is the output extent; source_extent bounds the pixels sampled from source.
   bool Record(VkCommandBuffer commands, uint32_t slot, VkImageView source, VkImageView output,
-              VkExtent2D extent, std::span<const std::byte> register_values, bool pwl);
+              VkExtent2D extent, VkExtent2D source_extent,
+              std::span<const std::byte> register_values, bool pwl);
 
  private:
   const ui::vulkan::VulkanDevice& device_;

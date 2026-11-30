@@ -8,6 +8,8 @@ layout(std140, set = 0, binding = 1) uniform Gamma {
 };
 layout(push_constant) uniform Mode {
     uint pwl;
+    // Source extent in pixels; threads past it would fetch outside source_image.
+    ivec2 source_extent;
 };
 
 uint entry(uint index) {
@@ -28,7 +30,8 @@ float apply_gamma(float value, uint channel) {
 
 void main() {
     ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
-    if (any(greaterThanEqual(pixel, imageSize(output_image)))) {
+    if (any(greaterThanEqual(pixel, imageSize(output_image))) ||
+        any(greaterThanEqual(pixel, source_extent))) {
         return;
     }
     vec3 rgb = texelFetch(source_image, ivec3(pixel, 0), 0).rgb;
