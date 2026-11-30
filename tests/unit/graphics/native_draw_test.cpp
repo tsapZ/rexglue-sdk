@@ -1593,6 +1593,29 @@ TEST_CASE("Native draw_resolution_scale_threshold classifies pitches", "[gpu][na
   CHECK_FALSE(native::IsDrawScaleNativeForPitch(641, MsaaSamples::k1X, 640, 2, 2));
 }
 
+TEST_CASE("Native linear texture decode stops at the end of the source", "[gpu][native]") {
+  // 4 rows of 6 four-byte blocks at a 32-byte pitch, from block (1, 1); the source ends inside
+  // the third row read, so the rest of that row and the last row decode as zeros.
+  constexpr uint32_t kPitch = 32, kW = 6, kH = 4;
+  const size_t source_size = size_t(3) * kPitch + 3 * 4 + 2;
+  std::vector<uint8_t> source(source_size);
+  for (size_t i = 0; i < source.size(); ++i) {
+    source[i] = uint8_t(i + 1);
+  }
+  std::vector<uint8_t> got(size_t(kW) * kH * 4, 0xCD);
+  native::DecodeLinear2DCopyLevel<4, 0>(source.data(), source.size(), got.data(), 1, kW, kH, 1, 1,
+                                        kPitch, 0, got.size());
+  for (uint32_t y = 0; y < kH; ++y) {
+    for (uint32_t x = 0; x < kW; ++x) {
+      const size_t offset = size_t(y + 1) * kPitch + size_t(x + 1) * 4;
+      for (uint32_t b = 0; b < 4; ++b) {
+        const uint8_t want = offset + 4 <= source_size ? source[offset + b] : 0;
+        CHECK(got[(size_t(y) * kW + x) * 4 + b] == want);
+      }
+    }
+  }
+}
+
 TEST_CASE("Native chunked tiled texture decode matches byte-by-byte reference", "[gpu][native]") {
   auto run_case = [&](auto tag_bs, auto tag_sw, uint32_t pitch, uint32_t sx, uint32_t sy,
                       uint32_t w, uint32_t h) {

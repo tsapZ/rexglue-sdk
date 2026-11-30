@@ -1514,24 +1514,24 @@ void Dispatch2DCopyBySwap(size_t swap, bool tiled, const uint8_t* source, size_t
   } else {
     switch (swap) {
       case 0:
-        DecodeLinear2DCopyLevel<BlockSize, 0>(source, dst, slices, blocks_x, blocks_y, start_x,
-                                              start_y, row_pitch_bytes, slice_stride_bytes,
-                                              dst_slice_bytes, row_scratch);
+        DecodeLinear2DCopyLevel<BlockSize, 0>(source, source_size, dst, slices, blocks_x,
+                                              blocks_y, start_x, start_y, row_pitch_bytes,
+                                              slice_stride_bytes, dst_slice_bytes, row_scratch);
         return;
       case 1:
-        DecodeLinear2DCopyLevel<BlockSize, 1>(source, dst, slices, blocks_x, blocks_y, start_x,
-                                              start_y, row_pitch_bytes, slice_stride_bytes,
-                                              dst_slice_bytes, row_scratch);
+        DecodeLinear2DCopyLevel<BlockSize, 1>(source, source_size, dst, slices, blocks_x,
+                                              blocks_y, start_x, start_y, row_pitch_bytes,
+                                              slice_stride_bytes, dst_slice_bytes, row_scratch);
         return;
       case 2:
-        DecodeLinear2DCopyLevel<BlockSize, 2>(source, dst, slices, blocks_x, blocks_y, start_x,
-                                              start_y, row_pitch_bytes, slice_stride_bytes,
-                                              dst_slice_bytes, row_scratch);
+        DecodeLinear2DCopyLevel<BlockSize, 2>(source, source_size, dst, slices, blocks_x,
+                                              blocks_y, start_x, start_y, row_pitch_bytes,
+                                              slice_stride_bytes, dst_slice_bytes, row_scratch);
         return;
       default:
-        DecodeLinear2DCopyLevel<BlockSize, 3>(source, dst, slices, blocks_x, blocks_y, start_x,
-                                              start_y, row_pitch_bytes, slice_stride_bytes,
-                                              dst_slice_bytes, row_scratch);
+        DecodeLinear2DCopyLevel<BlockSize, 3>(source, source_size, dst, slices, blocks_x,
+                                              blocks_y, start_x, start_y, row_pitch_bytes,
+                                              slice_stride_bytes, dst_slice_bytes, row_scratch);
         return;
     }
   }

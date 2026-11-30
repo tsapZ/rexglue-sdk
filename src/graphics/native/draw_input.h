@@ -531,12 +531,14 @@ inline void DecodeTiled2DCopyLevel(const uint8_t* __restrict source, size_t sour
   }
 }
 
+// Blocks past `source_size` (odd pitches, packed mip offsets) decode as zeros, as in the tiled
+// variant.
 template <uint32_t BlockSize, size_t Swap>
-inline void DecodeLinear2DCopyLevel(const uint8_t* __restrict source, uint8_t* __restrict dst,
-                                    uint32_t slices, uint32_t blocks_x, uint32_t blocks_y,
-                                    uint32_t start_x, uint32_t start_y, uint32_t row_pitch_bytes,
-                                    size_t slice_stride_bytes, size_t dst_slice_bytes,
-                                    uint8_t* row_scratch = nullptr) {
+inline void DecodeLinear2DCopyLevel(const uint8_t* __restrict source, size_t source_size,
+                                    uint8_t* __restrict dst, uint32_t slices, uint32_t blocks_x,
+                                    uint32_t blocks_y, uint32_t start_x, uint32_t start_y,
+                                    uint32_t row_pitch_bytes, size_t slice_stride_bytes,
+                                    size_t dst_slice_bytes, uint8_t* row_scratch = nullptr) {
   const size_t row_copy_bytes = size_t(blocks_x) * BlockSize;
   for (uint32_t slice = 0; slice < slices; ++slice) {
     const size_t slice_base = size_t(slice) * slice_stride_bytes;
@@ -545,6 +547,18 @@ inline void DecodeLinear2DCopyLevel(const uint8_t* __restrict source, uint8_t* _
       const size_t row_src_offset =
           slice_base + size_t(y + start_y) * row_pitch_bytes + size_t(start_x) * BlockSize;
       uint8_t* row_dst = slice_dst + size_t(y) * row_copy_bytes;
+      if (row_src_offset > source_size || row_copy_bytes > source_size - row_src_offset) {
+        for (uint32_t x = 0; x < blocks_x; ++x) {
+          const size_t offset = row_src_offset + size_t(x) * BlockSize;
+          uint8_t* out = row_dst + size_t(x) * BlockSize;
+          if (offset <= source_size && BlockSize <= source_size - offset) {
+            CopySwapBlock<BlockSize, Swap>(source, offset, out);
+          } else {
+            std::memset(out, 0, BlockSize);
+          }
+        }
+        continue;
+      }
       if constexpr (Swap == 0) {
         std::memcpy(row_dst, source + row_src_offset, row_copy_bytes);
       } else {
