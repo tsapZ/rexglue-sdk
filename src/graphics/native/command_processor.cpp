@@ -2386,6 +2386,7 @@ size_t NativeCommandProcessor::AddPendingPass(const DrawInput& input,
   auto& pass = pending_passes_.emplace_back(*vulkan_device_, vma_allocator_);
   const uint32_t shared_count = uint32_t(1) << translator_->GetSharedMemoryStorageBufferCountLog2();
   const size_t pipelines_before = pipelines_.size();
+  const auto initialize_start = std::chrono::steady_clock::now();
   if (!pass.Initialize(input, index_binding, inline_indices, vertex, pixel, shared_count,
                        pipeline_cache_, pipelines_, draw_bindings_, *draw_uploads_, clock_.next,
                        clock_.retired, DrawBindings::kPendingTextureSetSlot, shared_vertex_buffer,
@@ -2397,6 +2398,12 @@ size_t NativeCommandProcessor::AddPendingPass(const DrawInput& input,
   if (pipelines_.size() > pipelines_before) {
     last_pipeline_created_swap_ = guest_frame_count();
     pipeline_count_.store(pipelines_.size(), std::memory_order_release);
+    const uint64_t us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                                     std::chrono::steady_clock::now() - initialize_start)
+                                     .count());
+    stat_pipelines_created_ += pipelines_.size() - pipelines_before;
+    stat_pipeline_us_ += us;
+    stat_pipeline_max_us_ = std::max(stat_pipeline_max_us_, us);
   }
   return pending_passes_.size() - 1;
 }
@@ -4352,7 +4359,8 @@ void NativeCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t width,
         "compute_color_res={} depth_res={} dont_care_color={} dont_care_depth={} "
         "load_clear_fold={} hoist_blocked={} memexport_fast={} memexport_full={} "
         "fence_blocks={} fence_wait_ms={} resolve_captures={} draw_ms={} swap_ms={} "
-        "watch_faults={} watch_fault_pages={} watch_arms={} watch_arm_pages={}",
+        "watch_faults={} watch_fault_pages={} watch_arms={} watch_arm_pages={} "
+        "pipelines_new={} pipeline_ms={} pipeline_max_ms={}",
         guest_frame_count(), stat_render_passes_, stat_recorded_draws_, stat_inline_resolves_,
         stat_separate_resolves_, stat_compute_color_resolves_, stat_depth_resolves_,
         stat_dont_care_color_, stat_dont_care_depth_, stat_load_clear_folded_,
@@ -4360,7 +4368,8 @@ void NativeCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t width,
         stat_fence_wait_us_ / 1000, stat_resolve_captures_, stat_draw_us_ / 1000,
         stat_swap_us_ / 1000, stat_watch_faults_.load(std::memory_order_relaxed),
         stat_watch_fault_pages_.load(std::memory_order_relaxed), stat_watch_arms_,
-        stat_watch_arm_pages_);
+        stat_watch_arm_pages_, stat_pipelines_created_, stat_pipeline_us_ / 1000,
+        stat_pipeline_max_us_ / 1000);
   }
   const size_t saved_pipelines = saved_pipeline_count_.load(std::memory_order_acquire);
   if (pipelines_.size() > saved_pipelines &&

@@ -324,6 +324,10 @@ class NativeCommandProcessor : public CommandProcessor {
   std::atomic<uint64_t> stat_watch_fault_pages_{0};
   uint64_t stat_watch_arms_ = 0;
   uint64_t stat_watch_arm_pages_ = 0;
+  // Pipelines created while queueing draws: count, time in creation, longest single one.
+  uint64_t stat_pipelines_created_ = 0;
+  uint64_t stat_pipeline_us_ = 0;
+  uint64_t stat_pipeline_max_us_ = 0;
   std::vector<uint64_t> shader_pages_;
   // Pages whose address-cached shaders were invalidated by guest writes (microcode next to data the
   // game rewrites, such as command buffers). Shaders there are looked up by microcode hash and not
