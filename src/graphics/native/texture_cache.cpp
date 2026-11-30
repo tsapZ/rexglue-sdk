@@ -1170,9 +1170,12 @@ bool NativeTextureCache::ReadTexture(const SlotSubresourceCache& slot_info, Draw
       return true;
     }
   }
+  // The packing swaps bytes within each 32-bit texel; the resolve's 8in64 and 8in128 swaps move
+  // bytes between texels, so those take the generic path.
   if (!cube && resolved != resolved_images_.end() && resolved->second.is_depth &&
       resolved->second.image->format() == VK_FORMAT_R32_SFLOAT &&
-      texture.format == VK_FORMAT_R8G8B8A8_UNORM && !signed_variant) {
+      texture.format == VK_FORMAT_R8G8B8A8_UNORM && !signed_variant &&
+      uint32_t(resolved->second.endian) <= uint32_t(xenos::Endian128::k16in32)) {
     const uint32_t res_sx = resolved->second.resolution_scaled ? draw_resolution_scale_x_ : 1;
     const uint32_t res_sy = resolved->second.resolution_scaled ? draw_resolution_scale_y_ : 1;
     const uint32_t scaled_width = texture.width * res_sx;
@@ -1192,9 +1195,8 @@ bool NativeTextureCache::ReadTexture(const SlotSubresourceCache& slot_info, Draw
       texture.swizzle =
           MakeTextureComponentMappingFromHostSwizzle(texture.host_swizzle, use_view_swizzle);
       constexpr std::array<uint32_t, 4> kByteXor{0, 1, 3, 2};
-      const uint32_t src_endian = uint32_t(resolved->second.endian);
-      const uint32_t src_xor = src_endian < kByteXor.size() ? kByteXor[src_endian] : 0u;
-      const uint32_t net_swap = src_xor ^ kByteXor[uint32_t(fetch.endianness)];
+      const uint32_t net_swap = kByteXor[uint32_t(resolved->second.endian)] ^
+                                kByteXor[uint32_t(fetch.endianness)];
       const ResolvedCropKey pack_key{address, scaled_width, scaled_height,
                                      VK_FORMAT_R8G8B8A8_UNORM, (1u << 2) | net_swap};
       VkImageCreateInfo image{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
