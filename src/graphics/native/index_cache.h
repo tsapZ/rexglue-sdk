@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -109,10 +110,19 @@ class NativeIndexCache {
     VkDeviceSize size = 0;
   };
   using EntryMap = std::unordered_map<IndexCacheKey, Entry, IndexCacheKeyHash>;
-  // Erases an entry and gives its bytes back to its chunk's live count.
-  EntryMap::iterator EraseEntry(EntryMap::iterator it);
+  // Erases an entry, gives its bytes back to its chunk's live count and removes it from the
+  // buckets. The buckets it was removed from are appended to dirty_buckets for page rebuilding.
+  EntryMap::iterator EraseEntry(EntryMap::iterator it,
+                                std::vector<uint32_t>* dirty_buckets = nullptr);
   // Drops the entries of the chunk with the least live data so it can be reused once retired.
   void DrainSparsestChunk();
+
+  static constexpr uint32_t kBucketShift = 18;  // 256 KiB = 64 pages = 1 bitmap word
+  static constexpr size_t kBucketCount = kPhysicalMemorySize >> kBucketShift;
+  void AddEntryToBuckets(const IndexCacheKey& key, const Entry& entry);
+  void RemoveEntryFromBuckets(const IndexCacheKey& key, const Entry& entry,
+                              std::vector<uint32_t>* dirty_buckets);
+  void RecomputeCachedPageWord(uint32_t bucket);
 
   static constexpr VkDeviceSize kChunkSize = 4 * 1024 * 1024;
   static constexpr size_t kMaxChunks = 8;
@@ -128,6 +138,9 @@ class NativeIndexCache {
   WatchRangeFn watch_range_;
   std::vector<Chunk> chunks_;
   EntryMap entries_;
+  // Entries keyed by the 256 KiB guest-memory buckets their bytes cover, so invalidation only
+  // visits the entries near a write.
+  std::array<std::vector<const IndexCacheKey*>, kBucketCount> entry_buckets_;
   static constexpr size_t kFastCacheSize = 1024;
   struct FastCacheSlot {
     uint64_t epoch = 0;

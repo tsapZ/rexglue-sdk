@@ -35,12 +35,49 @@ bool NativeIndexCache::Initialize(bool watch_pages) {
   return true;
 }
 
-NativeIndexCache::EntryMap::iterator NativeIndexCache::EraseEntry(EntryMap::iterator it) {
+NativeIndexCache::EntryMap::iterator NativeIndexCache::EraseEntry(
+    EntryMap::iterator it, std::vector<uint32_t>* dirty_buckets) {
   if (it->second.chunk_index < chunks_.size()) {
     auto& chunk = chunks_[it->second.chunk_index];
     chunk.live -= std::min(chunk.live, it->second.size);
   }
+  RemoveEntryFromBuckets(it->first, it->second, dirty_buckets);
   return entries_.erase(it);
+}
+
+void NativeIndexCache::AddEntryToBuckets(const IndexCacheKey& key, const Entry& entry) {
+  if (!entry.guest_length || entry.guest_start >= kPhysicalMemorySize) {
+    return;
+  }
+  const uint32_t clamped = std::min(entry.guest_length, kPhysicalMemorySize - entry.guest_start);
+  const uint32_t first = entry.guest_start >> kBucketShift;
+  const uint32_t last = (entry.guest_start + clamped - 1) >> kBucketShift;
+  for (uint32_t bucket = first; bucket <= last; ++bucket) {
+    entry_buckets_[bucket].push_back(&key);
+  }
+}
+
+void NativeIndexCache::RemoveEntryFromBuckets(const IndexCacheKey& key, const Entry& entry,
+                                              std::vector<uint32_t>* dirty_buckets) {
+  if (!entry.guest_length || entry.guest_start >= kPhysicalMemorySize) {
+    return;
+  }
+  const uint32_t clamped = std::min(entry.guest_length, kPhysicalMemorySize - entry.guest_start);
+  const uint32_t first = entry.guest_start >> kBucketShift;
+  const uint32_t last = (entry.guest_start + clamped - 1) >> kBucketShift;
+  for (uint32_t bucket = first; bucket <= last; ++bucket) {
+    auto& entries = entry_buckets_[bucket];
+    for (size_t i = 0; i < entries.size(); ++i) {
+      if (entries[i] == &key) {
+        entries[i] = entries.back();
+        entries.pop_back();
+        if (dirty_buckets) {
+          dirty_buckets->push_back(bucket);
+        }
+        break;
+      }
+    }
+  }
 }
 
 void NativeIndexCache::DrainSparsestChunk() {
@@ -72,6 +109,9 @@ void NativeIndexCache::DrainSparsestChunk() {
 void NativeIndexCache::InvalidateAll() {
   InvalidateMru();
   entries_.clear();
+  for (auto& bucket : entry_buckets_) {
+    bucket.clear();
+  }
   for (auto& chunk : chunks_) {
     chunk.live = 0;
     // A chunk that queued or in-flight draws still read keeps its contents; new indices go
@@ -104,6 +144,35 @@ void NativeIndexCache::RebuildCachedPages() {
   }
 }
 
+void NativeIndexCache::RecomputeCachedPageWord(uint32_t bucket) {
+  if (bucket >= cached_pages_.size()) {
+    return;
+  }
+  const uint32_t block_page_base = bucket << 6;
+  uint64_t mask = 0;
+  for (const IndexCacheKey* key : entry_buckets_[bucket]) {
+    const auto it = entries_.find(*key);
+    if (it == entries_.end()) {
+      continue;
+    }
+    const auto [first, count] =
+        GetPhysicalPageRange(it->second.guest_start, it->second.guest_length);
+    if (!count) {
+      continue;
+    }
+    const uint32_t end_page = first + count;
+    const uint32_t lo = std::max(first, block_page_base);
+    const uint32_t hi = std::min(end_page, block_page_base + 64u);
+    if (lo >= hi) {
+      continue;
+    }
+    const uint32_t bit = lo - block_page_base;
+    const uint32_t bits = hi - lo;
+    mask |= (bits == 64 ? ~uint64_t(0) : ((uint64_t(1) << bits) - 1)) << bit;
+  }
+  std::atomic_ref<uint64_t>(cached_pages_[bucket]).store(mask, std::memory_order_relaxed);
+}
+
 void NativeIndexCache::Invalidate(uint32_t start, uint32_t length) {
   const auto [first_page, page_count] = GetPhysicalPageRange(start, length);
   if (!recent_invalidated_pages_.empty()) {
@@ -112,18 +181,50 @@ void NativeIndexCache::Invalidate(uint32_t start, uint32_t length) {
   if (!cached_pages_.empty() && !AtomicHasAnyPageBitSet(cached_pages_, first_page, page_count)) {
     return;
   }
-  bool erased = false;
-  for (auto it = entries_.begin(); it != entries_.end();) {
-    if (RangesOverlap(start, length, it->second.guest_start, it->second.guest_length)) {
-      it = EraseEntry(it);
-      erased = true;
-    } else {
-      ++it;
+  std::vector<const IndexCacheKey*> victims;
+  if (length && start < kPhysicalMemorySize) {
+    const uint32_t clamped = std::min(length, kPhysicalMemorySize - start);
+    const uint32_t first_bucket = start >> kBucketShift;
+    const uint32_t last_bucket = (start + clamped - 1) >> kBucketShift;
+    for (uint32_t bucket = first_bucket; bucket <= last_bucket; ++bucket) {
+      if (!cached_pages_.empty()) {
+        if (bucket >= cached_pages_.size() ||
+            std::atomic_ref<uint64_t>(const_cast<uint64_t&>(cached_pages_[bucket]))
+                    .load(std::memory_order_relaxed) == 0) {
+          continue;
+        }
+      }
+      for (const IndexCacheKey* key : entry_buckets_[bucket]) {
+        const auto it = entries_.find(*key);
+        if (it == entries_.end()) {
+          continue;
+        }
+        if (RangesOverlap(start, length, it->second.guest_start, it->second.guest_length)) {
+          victims.push_back(key);
+        }
+      }
     }
   }
-  if (erased) {
-    InvalidateMru();
-    RebuildCachedPages();
+  if (victims.empty()) {
+    return;
+  }
+  std::sort(victims.begin(), victims.end(), std::less<const IndexCacheKey*>{});
+  victims.erase(std::unique(victims.begin(), victims.end()), victims.end());
+  std::vector<uint32_t> dirty_buckets;
+  for (const IndexCacheKey* key : victims) {
+    const auto it = entries_.find(*key);
+    if (it != entries_.end()) {
+      EraseEntry(it, &dirty_buckets);
+    }
+  }
+  InvalidateMru();
+  if (!cached_pages_.empty()) {
+    std::sort(dirty_buckets.begin(), dirty_buckets.end());
+    dirty_buckets.erase(std::unique(dirty_buckets.begin(), dirty_buckets.end()),
+                        dirty_buckets.end());
+    for (uint32_t bucket : dirty_buckets) {
+      RecomputeCachedPageWord(bucket);
+    }
   }
 }
 
@@ -299,12 +400,15 @@ bool NativeIndexCache::GetOrCreate(const IndexCacheKey& key, std::span<const uin
       entries_.emplace(key, Entry{chunk_index, dst_buffer, dst_offset, key.guest_base,
                                   guest_length, clock_.next, entry_size});
   if (!is_new) {
-    // Replaced: the old bytes are dead, the new allocation is live (counted when allocated).
+    // Replaced: the old bytes are dead, the new allocation is live (counted when allocated). The
+    // key fixes the guest range, so the entry is already in the right buckets.
     chunks_[inserted->second.chunk_index].live -=
         std::min(chunks_[inserted->second.chunk_index].live, inserted->second.size);
     inserted->second =
         Entry{chunk_index, dst_buffer, dst_offset, key.guest_base, guest_length, clock_.next,
               entry_size};
+  } else {
+    AddEntryToBuckets(inserted->first, inserted->second);
   }
   fast_cache_[IndexCacheKeyHash{}(key) & (kFastCacheSize - 1)] = {fast_cache_epoch_, key,
                                                                   &inserted->second};
