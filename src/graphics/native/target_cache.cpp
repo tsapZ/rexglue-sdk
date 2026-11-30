@@ -94,7 +94,8 @@ void NativeTargetCache::ReplayAliasedFastClear(const PendingFastClear& clear,
 void NativeTargetCache::ApplyPendingFastClear(uint32_t tile, uint32_t pitch_tiles,
                                               xenos::MsaaSamples samples,
                                               const std::shared_ptr<ColorImage>& image,
-                                              bool target_scaled) {
+                                              bool target_scaled,
+                                              std::vector<ClearReplay>& clears) {
   const auto pending = pending_fast_clears_.find({tile, pitch_tiles});
   if (pending == pending_fast_clears_.end()) {
     return;
@@ -109,7 +110,10 @@ void NativeTargetCache::ApplyPendingFastClear(uint32_t tile, uint32_t pitch_tile
                             clear.color_clear_capable &&
                             GetEdramClearColorFormatMode(image->format()).has_value();
   if (depth_target || color_target) {
-    ReplayAliasedFastClear(clear, image, samples, target_scaled);
+    clears.push_back({clear.claim_seq, [this, keep = pending->second, image, samples,
+                                        target_scaled] {
+                        ReplayAliasedFastClear(*keep, image, samples, target_scaled);
+                      }});
   }
 }
 
@@ -127,7 +131,8 @@ void NativeTargetCache::ReplayAliasedColorFastClear(const PendingColorFastClear&
 void NativeTargetCache::ApplyPendingColorFastClear(uint32_t tile, uint32_t pitch_tiles,
                                                    xenos::MsaaSamples samples, VkFormat format,
                                                    const std::shared_ptr<ColorImage>& image,
-                                                   bool target_scaled) {
+                                                   bool target_scaled,
+                                                   std::vector<ClearReplay>& clears) {
   if (!pitch_tiles) {
     return;
   }
@@ -139,7 +144,10 @@ void NativeTargetCache::ApplyPendingColorFastClear(uint32_t tile, uint32_t pitch
   if (samples >= xenos::MsaaSamples::k4X && !clear.apply_to_4x) {
     return;
   }
-  ReplayAliasedColorFastClear(clear, image, samples, target_scaled);
+  clears.push_back({clear.claim_seq, [this, keep = pending->second, image, samples,
+                                      target_scaled] {
+                      ReplayAliasedColorFastClear(*keep, image, samples, target_scaled);
+                    }});
 }
 
 void NativeTargetCache::ErasePendingColorFastClears(uint32_t tile, uint32_t pitch_tiles) {
@@ -208,7 +216,17 @@ void NativeTargetCache::AttachDeferredClear(CachedTarget& entry, DeferredTargetC
     FlushDeferredClears(entry);
   }
   entry.deferred_clears.push_back(std::move(op));
-  entry.clear_ownership_epoch = ownership_epoch_;
+}
+
+void NativeTargetCache::ReplayDeferredClear(const CachedTarget& target,
+                                            const DeferredTargetClear& op) {
+  if (op.depth_clear) {
+    ReplayAliasedFastClear(*op.depth_clear, target.image, target.key.samples,
+                           target.key.resolution_scaled);
+  } else if (op.color_clear) {
+    ReplayAliasedColorFastClear(*op.color_clear, target.image, target.key.samples,
+                                target.key.resolution_scaled);
+  }
 }
 
 void NativeTargetCache::FlushDeferredClears(CachedTarget& target) {
@@ -219,14 +237,31 @@ void NativeTargetCache::FlushDeferredClears(CachedTarget& target) {
   target.deferred_clears.clear();
   target.last_use_submission = clock_.next;
   for (const auto& op : ops) {
-    if (op.depth_clear) {
-      ReplayAliasedFastClear(*op.depth_clear, target.image, target.key.samples,
-                             target.key.resolution_scaled);
-    } else if (op.color_clear) {
-      ReplayAliasedColorFastClear(*op.color_clear, target.image, target.key.samples,
-                                  target.key.resolution_scaled);
-    }
+    ReplayDeferredClear(target, op);
   }
+}
+
+void NativeTargetCache::QueueClaimTransfers(CachedTarget& target,
+                                            std::vector<ClaimTransfer> transfers,
+                                            std::vector<ClearReplay> clears) {
+  const auto by_seq = [](const auto& a, const auto& b) { return a.claim_seq < b.claim_seq; };
+  std::stable_sort(transfers.begin(), transfers.end(), by_seq);
+  std::stable_sort(clears.begin(), clears.end(), by_seq);
+  size_t next = 0;
+  const auto queue_until = [&](uint64_t seq) {
+    for (; next < transfers.size() && transfers[next].claim_seq <= seq; ++next) {
+      ClaimTransfer& transfer = transfers[next];
+      // The source's own clears are older than anything copied out of it.
+      FlushDeferredClears(*transfer.source);
+      queue_transfer_(transfer.source->image, target.image, std::move(transfer.copies),
+                      std::move(transfer.draw));
+    }
+  };
+  for (const auto& clear : clears) {
+    queue_until(clear.claim_seq);
+    clear.replay();
+  }
+  queue_until(UINT64_MAX);
 }
 
 void NativeTargetCache::PrepareExistingTarget(CachedTarget& target, uint32_t tile, uint32_t pitch,
@@ -234,27 +269,52 @@ void NativeTargetCache::PrepareExistingTarget(CachedTarget& target, uint32_t til
                                               bool is_64bpp, uint32_t used_height,
                                               uint32_t edram_tile_count, bool scaled) {
   target.last_use_submission = clock_.next;
+  std::vector<ClaimTransfer> transfers;
+  ClaimTiles(target, tile, pitch, samples, format, is_64bpp, used_height, edram_tile_count, scaled,
+             transfers);
+  std::vector<ClearReplay> clears;
   if (!target.deferred_clears.empty()) {
-    if (target.clear_ownership_epoch == ownership_epoch_) {
-      ClaimTiles(target, tile, pitch, samples, format, is_64bpp, used_height, edram_tile_count,
-                 scaled);
-      FlushDeferredClears(target);
-    } else {
-      FlushDeferredClears(target);
-      ClaimTiles(target, tile, pitch, samples, format, is_64bpp, used_height, edram_tile_count,
-                 scaled);
+    auto ops = std::move(target.deferred_clears);
+    target.deferred_clears.clear();
+    clears.reserve(ops.size());
+    for (auto& op : ops) {
+      const uint64_t seq = op.depth_clear ? op.depth_clear->claim_seq : op.color_clear->claim_seq;
+      clears.push_back({seq, [this, &target, op = std::move(op)] {
+                          ReplayDeferredClear(target, op);
+                        }});
     }
-    return;
   }
-  ClaimTiles(target, tile, pitch, samples, format, is_64bpp, used_height, edram_tile_count,
-             scaled);
+  if (!transfers.empty() || !clears.empty()) {
+    QueueClaimTransfers(target, std::move(transfers), std::move(clears));
+  }
+}
+
+void NativeTargetCache::MarkDrawnClearTarget(CachedTarget& target) {
+  // The 4x pass was drawn into this target, so its tiles already hold the clear: copies taken from
+  // them must land on top of the clear's replay on aliased targets, not under it (a stencil
+  // operation replayed under the copy would be applied twice).
+  const uint64_t seq = ++claim_seq_;
+  for (auto& run : tile_runs_) {
+    if (run.owner_id == target.owner_id) {
+      run.claim_seq = seq;
+    }
+  }
+  target.claimed_seq = seq;
 }
 
 void NativeTargetCache::DeferAliasedFastClear(uint32_t tile, uint32_t pitch_tiles_4x,
-                                              std::shared_ptr<const PendingFastClear> clear,
+                                              std::shared_ptr<PendingFastClear> clear,
                                               bool include_4x) {
+  clear->claim_seq = last_clear_seq_ = ++claim_seq_;
   for (auto& [target_key, entry] : targets_) {
     if (!include_4x && target_key.samples >= xenos::MsaaSamples::k4X) {
+      if (target_key.tile == tile &&
+          xenos::GetSurfacePitchTiles(target_key.pitch, target_key.samples, false) ==
+              pitch_tiles_4x &&
+          (entry.image->aspects() & VK_IMAGE_ASPECT_DEPTH_BIT) != 0 &&
+          entry.image->format() == clear->input.depth_format) {
+        MarkDrawnClearTarget(entry);
+      }
       continue;
     }
     if (target_key.tile != tile ||
@@ -280,9 +340,16 @@ void NativeTargetCache::DeferAliasedFastClear(uint32_t tile, uint32_t pitch_tile
 
 void NativeTargetCache::DeferAliasedColorFastClear(
     uint32_t tile, uint32_t pitch_tiles_4x, VkFormat format, bool is_64bpp,
-    std::shared_ptr<const PendingColorFastClear> clear, bool include_4x) {
+    std::shared_ptr<PendingColorFastClear> clear, bool include_4x) {
+  clear->claim_seq = last_clear_seq_ = ++claim_seq_;
   for (auto& [target_key, entry] : targets_) {
     if (!include_4x && target_key.samples >= xenos::MsaaSamples::k4X) {
+      if (target_key.tile == tile && target_key.format == format &&
+          (entry.image->aspects() & VK_IMAGE_ASPECT_COLOR_BIT) != 0 &&
+          xenos::GetSurfacePitchTiles(target_key.pitch, target_key.samples, is_64bpp) ==
+              pitch_tiles_4x) {
+        MarkDrawnClearTarget(entry);
+      }
       continue;
     }
     if (target_key.tile != tile || target_key.format != format ||
@@ -403,16 +470,21 @@ std::shared_ptr<ColorImage> NativeTargetCache::FindTarget(uint32_t tile, uint32_
       targets_.emplace(key, CachedTarget{{image, clock_.next}, key, owner_id}).first->second;
   owners_.emplace(owner_id, &created);
   target_fast_cache_[fast_idx] = {target_cache_epoch_, key, &created};
-  // Inherit the aliased tiles first: a fast clear still pending is newer.
+  // Inherit the aliased tiles and a fast clear still pending there, in the order they happened.
+  std::vector<ClaimTransfer> transfers;
   ClaimTiles(created, tile, pitch, samples, format, is_64bpp, used_height, edram_tile_count,
-             scaled);
+             scaled, transfers);
+  std::vector<ClearReplay> clears;
   if (!is_64bpp) {
     ApplyPendingFastClear(tile, xenos::GetSurfacePitchTiles(pitch, samples, false), samples, image,
-                          scaled);
+                          scaled, clears);
   }
   if ((aspects & VK_IMAGE_ASPECT_COLOR_BIT) != 0) {
     ApplyPendingColorFastClear(tile, xenos::GetSurfacePitchTiles(pitch, samples, is_64bpp), samples,
-                               format, image, scaled);
+                               format, image, scaled, clears);
+  }
+  if (!transfers.empty() || !clears.empty()) {
+    QueueClaimTransfers(created, std::move(transfers), std::move(clears));
   }
   return image;
 }
@@ -463,7 +535,8 @@ uint32_t NativeTargetCache::GetClaimEnd(uint32_t tile, uint32_t pitch, xenos::Ms
 void NativeTargetCache::ClaimTiles(CachedTarget& target, uint32_t tile, uint32_t pitch,
                                    xenos::MsaaSamples samples, VkFormat format, bool is_64bpp,
                                    uint32_t used_height, uint32_t edram_tile_count,
-                                   bool resolution_scaled) {
+                                   bool resolution_scaled,
+                                   std::vector<ClaimTransfer>& transfers) {
   const uint32_t pitch_tiles = xenos::GetSurfacePitchTiles(pitch, samples, is_64bpp);
   const uint32_t sx = resolution_scaled ? draw_resolution_scale_x_ : 1;
   const uint32_t sy = resolution_scaled ? draw_resolution_scale_y_ : 1;
@@ -473,13 +546,14 @@ void NativeTargetCache::ClaimTiles(CachedTarget& target, uint32_t tile, uint32_t
   if (end <= tile) {
     return;
   }
-  if (target.claimed_epoch == ownership_epoch_ && target.claimed_end >= end) {
+  if (target.claimed_epoch == ownership_epoch_ && target.claimed_end >= end &&
+      target.claimed_seq > last_clear_seq_) {
     return;
   }
   const VkExtent2D extent = target.image->extent();
   const TileRun claim{tile,    end,     target.owner_id, tile,
                       pitch_tiles, samples, format,          is_64bpp,
-                      resolution_scaled, target.key.depth_format};
+                      resolution_scaled, target.key.depth_format, ++claim_seq_};
   const bool changed = SpliceTileRun(
       tile_runs_, claim, [&](const TileRun& owner, uint32_t run_start, uint32_t run_end) {
         if (owner.resolution_scaled != resolution_scaled) {
@@ -517,8 +591,7 @@ void NativeTargetCache::ClaimTiles(CachedTarget& target, uint32_t tile, uint32_t
                                                   GetMsaaSamplesLog2(owner.samples),
                                                   GetMsaaSamplesLog2(samples), sx, sy);
           draw.tile_mask = edram_tile_count - 1;
-          FlushDeferredClears(*prev_target);
-          queue_transfer_(previous, target.image, {}, std::move(draw));
+          transfers.push_back({owner.claim_seq, prev_target, {}, std::move(draw)});
           return;
         }
         const VkExtent2D source_extent = previous->extent();
@@ -545,8 +618,7 @@ void NativeTargetCache::ClaimTiles(CachedTarget& target, uint32_t tile, uint32_t
           copies.push_back(copy);
         }
         if (!copies.empty()) {
-          FlushDeferredClears(*prev_target);
-          queue_transfer_(previous, target.image, std::move(copies), std::nullopt);
+          transfers.push_back({owner.claim_seq, prev_target, std::move(copies), std::nullopt});
         }
       });
   if (changed) {
@@ -554,6 +626,7 @@ void NativeTargetCache::ClaimTiles(CachedTarget& target, uint32_t tile, uint32_t
   }
   target.claimed_epoch = ownership_epoch_;
   target.claimed_end = end;
+  target.claimed_seq = claim.claim_seq;
 }
 
 }  // namespace rex::graphics::native

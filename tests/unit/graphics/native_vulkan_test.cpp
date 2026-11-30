@@ -674,6 +674,40 @@ TEST_CASE("Native target cache replays a deferred clear before copying tiles out
   CHECK(h.queued[1].target == b.get());
 }
 
+TEST_CASE("Native target cache orders tile copies against fast clears by when they happened",
+          "[gpu][native][vulkan]") {
+  REQUIRE_VULKAN();
+  SECTION("tiles claimed after a clear land on top of its replay") {
+    Harness h;
+    auto a = h.Depth(0, 720);
+    h.cache.DeferAliasedFastClear(0, kPitchTiles4x, h.DepthClear(360), false);
+    // B draws over some of A's tiles after the clear; A's clear lands first, then B's tiles.
+    auto b = h.Depth(160, 160);
+    h.queued.clear();
+    CHECK(h.Depth(0, 720) == a);
+    REQUIRE(h.queued.size() == 1);
+    CHECK(h.queued[0].kind == Queued::Kind::kTransfer);
+    CHECK(h.queued[0].source == b.get());
+  }
+  SECTION("a drawn 4x pass is not applied twice") {
+    // SSA: a stencil pass drawn at 4x over the 1x depth's tiles. The 1x target takes the 4x
+    // tiles, which already hold the pass, so its replay must come before that copy.
+    Harness h;
+    auto a = h.Depth(0, 720);
+    auto drawn_4x = h.Depth(0, 360, xenos::MsaaSamples::k4X, kPitch4x);
+    REQUIRE(drawn_4x);
+    h.cache.DeferAliasedFastClear(0, kPitchTiles4x, h.DepthClear(360), false);
+    h.queued.clear();
+    CHECK(h.Depth(0, 720) == a);
+    REQUIRE(h.queued.size() == 2);
+    CHECK(h.queued[0].kind == Queued::Kind::kClear);
+    CHECK(h.queued[0].target == a.get());
+    CHECK(h.queued[1].kind == Queued::Kind::kDrawnTransfer);
+    CHECK(h.queued[1].source == drawn_4x.get());
+    CHECK(h.queued[1].target == a.get());
+  }
+}
+
 TEST_CASE("Native target cache starts targets created after a clear cleared",
           "[gpu][native][vulkan]") {
   REQUIRE_VULKAN();

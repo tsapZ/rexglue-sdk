@@ -1608,6 +1608,10 @@ struct TileRun {
   bool resolution_scaled = false;
   // Guest depth format of a depth owner (both may be D32_SFLOAT_S8_UINT on the host).
   uint8_t depth_format = 0;
+  // When the owner claimed these tiles, in NativeTargetCache claim order: a clear made before
+  // that is older than the contents, one made after is newer. Not an attribute: merged runs keep
+  // the newest.
+  uint64_t claim_seq = 0;
 
   bool SameAttributes(const TileRun& o) const {
     return owner_id == o.owner_id && base == o.base && pitch_tiles == o.pitch_tiles &&
@@ -1630,6 +1634,8 @@ bool SpliceTileRun(std::vector<TileRun>& runs, const TileRun& claim,
                              [](const TileRun& r, uint32_t s) { return r.end <= s; });
   if (it != runs.end() && it->start <= claim.start && it->end >= claim.end &&
       it->SameAttributes(claim)) {
+    // Same owner again: its contents there are now as new as this claim.
+    it->claim_seq = std::max(it->claim_seq, claim.claim_seq);
     return false;
   }
   bool changed = false;
@@ -1676,6 +1682,7 @@ bool SpliceTileRun(std::vector<TileRun>& runs, const TileRun& claim,
   for (size_t i = check_start; i + 1 < check_end && i + 1 < runs.size();) {
     if (runs[i].end == runs[i + 1].start && runs[i].SameAttributes(runs[i + 1])) {
       runs[i].end = runs[i + 1].end;
+      runs[i].claim_seq = std::max(runs[i].claim_seq, runs[i + 1].claim_seq);
       runs.erase(runs.begin() + ptrdiff_t(i + 1));
       if (check_end > 0) --check_end;
     } else {
