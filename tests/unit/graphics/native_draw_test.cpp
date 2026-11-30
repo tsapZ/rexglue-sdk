@@ -643,6 +643,25 @@ TEST_CASE("Native component mappings pack into unique cache keys", "[gpu][native
         native::PackTextureComponentMapping(native::MakeTextureComponentMapping(0x60A, 4, true)));
 }
 
+TEST_CASE("Native cached texture view keys include type and layer count", "[gpu][native]") {
+  const auto swizzle = native::MakeTextureComponentMapping(0x688, 4, false);
+  const auto base = native::MakeCachedTextureViewKey(VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+                                                     VK_FORMAT_R8G8B8A8_UNORM, swizzle, 1);
+  CHECK(base == native::MakeCachedTextureViewKey(VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+                                                 VK_FORMAT_R8G8B8A8_UNORM, swizzle, 1));
+  // The same format and swizzle still need distinct views for each type and layer count.
+  CHECK_FALSE(base == native::MakeCachedTextureViewKey(VK_IMAGE_VIEW_TYPE_CUBE,
+                                                       VK_FORMAT_R8G8B8A8_UNORM, swizzle, 1));
+  CHECK_FALSE(base == native::MakeCachedTextureViewKey(VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+                                                       VK_FORMAT_R8G8B8A8_UNORM, swizzle, 6));
+  CHECK_FALSE(base == native::MakeCachedTextureViewKey(VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+                                                       VK_FORMAT_R8G8B8A8_SNORM, swizzle, 1));
+  CHECK_FALSE(base ==
+              native::MakeCachedTextureViewKey(
+                  VK_IMAGE_VIEW_TYPE_2D_ARRAY, VK_FORMAT_R8G8B8A8_UNORM,
+                  native::MakeTextureComponentMapping(0x60A, 4, false), 1));
+}
+
 TEST_CASE("Native cache hashes ignore padding and track key fields", "[gpu][native]") {
   native::GuestTextureKey key{};
   key.base_page = 0x12;

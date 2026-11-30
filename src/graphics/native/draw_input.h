@@ -949,6 +949,23 @@ constexpr uint32_t PackTextureComponentMapping(VkComponentMapping mapping) {
          ((uint32_t(mapping.b) & 0xFF) << 16) | ((uint32_t(mapping.a) & 0xFF) << 24);
 }
 
+// Everything else VkImageViewCreateInfo takes from a CachedTexture view request: the format,
+// component mapping, view type and layer count all change the created view.
+struct CachedTextureViewKey {
+  VkImageViewType view_type;
+  VkFormat format;
+  uint32_t swizzle;
+  uint32_t array_layers;
+  bool operator==(const CachedTextureViewKey&) const = default;
+  auto operator<=>(const CachedTextureViewKey&) const = default;
+};
+
+constexpr CachedTextureViewKey MakeCachedTextureViewKey(VkImageViewType view_type, VkFormat format,
+                                                        VkComponentMapping swizzle,
+                                                        uint32_t array_layers) {
+  return {view_type, format, PackTextureComponentMapping(swizzle), array_layers};
+}
+
 // How guest texels become host texels on the CPU before the upload.
 enum class TextureUnpack : uint8_t {
   // The host format stores the guest blocks as they are.

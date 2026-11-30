@@ -4,6 +4,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <unordered_map>
 #include <vector>
@@ -51,10 +52,10 @@ struct CachedTexture {
   uint64_t resolved_crop_version = 0;
   uint64_t last_use_submission = 0;
   uint64_t last_keepalive_submission = 0;
-  // Keyed by format (UNORM and SNORM views share MUTABLE_FORMAT images) and
-  // PackTextureComponentMapping.
-  std::map<uint64_t, VkImageView> views;
-  uint64_t last_view_key = 0;
+  // Keyed by format (UNORM and SNORM views share MUTABLE_FORMAT images),
+  // PackTextureComponentMapping, view type and layer count.
+  std::map<CachedTextureViewKey, VkImageView> views;
+  std::optional<CachedTextureViewKey> last_view_key;
   VkImageView last_view = VK_NULL_HANDLE;
   VkImageView storage_view = VK_NULL_HANDLE;
   CachedTexture() = default;

@@ -102,7 +102,8 @@ VkImageView CachedTexture::GetOrCreateStorageView(VkFormat format) {
 
 VkImageView CachedTexture::GetOrCreateView(VkImageViewType view_type, VkFormat format,
                                            VkComponentMapping swizzle, uint32_t array_layers) {
-  const uint64_t view_key = (uint64_t(format) << 32) | PackTextureComponentMapping(swizzle);
+  const CachedTextureViewKey view_key =
+      MakeCachedTextureViewKey(view_type, format, swizzle, array_layers);
   if (last_view != VK_NULL_HANDLE && last_view_key == view_key) {
     return last_view;
   }
