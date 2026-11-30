@@ -4,32 +4,6 @@
 # Runtime-loaded via rex::system::LoadGpuPlugin; consumers never link this
 # target. The Xenos format layer is compiled into rexcore.
 
-set(REXGPU_XENOS_SOURCES
-    plugin_main.cpp
-
-    # Core GPU types
-    flags.cpp
-    register_file.cpp
-    registers.cpp
-    pipeline/shader/shader.cpp
-    format/ucode.cpp
-    sampler_info.cpp
-
-    # GPU system
-    graphics_system.cpp
-    command_processor.cpp
-    util/draw_extent_estimator.cpp
-    util/draw.cpp
-    packet_disassembler.cpp
-    primitive_processor.cpp
-    pipeline/render_target/cache.cpp
-    shared_memory.cpp
-    pipeline/texture/cache.cpp
-    pipeline/shader/interpreter.cpp
-    pipeline/shader/translator.cpp
-    pipeline/shader/translator_disasm.cpp
-)
-
 # Only the shared Xenos/shader/texture units that rexgpu-native actually uses:
 # excluding plugin_main.cpp plus unused Xenos emulation modules (render target
 # cache, primitive processor, shader interpreter, draw extent estimator, packet
@@ -46,6 +20,23 @@ set(REXGPU_NATIVE_BASE_SOURCES
     util/draw.cpp
     pipeline/shader/translator.cpp
     pipeline/shader/translator_disasm.cpp
+)
+
+# rexgpu-xenos is rexgpu-native's shared units plus its own copy of plugin_main.cpp
+# and the Xenos-only emulation modules above.
+set(REXGPU_XENOS_SOURCES
+    plugin_main.cpp
+
+    ${REXGPU_NATIVE_BASE_SOURCES}
+
+    util/draw_extent_estimator.cpp
+    packet_disassembler.cpp
+    primitive_processor.cpp
+    pipeline/render_target/cache.cpp
+    shared_memory.cpp
+    pipeline/texture/cache.cpp
+    pipeline/shader/interpreter.cpp
+    sampler_info.cpp
 )
 
 # SPIR-V shader translation
