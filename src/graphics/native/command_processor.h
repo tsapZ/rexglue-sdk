@@ -188,8 +188,11 @@ class NativeCommandProcessor : public CommandProcessor {
   void RecordSharedVertexRestore(const QueuedSharedVertexRestore& restore);
   bool CaptureResolveImage(ColorImage& image, VkOffset2D src_offset, VkExtent2D src_extent,
                            uint32_t scale_x, uint32_t scale_y, std::vector<uint8_t>& pixels_out);
+  // `destination`, `offset` and `extent` are copies: capturing moves pending_, which holds the
+  // queued resolve, into a frame slot that is then cleared.
   bool ReadBackResolve(const draw_util::ResolveInfo& copy, uint32_t address, uint32_t pitch,
-                       const QueuedResolve& resolve, uint32_t scale_x, uint32_t scale_y);
+                       std::shared_ptr<ColorImage> destination, VkOffset2D offset,
+                       VkExtent2D extent, uint32_t scale_x, uint32_t scale_y);
   // Copies memexported ranges from the shared vertex buffer back to guest
   // memory, waiting for the GPU.
   bool ReadBackMemexport(std::span<const draw_util::MemExportRange> ranges);

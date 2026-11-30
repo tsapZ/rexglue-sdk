@@ -2776,8 +2776,9 @@ bool NativeCommandProcessor::IssueCopy() {
   if (rgba8_readback_eligible) {
     if (GetReadbackResolveMode(false) == ReadbackResolveMode::kFull &&
         IsResolveReadbackWanted(copy.copy_dest_extent_start, copy.copy_dest_extent_length)) {
-      return ReadBackResolve(copy, resolve_address, copy_dest_pitch,
-                             std::get<QueuedResolve>(pending_[resolve_index]), sx, sy);
+      const auto& resolve = std::get<QueuedResolve>(pending_[resolve_index]);
+      return ReadBackResolve(copy, resolve_address, copy_dest_pitch, resolve.destination,
+                             resolve.destination_offset, resolve.extent, sx, sy);
     }
     NoteResolvedRange(copy.copy_dest_extent_start, copy.copy_dest_extent_length, 32, copy_scaled);
   }
@@ -3320,7 +3321,8 @@ bool NativeCommandProcessor::ReadBackMemexport(
 }
 
 bool NativeCommandProcessor::ReadBackResolve(const draw_util::ResolveInfo& copy, uint32_t address,
-                                             uint32_t pitch, const QueuedResolve& resolve,
+                                             uint32_t pitch, std::shared_ptr<ColorImage> destination,
+                                             VkOffset2D offset, VkExtent2D extent,
                                              uint32_t scale_x, uint32_t scale_y) {
   const uint32_t end = copy.copy_dest_extent_start + copy.copy_dest_extent_length;
   const auto access = memory_->GetPhysicalHeap()->QueryRangeAccess(address, end - 1);
@@ -3328,12 +3330,11 @@ bool NativeCommandProcessor::ReadBackResolve(const draw_util::ResolveInfo& copy,
     return true;
   }
   std::vector<uint8_t> pixels;
-  if (!CaptureResolveImage(*resolve.destination, resolve.destination_offset, resolve.extent,
-                           scale_x, scale_y, pixels)) {
+  if (!CaptureResolveImage(*destination, offset, extent, scale_x, scale_y, pixels)) {
     return false;
   }
-  const ResolveRectangle rect{copy.copy_dest_x, copy.copy_dest_y, resolve.extent.width / scale_x,
-                              resolve.extent.height / scale_y};
+  const ResolveRectangle rect{copy.copy_dest_x, copy.copy_dest_y, extent.width / scale_x,
+                              extent.height / scale_y};
   const bool stored = StoreTiledResolveRgba8({memory_->TranslatePhysical(address), end - address},
                                              pitch, rect, copy.copy_dest_info.copy_dest_endian,
                                              pixels);
