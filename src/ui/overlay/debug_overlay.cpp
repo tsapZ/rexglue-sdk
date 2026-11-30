@@ -10,12 +10,18 @@
  *              See LICENSE file in the project root for full license text.
  */
 #include <rex/ui/overlay/debug_overlay.h>
+#include <rex/cvar.h>
 #include <rex/version.h>
 #include <imgui.h>
 #ifdef REXGLUE_ENABLE_PERF_COUNTERS
 #include <rex/perf/counter.h>
 #include <cinttypes>
 #endif
+
+REXCVAR_DEFINE_BOOL(debug_overlay_build_stamp, true, "UI",
+                    "The debug overlay draws the build stamp at the bottom of the screen");
+REXCVAR_DEFINE_BOOL(debug_overlay_compact, false, "UI",
+                    "The debug overlay shows only the guest frame rate, in a small frameless box");
 
 namespace rex::ui {
 
@@ -25,6 +31,23 @@ DebugOverlayDialog::DebugOverlayDialog(ImGuiDrawer* imgui_drawer, FrameStatsProv
 DebugOverlayDialog::~DebugOverlayDialog() {}
 
 void DebugOverlayDialog::OnDraw(ImGuiIO& io) {
+  if (REXCVAR_GET(debug_overlay_compact)) {
+    // Only the frame rate, for a game that offers the overlay as its FPS display.
+    ImGui::SetNextWindowPos(ImVec2(10, 10), ImGuiCond_Always);
+    ImGui::SetNextWindowBgAlpha(0.5f);
+    if (ImGui::Begin("##fps_only", nullptr,
+                     ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
+                         ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_AlwaysAutoResize)) {
+      const FrameStats stats = stats_provider_ ? stats_provider_() : FrameStats{};
+      if (stats.frame_count > 0) {
+        ImGui::Text("%.0f FPS", stats.fps);
+      } else {
+        ImGui::TextUnformatted("- FPS");
+      }
+    }
+    ImGui::End();
+    return;
+  }
   ImGui::SetNextWindowPos(ImVec2(10, 10), ImGuiCond_FirstUseEver);
 #ifdef REXGLUE_ENABLE_PERF_COUNTERS
   ImGui::SetNextWindowSize(ImVec2(280, 280), ImGuiCond_FirstUseEver);
@@ -88,6 +111,7 @@ void DebugOverlayDialog::OnDraw(ImGuiIO& io) {
   ImGui::End();
 
   // Build stamp watermark -- centered near bottom of screen
+  if (!REXCVAR_GET(debug_overlay_build_stamp)) return;
   auto text_size = ImGui::CalcTextSize(REXGLUE_BUILD_STAMP);
   float padding = ImGui::GetStyle().WindowPadding.x * 2.0f;
   float bottom_offset = io.DisplaySize.y * 0.03f;
