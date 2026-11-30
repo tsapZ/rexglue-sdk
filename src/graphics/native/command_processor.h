@@ -166,9 +166,11 @@ class NativeCommandProcessor : public CommandProcessor {
   bool BeginCommands();
   size_t RecordPending();
   bool SubmitCommands();
-  // Drops a recording that never reached the queue. The image layout trackers and upload flags
-  // already describe its work, so every cache built on them is rebuilt.
+  // Drops a recording that never reached the queue (or whose readback could not be retired). The
+  // image layout trackers and upload flags already describe its work, so every cache built on
+  // them is rebuilt; pipelines are kept.
   void AbandonRecording();
+  void ClearCachesKeepingPipelines(bool keep_pipelines);
   void FreeResolveDescriptors(std::span<const FrameCommand> commands);
   struct PendingImageEvent {
     uint32_t cmd_idx = 0;
@@ -492,6 +494,9 @@ class NativeCommandProcessor : public CommandProcessor {
   std::vector<DrawTextureOp> pending_texture_ops_;
   std::vector<std::shared_ptr<CachedTexture>> pending_kept_textures_;
   std::vector<std::shared_ptr<ColorImage>> pending_kept_images_;
+  // A submitted readback copy outlived its successful wait for its fence, so it may still be
+  // running when AbandonRecording drops what it uses.
+  bool readback_retire_failed_ = false;
   DrawBindingsViewPurger view_purger_{};
   // Reused by IssueDraw so decoding guest indices and building DrawInput do not allocate per draw.
   std::vector<uint32_t> scratch_indices_;

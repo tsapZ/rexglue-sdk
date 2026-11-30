@@ -1038,7 +1038,9 @@ void NativeCommandProcessor::WatchPhysicalRange(uint32_t address, uint32_t lengt
   }
 }
 
-void NativeCommandProcessor::ClearCaches() {
+void NativeCommandProcessor::ClearCaches() { ClearCachesKeepingPipelines(false); }
+
+void NativeCommandProcessor::ClearCachesKeepingPipelines(bool keep_pipelines) {
   CommandProcessor::ClearCaches();
   if (!vulkan_device_) {
     return;
@@ -1062,12 +1064,16 @@ void NativeCommandProcessor::ClearCaches() {
   const auto& vk = vulkan_device_->functions();
   const VkDevice device = vulkan_device_->device();
   view_purger_.context = nullptr;
-  for (const auto& entry : pipelines_) {
-    vk.vkDestroyPipeline(device, entry.second, nullptr);
+  // A pipeline outlives the draw binding layouts it was created with: the bindings made next are
+  // defined identically, so they stay compatible.
+  if (!keep_pipelines) {
+    for (const auto& entry : pipelines_) {
+      vk.vkDestroyPipeline(device, entry.second, nullptr);
+    }
+    pipelines_.clear();
+    pipeline_count_ = 0;
+    saved_pipeline_count_ = 0;
   }
-  pipelines_.clear();
-  pipeline_count_ = 0;
-  saved_pipeline_count_ = 0;
   draw_bindings_.clear();
   texture_cache_->ClearSamplers();
   target_cache_->Clear();
@@ -2884,7 +2890,16 @@ bool NativeCommandProcessor::CaptureResolveImage(ColorImage& image, VkOffset2D s
   image.Transition(command_buffer_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, kAllShaderReadStages,
                    VK_ACCESS_SHADER_READ_BIT);
   const uint32_t frame = current_frame_;
-  if (!SubmitCommands() || !RetireAllSubmissions()) {
+  const bool submitted = SubmitCommands();
+  if (!submitted && !frames_[frame].submitted) {
+    // AbandonRecording returned the command pool to the initial state, so the command buffer no
+    // longer uses the readback or the image.
+    return false;
+  }
+  if (!RetireAllSubmissions()) {
+    // The copy may still use them, and the readback releases its buffer when destroyed.
+    readback_retire_failed_ = true;
+    AbandonRecording();
     return false;
   }
   const auto mapped = readback->Map(frames_[frame].fence);
@@ -3317,6 +3332,7 @@ bool NativeCommandProcessor::ReadBackMemexport(
                  total_size);
     return false;
   }
+  // Released only once no submission can use the buffer.
   const auto release = [&] {
     vk.vkDestroyBuffer(device, buffer, nullptr);
     vk.vkFreeMemory(device, memory, nullptr);
@@ -3345,8 +3361,19 @@ bool NativeCommandProcessor::ReadBackMemexport(
   void* mapped = nullptr;
   const VkMappedMemoryRange whole{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, memory, 0,
                                   VK_WHOLE_SIZE};
-  if (!SubmitCommands() || !RetireAllSubmissions() ||
-      vk.vkMapMemory(device, memory, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS) {
+  if (!SubmitCommands()) {
+    release();
+    return false;
+  }
+  if (!RetireAllSubmissions()) {
+    // The copy may still be running on the shared vertex buffer and the readback buffer.
+    // AbandonRecording waits for it, and every other submission using them, before the release.
+    readback_retire_failed_ = true;
+    AbandonRecording();
+    release();
+    return false;
+  }
+  if (vk.vkMapMemory(device, memory, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS) {
     release();
     return false;
   }
@@ -4691,6 +4718,14 @@ void NativeCommandProcessor::FreeResolveDescriptors(std::span<const FrameCommand
 
 void NativeCommandProcessor::AbandonRecording() {
   const auto& vk = vulkan_device_->functions();
+  // A readback whose retire this gives up on may still copy into the images that recording kept
+  // alive. Waiting for the queue the copy was submitted to ends it before any of them is
+  // dropped below.
+  if (readback_retire_failed_) {
+    readback_retire_failed_ = false;
+    auto queue = vulkan_device_->AcquireQueue(vulkan_device_->queue_family_graphics_compute(), 0);
+    vk.vkQueueWaitIdle(queue.queue());
+  }
   // Returns the command buffer to the initial state whether or not it was ended. The slot's
   // fence was reset by BeginCommands and stays unsignaled; the slot is not marked submitted.
   vk.vkResetCommandPool(vulkan_device_->device(), frames_[current_frame_].command_pool, 0);
@@ -4703,7 +4738,9 @@ void NativeCommandProcessor::AbandonRecording() {
   pending_kept_images_.clear();
   ResetCurrentRunVertexReads();
   presented_.reset();
-  ClearCaches();
+  // The image layout trackers and upload flags already describe the abandoned work, so every
+  // cache built on them is rebuilt. Pipelines do not depend on them and are kept.
+  ClearCachesKeepingPipelines(true);
 }
 
 bool NativeCommandProcessor::FlushPendingIfFull() {
