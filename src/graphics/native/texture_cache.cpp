@@ -478,10 +478,13 @@ bool NativeTextureCache::ReadTextures(const SpirvShader& shader, bool vertex, Dr
     std::array<uint32_t, 6> raw_dwords{};
     std::memcpy(raw_dwords.data(), &regs_.values[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + slot * 6],
                 sizeof(raw_dwords));
+    // The non_seamless_cube_map setting goes into the sampler too, so toggling it at run time
+    // must not hit samplers made with the old setting.
     const uint32_t overrides = uint32_t(sampler.min_filter) |
                                (uint32_t(sampler.mag_filter) << 4) |
                                (uint32_t(sampler.mip_filter) << 8) |
-                               (uint32_t(sampler.aniso_filter) << 12);
+                               (uint32_t(sampler.aniso_filter) << 12) |
+                               (uint32_t(REXCVAR_GET(non_seamless_cube_map)) << 16);
     uint64_t sh = (uint64_t(raw_dwords[0]) | (uint64_t(raw_dwords[1]) << 32)) * 0x9E3779B97F4A7C15ull;
     sh ^= (uint64_t(raw_dwords[2]) | (uint64_t(raw_dwords[3]) << 32)) * 0xBF58476D1CE4E5B9ull;
     sh ^= (uint64_t(raw_dwords[4]) | (uint64_t(raw_dwords[5]) << 32)) * 0x94D049BB133111EBull;
