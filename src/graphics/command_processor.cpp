@@ -1036,6 +1036,10 @@ uint32_t CommandProcessor::ExecutePrimaryBuffer(uint32_t read_index, uint32_t wr
   reader.set_write_offset(write_index * sizeof(uint32_t));
   do {
     if (!ExecutePacket(&reader)) {
+      if (!worker_running_) {
+        // A wait packet stopped because the worker is shutting down: not a bad packet.
+        break;
+      }
       // This probably should be fatal - but we're going to continue anyways.
       REXGPU_ERROR("**** PRIMARY RINGBUFFER: Failed to execute packet.");
       assert_always();
@@ -1056,6 +1060,10 @@ void CommandProcessor::ExecuteIndirectBuffer(uint32_t ptr, uint32_t count) {
   reader.set_write_offset(count * sizeof(uint32_t));
   do {
     if (!ExecutePacket(&reader)) {
+      if (!worker_running_) {
+        // A wait packet stopped because the worker is shutting down: not a bad packet.
+        break;
+      }
       // Return up a level if we encounter a bad packet.
       REXGPU_ERROR("**** INDIRECT RINGBUFFER: Failed to execute packet.");
       assert_always();
@@ -1070,6 +1078,10 @@ void CommandProcessor::ExecutePacket(uint32_t ptr, uint32_t count) {
   reader.set_write_offset(count * sizeof(uint32_t));
   do {
     if (!ExecutePacket(&reader)) {
+      if (!worker_running_) {
+        // A wait packet stopped because the worker is shutting down: not a bad packet.
+        break;
+      }
       REXGPU_ERROR("**** ExecutePacket: Failed to execute packet.");
       assert_always();
       break;
