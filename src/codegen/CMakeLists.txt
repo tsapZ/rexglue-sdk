@@ -85,7 +85,11 @@ add_custom_target(embed_templates DEPENDS ${EMBEDDED_HEADERS})
 # module anew, not only a template change or a new version number. The header is rewritten only when the hash changes.
 file(GLOB_RECURSE CODEGEN_HEADER_FILES CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/*.h" "${REXGLUE_ROOT}/include/rex/codegen/*.h")
-set(CODEGEN_HASHED_FILES ${CODEGEN_HEADER_FILES})
+# The PowerPC decoder the generator links (thirdparty/disasm): how an instruction is decoded is part of how it is
+# generated (review of the fingerprint fix, 2026-11-30).
+file(GLOB CODEGEN_DECODER_FILES CONFIGURE_DEPENDS
+    "${REXGLUE_ROOT}/thirdparty/disasm/*.c" "${REXGLUE_ROOT}/thirdparty/disasm/*.h")
+set(CODEGEN_HASHED_FILES ${CODEGEN_HEADER_FILES} ${CODEGEN_DECODER_FILES})
 foreach(source IN LISTS CODEGEN_CORE_SOURCES CODEGEN_PPC_SOURCES CODEGEN_BUILDER_SOURCES)
     list(APPEND CODEGEN_HASHED_FILES "${CMAKE_CURRENT_SOURCE_DIR}/${source}")
 endforeach()
