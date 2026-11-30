@@ -8,6 +8,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -27,6 +28,7 @@
 #include "index_cache.h"
 #include "memexport_tracker.h"
 #include "output_gamma.h"
+#include "pipeline_creation.h"
 #include "shared_vertex_memory.h"
 #include "target_cache.h"
 #include "texture_cache.h"
@@ -245,15 +247,31 @@ class NativeCommandProcessor : public CommandProcessor {
   // written on another thread (skipped while a previous background write still runs); otherwise
   // it is written before returning, after any background write finished.
   void SavePipelineCache(bool background = false);
+  // Waits for every creation job, so the pipeline cache and the layouts the jobs read can be
+  // destroyed afterwards.
+  void WaitForPipelineJobs();
+  // Waits for the creation jobs, destroys the cached pipelines, and resets the counters built
+  // from them.
+  void DestroyCachedPipelines();
+  // Adds the creation time of the jobs that finished since the previous call, and advances the
+  // counts read when deciding whether to save the pipeline cache.
+  void TakePipelineStats();
 
   ui::vulkan::VulkanDevice* vulkan_device_ = nullptr;
   VmaAllocator vma_allocator_ = VK_NULL_HANDLE;
   PFN_vkGetPipelineCacheData get_pipeline_cache_data_ = nullptr;
   PFN_vkMergePipelineCaches merge_pipeline_caches_ = nullptr;
   std::filesystem::path pipeline_cache_path_;
-  std::timed_mutex pipeline_cache_mutex_;
-  // Pipeline counts, read by FlushShaderStorage on the UI thread while the worker inserts into
-  // pipelines_ (which only the worker touches).
+  // Shared by pipeline creation (shared) and by merges and cache data reads (exclusive). Saved
+  // pipeline cache data and merges are externally synchronized against creation; creations do
+  // not wait for each other.
+  std::shared_timed_mutex pipeline_cache_mutex_;
+  // Graphics pipeline creation threads. Reset after the passes that point into the pipeline cache
+  // are gone; its destructor drains the jobs it accepted before returning, and the cache and
+  // bindings it reads are destroyed after this in ShutdownContext.
+  std::unique_ptr<PipelineCreationQueue> pipeline_creation_;
+  // Pipelines created successfully and still cached. Written by the worker when it takes the
+  // jobs' statistics (TakePipelineStats), read by FlushShaderStorage on the UI thread.
   std::atomic<size_t> pipeline_count_{0};
   std::atomic<size_t> saved_pipeline_count_{0};
   // The background pipeline cache write, guarded by pipeline_cache_mutex_. Declared after what the
@@ -331,10 +349,14 @@ class NativeCommandProcessor : public CommandProcessor {
   std::atomic<uint64_t> stat_watch_fault_pages_{0};
   uint64_t stat_watch_arms_ = 0;
   uint64_t stat_watch_arm_pages_ = 0;
-  // Pipelines created while queueing draws: count, time in creation, longest single one.
+  // Pipelines created: how many, how long the command processor was blocked on them, the
+  // longest single block, and the creation time summed over the creation threads.
   uint64_t stat_pipelines_created_ = 0;
   uint64_t stat_pipeline_us_ = 0;
   uint64_t stat_pipeline_max_us_ = 0;
+  uint64_t stat_pipeline_job_us_ = 0;
+  // Draws dropped because their pipeline could not be created.
+  uint64_t stat_draws_dropped_ = 0;
   std::vector<uint64_t> shader_pages_;
   // Pages whose address-cached shaders were invalidated by guest writes (microcode next to data the
   // game rewrites, such as command buffers). Shaders there are looked up by microcode hash and not

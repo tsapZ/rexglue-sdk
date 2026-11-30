@@ -5,8 +5,10 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <span>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <rex/graphics/pipeline/shader/spirv_translator.h>
@@ -17,6 +19,7 @@
 
 #include "color_image.h"
 #include "draw_input.h"
+#include "pipeline_creation.h"
 
 namespace rex::graphics::native {
 
@@ -219,45 +222,9 @@ struct DrawInput {
   }
 };
 
-// DrawPipelineKey and DrawPipelineKeyHash are defined in draw_input.h.
+// DrawPipelineKey and DrawPipelineKeyHash are defined in draw_input.h; DrawPipelines (the
+// pipeline cache keyed by them) is in pipeline_creation.h.
 
-struct DrawPipelines {
-  static constexpr size_t kFastCacheSize = 64;
-  struct FastSlot {
-    uint64_t epoch = 0;
-    DrawPipelineKey key{};
-    VkPipeline pipeline = VK_NULL_HANDLE;
-  };
-  std::unordered_map<DrawPipelineKey, VkPipeline, DrawPipelineKeyHash> map;
-  uint64_t fast_epoch_ = 1;
-  std::array<FastSlot, kFastCacheSize> fast_cache_{};
-
-  VkPipeline FindOrNull(const DrawPipelineKey& key) {
-    const size_t idx = DrawPipelineKeyHash{}(key) & (kFastCacheSize - 1);
-    auto& slot = fast_cache_[idx];
-    if (slot.epoch == fast_epoch_ && slot.key == key) {
-      return slot.pipeline;
-    }
-    if (auto it = map.find(key); it != map.end()) {
-      slot = {fast_epoch_, key, it->second};
-      return it->second;
-    }
-    return VK_NULL_HANDLE;
-  }
-  void Insert(const DrawPipelineKey& key, VkPipeline pipeline) {
-    map.emplace(key, pipeline);
-    fast_cache_[DrawPipelineKeyHash{}(key) & (kFastCacheSize - 1)] = {fast_epoch_, key, pipeline};
-  }
-  size_t size() const { return map.size(); }
-  void clear() {
-    map.clear();
-    ++fast_epoch_;
-  }
-  auto begin() { return map.begin(); }
-  auto end() { return map.end(); }
-  auto begin() const { return map.begin(); }
-  auto end() const { return map.end(); }
-};
 constexpr size_t kDrawUploadPageSize = 16 * 1024 * 1024;
 constexpr VkBufferUsageFlags kDrawUploadUsage =
     VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
@@ -359,6 +326,11 @@ struct DrawBindings {
   std::array<std::vector<std::pair<size_t, uint64_t>>, 2> retired_texture_sets_;
   std::array<std::array<std::vector<size_t>, 2>, kPendingTextureSetSlot + 1> ephemeral_texture_sets_;
 };
+
+// Copies SPIR-V for a pipeline creation job, which must not read the translator's storage; false
+// if it is not a whole number of instructions (no shader module can be made from it).
+bool CopyShaderBinary(std::span<const uint8_t> binary, std::vector<uint8_t>& out);
+bool CopyShaderBinary(const Shader::Translation& translation, std::vector<uint8_t>& out);
 
 // Keyed by {shared buffer count, vertex images, vertex samplers, pixel images,
 // pixel samplers}.
@@ -510,12 +482,19 @@ class DrawPass {
                   ui::vulkan::VulkanUploadBufferPool& uploads, uint64_t submission,
                   uint64_t retired_submission, uint32_t frame_slot = 0,
                   VkBuffer shared_vertex_buffer = VK_NULL_HANDLE,
-                  std::timed_mutex* pipeline_cache_mutex = nullptr,
+                  PipelineCreationQueue* pipeline_creation = nullptr,
+                  std::shared_timed_mutex* pipeline_cache_mutex = nullptr,
                   const PreuploadedConstants* preuploaded_constants = nullptr,
                   DepthResolve* depth_resolve = nullptr,
                   std::vector<DrawTextureOp>* texture_ops = nullptr);
-  // Records only the binds and dynamic state that differ from `state`.
-  void Record(VkCommandBuffer commands, VkExtent2D extent, DrawRenderState& state);
+  // Records only the binds and dynamic state that differ from `state`. Waits for the pipeline if
+  // a creation thread is still making it. False if the pipeline could not be created, in which
+  // case the draw is dropped as when creation failed while the draw was queued, and no command
+  // was added for it.
+  bool Record(VkCommandBuffer commands, VkExtent2D extent, DrawRenderState& state);
+  // The time this pass blocked on its pipeline since the previous call; the command processor
+  // adds it to the pipeline statistics.
+  uint64_t TakePipelineWaitNs() { return std::exchange(pipeline_wait_ns_, 0); }
   const draw_util::ViewportInfo& viewport() const { return viewport_; }
   const draw_util::Scissor& scissor() const { return scissor_; }
   bool clip_disable() const { return clip_disable_; }
@@ -527,6 +506,8 @@ class DrawPass {
 
  private:
   void Release();
+  // Resolves pipeline_ if it is pending, leaving it null when the pipeline failed.
+  VkPipeline ResolvePipeline();
 
   const ui::vulkan::VulkanDevice* device_;
   VmaAllocator allocator_;
@@ -539,6 +520,11 @@ class DrawPass {
   std::array<VkDescriptorSet, 4> sets_{};
   std::array<uint32_t, SpirvShaderTranslator::kConstantBufferCount> dynamic_offsets_{};
   VkPipeline pipeline_ = VK_NULL_HANDLE;
+  // The cache entry pipeline_ comes from. It points into DrawPipelines, which outlives every
+  // pass of a frame; the map is only cleared after all passes have been destroyed.
+  PendingPipeline* pending_pipeline_ = nullptr;
+  // Time Initialize or Record blocked on the pipeline.
+  uint64_t pipeline_wait_ns_ = 0;
   std::array<float, 4> blend_constants_{};
   VkBuffer buffer_ = VK_NULL_HANDLE;
   VkDeviceMemory buffer_memory_ = VK_NULL_HANDLE;

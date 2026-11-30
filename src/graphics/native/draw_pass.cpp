@@ -1,6 +1,7 @@
 #include "draw_pass.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <utility>
 
@@ -17,28 +18,6 @@ using Translator = SpirvShaderTranslator;
 
 // Both vertex and pixel shaders sample textures; compute resolves also read/write views.
 constexpr VkPipelineStageFlags kTextureStages = kAllShaderReadStages;
-
-VkShaderModule CreateShaderModule(const ui::vulkan::VulkanDevice& device, const uint32_t* code,
-                                  size_t size) {
-  VkShaderModuleCreateInfo info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-  info.codeSize = size;
-  info.pCode = code;
-  VkShaderModule module = VK_NULL_HANDLE;
-  return device.functions().vkCreateShaderModule(device.device(), &info, nullptr, &module) ==
-                 VK_SUCCESS
-             ? module
-             : VK_NULL_HANDLE;
-}
-
-VkShaderModule CreateShaderModule(const ui::vulkan::VulkanDevice& device,
-                                  const Shader::Translation& translation) {
-  const auto& binary = translation.translated_binary();
-  if (binary.empty() || binary.size() % sizeof(uint32_t)) {
-    return VK_NULL_HANDLE;
-  }
-  return CreateShaderModule(device, reinterpret_cast<const uint32_t*>(binary.data()),
-                            binary.size());
-}
 
 }  // namespace
 
@@ -675,6 +654,8 @@ DrawPass& DrawPass::operator=(DrawPass&& other) noexcept {
   sets_ = other.sets_;
   dynamic_offsets_ = other.dynamic_offsets_;
   pipeline_ = other.pipeline_;
+  pending_pipeline_ = std::exchange(other.pending_pipeline_, nullptr);
+  pipeline_wait_ns_ = std::exchange(other.pipeline_wait_ns_, 0);
   blend_constants_ = other.blend_constants_;
   buffer_ = other.buffer_;
   buffer_memory_ = std::exchange(other.buffer_memory_, VkDeviceMemory(VK_NULL_HANDLE));
@@ -745,7 +726,8 @@ bool DrawPass::Initialize(const DrawInput& input, const IndexBinding& index_bind
                           DrawPipelines& pipelines, DrawBindingCache& binding_cache,
                           ui::vulkan::VulkanUploadBufferPool& uploads, uint64_t submission,
                           uint64_t retired_submission, uint32_t frame_slot,
-                          VkBuffer shared_vertex_buffer, std::timed_mutex* pipeline_cache_mutex,
+                          VkBuffer shared_vertex_buffer, PipelineCreationQueue* pipeline_creation,
+                          std::shared_timed_mutex* pipeline_cache_mutex,
                           const PreuploadedConstants* preuploaded_constants,
                           DepthResolve* depth_resolve, std::vector<DrawTextureOp>* texture_ops) {
   const auto& vk = device_->functions();
@@ -1224,99 +1206,83 @@ bool DrawPass::Initialize(const DrawInput& input, const IndexBinding& index_bind
                     ((uint64_t(color.alphaBlendOp) & 0x7u) << 40) |
                     ((uint64_t(color.colorWriteMask) & 0xFu) << 43);
   }
-  if (const VkPipeline cached = pipelines.FindOrNull(key)) {
-    pipeline_ = cached;
+  if (PendingPipeline* const cached = pipelines.FindOrNull(key)) {
+    // Ready, or still being created (or failed) for an earlier draw with the same key: reused
+    // rather than created again, and waited for when this draw is recorded.
+    pending_pipeline_ = cached;
     ops_guard.committed = true;
     return true;
   }
 
-  const VkShaderModule vs = CreateShaderModule(*device_, vertex);
-  VkShaderModule ps = VK_NULL_HANDLE;
+  auto job = std::make_shared<PendingPipeline>(key);
+  job->device = device;
+  job->pipeline_cache = pipeline_cache;
+  job->layout = bindings_->pipeline_layout;
+  const bool fragment_required = pixel || input.edram_depth_clear_color;
+  bool has_fragment = false;
   if (input.edram_depth_clear_color) {
-    ps = CreateShaderModule(*device_, kEdramDepthClear, sizeof(kEdramDepthClear));
+    const std::span<const uint8_t> clear_binary(
+        reinterpret_cast<const uint8_t*>(kEdramDepthClear), sizeof(kEdramDepthClear));
+    has_fragment = CopyShaderBinary(clear_binary, job->ps_code);
   } else if (pixel) {
-    ps = CreateShaderModule(*device_, *pixel);
+    has_fragment = CopyShaderBinary(*pixel, job->ps_code);
   }
-  const bool has_fragment = ps != VK_NULL_HANDLE;
-  if (!vs || ((pixel || input.edram_depth_clear_color) && !has_fragment)) {
-    vk.vkDestroyShaderModule(device, vs, nullptr);
-    vk.vkDestroyShaderModule(device, ps, nullptr);
+  job->stage_count = has_fragment ? 2 : 1;
+  job->pipeline.stageCount = job->stage_count;
+  job->pipeline.layout = job->layout;
+  if (!CopyShaderBinary(vertex, job->vs_code) || (fragment_required && !has_fragment)) {
+    // Known now, so the draw is not queued (and its texture ops are rolled back), as before
+    // creation moved to threads. Nothing is cached: the key is tried again by the next draw.
     return false;
   }
-  const std::array<VkPipelineShaderStageCreateInfo, 2> stages{{
-      {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT,
-       vs, "main"},
-      {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
-       VK_SHADER_STAGE_FRAGMENT_BIT, ps, "main"},
-  }};
-  const VkPipelineVertexInputStateCreateInfo vertex_info{
-      VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
-  VkPipelineInputAssemblyStateCreateInfo assembly{
-      VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
-  assembly.topology = input.topology;
-  assembly.primitiveRestartEnable = input.primitive_restart;
-  VkPipelineViewportStateCreateInfo viewport_info{
-      VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
-  viewport_info.viewportCount = viewport_info.scissorCount = 1;
-  VkPipelineRasterizationStateCreateInfo raster{
-      VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
-  raster.polygonMode = VK_POLYGON_MODE_FILL;
-  raster.depthClampEnable = input.depth_clamp_enable ? VK_TRUE : VK_FALSE;
-  raster.rasterizerDiscardEnable = input.rasterizer_discard ? VK_TRUE : VK_FALSE;
-  raster.depthBiasEnable = depth_bias_enable_ ? VK_TRUE : VK_FALSE;
-  raster.frontFace = input.front_face;
-  raster.cullMode = input.cull;
-  raster.lineWidth = 1.0f;
-  VkPipelineMultisampleStateCreateInfo samples{
-      VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
-  samples.rasterizationSamples = input.samples;
-  VkPipelineColorBlendStateCreateInfo blend{
-      VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
-  blend.attachmentCount = input.color_count;
-  blend.pAttachments = input.blend.data();
-  const std::array dynamic_states{
-      VK_DYNAMIC_STATE_VIEWPORT,           VK_DYNAMIC_STATE_SCISSOR,
-      VK_DYNAMIC_STATE_DEPTH_BIAS,         VK_DYNAMIC_STATE_BLEND_CONSTANTS,
-      VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK,
-      VK_DYNAMIC_STATE_STENCIL_REFERENCE};
-  VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
-  dynamic.dynamicStateCount = uint32_t(dynamic_states.size());
-  dynamic.pDynamicStates = dynamic_states.data();
-  VkPipelineRenderingCreateInfo rendering{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
-  rendering.colorAttachmentCount = blend.attachmentCount;
-  rendering.pColorAttachmentFormats = input.color_formats.data();
-  rendering.depthAttachmentFormat = input.depth_format;
-  rendering.stencilAttachmentFormat = input.depth_format;
-  VkGraphicsPipelineCreateInfo pipeline{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
-  pipeline.pNext = &rendering;
-  pipeline.stageCount = has_fragment ? uint32_t(stages.size()) : 1;
-  pipeline.pStages = stages.data();
-  pipeline.pVertexInputState = &vertex_info;
-  pipeline.pInputAssemblyState = &assembly;
-  pipeline.pViewportState = &viewport_info;
-  pipeline.pRasterizationState = &raster;
-  pipeline.pMultisampleState = &samples;
-  pipeline.pDepthStencilState = &input.depth_stencil;
-  pipeline.pColorBlendState = &blend;
-  pipeline.pDynamicState = &dynamic;
-  pipeline.layout = bindings_->pipeline_layout;
-  VkResult result;
-  if (pipeline_cache_mutex) {
-    std::lock_guard<std::timed_mutex> lock(*pipeline_cache_mutex);
-    result =
-        vk.vkCreateGraphicsPipelines(device, pipeline_cache, 1, &pipeline, nullptr, &pipeline_);
+  job->assembly.topology = input.topology;
+  job->assembly.primitiveRestartEnable = input.primitive_restart;
+  job->raster.depthClampEnable = input.depth_clamp_enable ? VK_TRUE : VK_FALSE;
+  job->raster.rasterizerDiscardEnable = input.rasterizer_discard ? VK_TRUE : VK_FALSE;
+  job->raster.depthBiasEnable = depth_bias_enable_ ? VK_TRUE : VK_FALSE;
+  job->raster.frontFace = input.front_face;
+  job->raster.cullMode = input.cull;
+  job->multisample.rasterizationSamples = input.samples;
+  job->depth_stencil = input.depth_stencil;
+  job->attachments = input.blend;
+  job->blend.attachmentCount = input.color_count;
+  job->color_formats = input.color_formats;
+  job->rendering.colorAttachmentCount = input.color_count;
+  job->rendering.depthAttachmentFormat = input.depth_format;
+  job->rendering.stencilAttachmentFormat = input.depth_format;
+  // The pointers in the create-info point into the job, which the cache keeps alive until the
+  // pipeline cache is cleared, so the job can be handed to a creation thread.
+  pending_pipeline_ = pipelines.Insert(key, job);
+  if (pipeline_creation) {
+    pipeline_creation->Push(std::move(job));
   } else {
-    result =
-        vk.vkCreateGraphicsPipelines(device, pipeline_cache, 1, &pipeline, nullptr, &pipeline_);
+    // Created here, on the recording thread, exactly when and where it was before.
+    const auto create_start = std::chrono::steady_clock::now();
+    CreatePendingPipelineJob(*device_, *pending_pipeline_, pipeline_cache_mutex);
+    pipeline_wait_ns_ += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                      std::chrono::steady_clock::now() - create_start)
+                                      .count());
+    VkPipeline created = VK_NULL_HANDLE;
+    uint64_t ignored_wait_ns = 0;
+    if (!pending_pipeline_->Wait(created, ignored_wait_ns)) {
+      return false;
+    }
+    pipeline_ = created;
   }
-  vk.vkDestroyShaderModule(device, vs, nullptr);
-  vk.vkDestroyShaderModule(device, ps, nullptr);
-  if (result != VK_SUCCESS) {
-    return false;
-  }
-  pipelines.Insert(key, pipeline_);
   ops_guard.committed = true;
   return true;
+}
+
+bool CopyShaderBinary(std::span<const uint8_t> binary, std::vector<uint8_t>& out) {
+  if (binary.empty() || binary.size() % sizeof(uint32_t)) {
+    return false;
+  }
+  out.assign(binary.begin(), binary.end());
+  return true;
+}
+
+bool CopyShaderBinary(const Shader::Translation& translation, std::vector<uint8_t>& out) {
+  return CopyShaderBinary(translation.translated_binary(), out);
 }
 
 void ReleaseDrawTextureOp(const ui::vulkan::VulkanDevice& device, VmaAllocator allocator,
@@ -1434,12 +1400,32 @@ void RecordDrawTextureOp(const ui::vulkan::VulkanDevice& device, DepthResolve* d
                           0, nullptr, 1, &barrier);
 }
 
-void DrawPass::Record(VkCommandBuffer commands, VkExtent2D extent, DrawRenderState& state) {
-  // Nothing of the draw lands on the target.
+VkPipeline DrawPass::ResolvePipeline() {
+  if (pipeline_ != VK_NULL_HANDLE || !pending_pipeline_) {
+    return pipeline_;
+  }
+  VkPipeline pipeline = VK_NULL_HANDLE;
+  uint64_t wait_ns = 0;
+  if (pending_pipeline_->Wait(pipeline, wait_ns)) {
+    pipeline_ = pipeline;
+  }
+  pipeline_wait_ns_ += wait_ns;
+  return pipeline_;
+}
+
+bool DrawPass::Record(VkCommandBuffer commands, VkExtent2D extent, DrawRenderState& state) {
+  // Nothing of the draw lands on the target. Skipped without waiting for the pipeline, as when
+  // Initialize returned before making it.
   const bool culled = !viewport_.xy_extent[0] || !viewport_.xy_extent[1] ||
                       scissor_.offset[0] >= extent.width || scissor_.offset[1] >= extent.height;
+  if (!pending_pipeline_ || pending_pipeline_->invalid) {
+    return false;
+  }
   if (culled && !rasterizer_discard_ && !memexport_) {
-    return;
+    return true;
+  }
+  if (!ResolvePipeline()) {
+    return false;
   }
   const auto& vk = device_->functions();
   VkViewport viewport{float(viewport_.xy_offset[0]),
@@ -1526,6 +1512,7 @@ void DrawPass::Record(VkCommandBuffer commands, VkExtent2D extent, DrawRenderSta
   } else {
     vk.vkCmdDraw(commands, index_count_, 1, 0, 0);
   }
+  return true;
 }
 
 }  // namespace rex::graphics::native

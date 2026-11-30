@@ -25,6 +25,7 @@ add_executable(unit_tests
     graphics/shader_constant_overrides_test.cpp
     graphics/edram_layout_test.cpp
     graphics/native_draw_test.cpp
+    graphics/native_pipeline_creation_test.cpp
     codegen/codegen_writer_test.cpp
     codegen/output_partition_test.cpp
     codegen/output_stamp_test.cpp
@@ -32,6 +33,9 @@ add_executable(unit_tests
 )
 
 target_sources(unit_tests PRIVATE
+    # The pipeline creation queue and job state are pure thread code; keep them testable without
+    # the GPU plugin. The Vulkan call itself only runs through the queue's creator callback.
+    ${PROJECT_SOURCE_DIR}/src/graphics/native/pipeline_creation.cpp
     ${PROJECT_SOURCE_DIR}/src/rexglue/ui/ui.cpp
     ${PROJECT_SOURCE_DIR}/src/rexglue/ui/progress.cpp
 )
