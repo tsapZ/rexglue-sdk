@@ -1476,6 +1476,11 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
         }
       } else {
         rex::thread::MaybeYield();
+        // A register only the vblank callback writes never changes once vblanks stop at
+        // shutdown, so the short wait has to notice shutdown too.
+        if (!worker_running_) {
+          return false;
+        }
       }
     }
   } while (!matched);
