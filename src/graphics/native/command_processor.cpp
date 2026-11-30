@@ -553,6 +553,14 @@ void NativeCommandProcessor::InitializeShaderStorage(const std::filesystem::path
     return;
   }
   pipeline_cache_path_ = directory / fmt::format("{:08X}.native.vk.pcache", title_id);
+  // Temporary files of writes a crash interrupted.
+  const auto temporary_prefix = pipeline_cache_path_.filename().string() + ".";
+  for (const auto& entry : std::filesystem::directory_iterator(directory, error)) {
+    const auto name = entry.path().filename().string();
+    if (name.starts_with(temporary_prefix) && name.ends_with(".tmp")) {
+      std::filesystem::remove(entry.path(), error);
+    }
+  }
   std::ifstream file(pipeline_cache_path_, std::ios::binary);
   if (!file) {
     return;
@@ -645,8 +653,15 @@ void NativeCommandProcessor::SavePipelineCache(bool background) {
   // A file name per write: a background write and a later one never share a temporary file.
   auto temporary = path;
   temporary += fmt::format(".{}.tmp", pipeline_cache_write_count_++);
-  auto write = [this, path, temporary, bytes = std::move(bytes), pipeline_count] {
+  // Writes finish in the order their data was taken: a write that finds a newer one done skips.
+  const uint64_t sequence = ++pipeline_cache_data_sequence_;
+  auto write = [this, path, temporary, bytes = std::move(bytes), pipeline_count, sequence] {
+    std::lock_guard<std::mutex> file_lock(pipeline_cache_file_mutex_);
+    if (sequence <= pipeline_cache_written_sequence_) {
+      return;
+    }
     if (WritePipelineCacheFile(path, temporary, bytes)) {
+      pipeline_cache_written_sequence_ = sequence;
       saved_pipeline_count_.store(pipeline_count, std::memory_order_release);
     }
   };
