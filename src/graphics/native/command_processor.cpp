@@ -431,18 +431,12 @@ void NativeCommandProcessor::WaitForPipelineJobs() {
 }
 
 void NativeCommandProcessor::TakePipelineStats() {
-  // Once every pipeline has reported, nothing is walked: the cache only grows while warming up.
-  if (!pipelines_.stats_outstanding) {
-    return;
-  }
-  const auto take = [this](PendingPipeline& pipeline) {
+  // Visits only the jobs that have not reported yet; once the cache is warm the list is empty.
+  std::erase_if(pipelines_.unreported, [this](PendingPipeline* pipeline) {
     uint64_t creation_ns = 0;
     bool created = false;
-    if (!pipeline.TakeStats(creation_ns, created)) {
-      return;
-    }
-    if (pipelines_.stats_outstanding) {
-      --pipelines_.stats_outstanding;
+    if (!pipeline->TakeStats(creation_ns, created)) {
+      return false;  // Still queued or running.
     }
     stat_pipeline_job_us_ += creation_ns / 1000;
     if (created) {
@@ -450,13 +444,8 @@ void NativeCommandProcessor::TakePipelineStats() {
       last_pipeline_created_swap_ = guest_frame_count();
       pipeline_count_.fetch_add(1, std::memory_order_release);
     }
-  };
-  for (const auto& entry : pipelines_) {
-    take(*entry.second);
-  }
-  for (const auto& pipeline : pipelines_.retired) {
-    take(*pipeline);
-  }
+    return true;
+  });
 }
 
 void NativeCommandProcessor::DestroyCachedPipelines() {

@@ -120,8 +120,9 @@ struct DrawPipelines {
   // Failed jobs replaced by a new attempt. Passes queued before the replacement may still point
   // at them, so they live until the cache is cleared.
   std::vector<std::shared_ptr<PendingPipeline>> retired;
-  // Pipelines inserted whose stats were not taken yet; the stats walk is skipped at zero.
-  size_t stats_outstanding = 0;
+  // Jobs whose statistics were not taken yet: the stats pass visits only these, not the whole cache.
+  // They point into `map` or `retired`, which keep them alive until clear().
+  std::vector<PendingPipeline*> unreported;
   uint64_t fast_epoch_ = 1;
   std::array<FastSlot, kFastCacheSize> fast_cache_{};
 
@@ -139,8 +140,10 @@ struct DrawPipelines {
   }
   PendingPipeline* Insert(const DrawPipelineKey& key, std::shared_ptr<PendingPipeline> pipeline) {
     auto [it, inserted_new] = map.emplace(key, std::move(pipeline));
-    stats_outstanding += inserted_new ? 1 : 0;
     PendingPipeline* const inserted = it->second.get();
+    if (inserted_new) {
+      unreported.push_back(inserted);
+    }
     fast_cache_[DrawPipelineKeyHash{}(key) & (kFastCacheSize - 1)] = {fast_epoch_, key, inserted};
     return inserted;
   }
@@ -151,8 +154,8 @@ struct DrawPipelines {
       retired.push_back(std::move(entry));
     }
     entry = std::move(pipeline);
-    ++stats_outstanding;
     PendingPipeline* const inserted = entry.get();
+    unreported.push_back(inserted);
     fast_cache_[DrawPipelineKeyHash{}(key) & (kFastCacheSize - 1)] = {fast_epoch_, key, inserted};
     return inserted;
   }
@@ -160,7 +163,7 @@ struct DrawPipelines {
   void clear() {
     map.clear();
     retired.clear();
-    stats_outstanding = 0;
+    unreported.clear();
     ++fast_epoch_;
   }
   auto begin() { return map.begin(); }
