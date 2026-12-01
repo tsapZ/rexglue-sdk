@@ -75,9 +75,9 @@ REXCVAR_DEFINE_INT32(present_safe_area_y, 90, "UI/Presenter",
 
 REXCVAR_DEFINE_STRING(
     present_effect, "bilinear", "UI/Presenter",
-    "Guest output effect: bilinear, cas, fsr, fsr2, fsr3, fsr4, dlss, xess, auto, off")
-    .allowed(
-        {"bilinear", "cas", "fsr", "fsr2", "fsr3", "fsr4", "dlss", "xess", "auto", "off"})
+    "Guest output effect: bilinear, cas, fsr, fsr2, fsr3, fsr4, dlss, xess, sgsr2 (or sgsr), auto, off")
+    .allowed({"bilinear", "cas", "fsr", "fsr2", "fsr3", "fsr4", "dlss", "xess", "sgsr2", "sgsr",
+              "auto", "off"})
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
 REXCVAR_DEFINE_STRING(
@@ -319,6 +319,9 @@ Presenter::GuestOutputPaintConfig::Effect Presenter::GuestOutputPaintConfig::Par
   if (lowered == "xess") {
     return Effect::kXess;
   }
+  if (lowered == "sgsr2" || lowered == "sgsr") {
+    return Effect::kSgsr2;
+  }
   if (lowered == "auto") {
     return Effect::kAuto;
   }
@@ -335,6 +338,7 @@ bool Presenter::GuestOutputPaintConfig::IsTemporalEffect(Effect effect) {
     case Effect::kFsr4:
     case Effect::kDlss:
     case Effect::kXess:
+    case Effect::kSgsr2:
       return true;
     default:
       return false;
@@ -359,6 +363,8 @@ const char* Presenter::GuestOutputPaintConfig::EffectName(Effect effect) {
       return "dlss";
     case Effect::kXess:
       return "xess";
+    case Effect::kSgsr2:
+      return "sgsr2";
     case Effect::kAuto:
       return "auto";
     case Effect::kOff:

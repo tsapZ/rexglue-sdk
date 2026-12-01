@@ -11,6 +11,7 @@
 #include <vector>
 
 #include <rex/graphics/pipeline/shader/shader.h>
+#include <rex/ui/temporal_upscaler.h>
 #include <rex/ui/vulkan/mem_alloc.h>
 #include <rex/ui/vulkan/provider.h>
 #include <rex/ui/vulkan/util.h>
@@ -757,4 +758,229 @@ TEST_CASE("A replayed depth clear keeps NaN words through integer views",
     const auto words = RenderClear(h, 1.0f);
     CheckClearWord(words, target->extent(), ClearRect(h.input), 0xFFFFFF5Au);
   }
+}
+
+TEST_CASE("SGSR 2 temporal upscaler runs cleanly and produces upscaled output",
+          "[gpu][native][vulkan][upscaler]") {
+  REQUIRE_VULKAN();
+  const auto& device = Context().device();
+  const auto& vk = device.functions();
+  const VkDevice handle = device.device();
+
+  constexpr uint32_t kInW = 64;
+  constexpr uint32_t kInH = 36;
+  constexpr uint32_t kOutW = 128;
+  constexpr uint32_t kOutH = 72;
+  constexpr VkFormat kFmt = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+
+  auto upscaler = ui::CreateSgsr2TemporalUpscaler();
+  REQUIRE(upscaler != nullptr);
+  CHECK(upscaler->kind() == ui::TemporalUpscalerKind::kSgsr2);
+
+  ui::TemporalUpscalerDevice dev_desc{};
+  dev_desc.instance = reinterpret_cast<void*>(device.vulkan_instance()->instance());
+  dev_desc.physical_device = reinterpret_cast<void*>(device.physical_device());
+  dev_desc.device = reinterpret_cast<void*>(handle);
+  dev_desc.get_instance_proc_addr =
+      reinterpret_cast<void*>(device.vulkan_instance()->functions().vkGetInstanceProcAddr);
+  dev_desc.get_device_proc_addr =
+      reinterpret_cast<void*>(device.vulkan_instance()->functions().vkGetDeviceProcAddr);
+
+  ui::TemporalUpscalerImage max_in{};
+  max_in.width = kInW;
+  max_in.height = kInH;
+  max_in.format = uint32_t(kFmt);
+  ui::TemporalUpscalerImage max_out{};
+  max_out.width = kOutW;
+  max_out.height = kOutH;
+  max_out.format = uint32_t(kFmt);
+
+  REQUIRE(upscaler->Initialize(dev_desc, max_in, max_out));
+  CHECK(upscaler->caps().supports_depth);
+  CHECK(upscaler->caps().supports_motion_vectors);
+  CHECK(upscaler->caps().supports_inverted_depth);
+  CHECK(upscaler->caps().supports_jitter);
+
+  struct TestImg {
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+  };
+  auto make_img = [&](uint32_t w, uint32_t h, VkFormat fmt, VkImageUsageFlags usage) -> TestImg {
+    TestImg img{};
+    VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ci.imageType = VK_IMAGE_TYPE_2D;
+    ci.format = fmt;
+    ci.extent = {w, h, 1};
+    ci.mipLevels = 1;
+    ci.arrayLayers = 1;
+    ci.samples = VK_SAMPLE_COUNT_1_BIT;
+    ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ci.usage = usage;
+    ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    REQUIRE(ui::vulkan::util::CreateDedicatedAllocationImage(
+        &device, ci, ui::vulkan::util::MemoryPurpose::kDeviceLocal, img.image, img.mem));
+    VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vi.image = img.image;
+    vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vi.format = fmt;
+    vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    REQUIRE(vk.vkCreateImageView(handle, &vi, nullptr, &img.view) == VK_SUCCESS);
+    return img;
+  };
+  auto destroy_img = [&](TestImg& img) {
+    if (img.view) vk.vkDestroyImageView(handle, img.view, nullptr);
+    if (img.image) vk.vkDestroyImage(handle, img.image, nullptr);
+    if (img.mem) vk.vkFreeMemory(handle, img.mem, nullptr);
+    img = {};
+  };
+
+  TestImg color_img = make_img(kInW, kInH, kFmt,
+                               VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+  TestImg depth_img = make_img(kInW, kInH, VK_FORMAT_R32_SFLOAT,
+                               VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+  TestImg out_img = make_img(
+      kOutW, kOutH, kFmt,
+      VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+
+  VkBuffer readback = VK_NULL_HANDLE;
+  VkDeviceMemory readback_mem = VK_NULL_HANDLE;
+  const VkDeviceSize readback_bytes = VkDeviceSize(kOutW) * kOutH * sizeof(uint32_t);
+  REQUIRE(ui::vulkan::util::CreateDedicatedAllocationBuffer(
+      &device, readback_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+      ui::vulkan::util::MemoryPurpose::kReadback, readback, readback_mem));
+
+  VkCommandPoolCreateInfo pool_ci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+  pool_ci.queueFamilyIndex = device.queue_family_graphics_compute();
+  VkCommandPool pool = VK_NULL_HANDLE;
+  REQUIRE(vk.vkCreateCommandPool(handle, &pool_ci, nullptr, &pool) == VK_SUCCESS);
+  VkCommandBufferAllocateInfo alloc{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+  alloc.commandPool = pool;
+  alloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+  alloc.commandBufferCount = 1;
+  VkCommandBuffer cmd = VK_NULL_HANDLE;
+  REQUIRE(vk.vkAllocateCommandBuffers(handle, &alloc, &cmd) == VK_SUCCESS);
+
+  VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+  begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+  REQUIRE(vk.vkBeginCommandBuffer(cmd, &begin) == VK_SUCCESS);
+
+  auto barrier = [&](VkImage img, VkImageLayout old_l, VkImageLayout new_l, VkAccessFlags src_a,
+                     VkAccessFlags dst_a, VkPipelineStageFlags src_s, VkPipelineStageFlags dst_s) {
+    VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    b.srcAccessMask = src_a;
+    b.dstAccessMask = dst_a;
+    b.oldLayout = old_l;
+    b.newLayout = new_l;
+    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = img;
+    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    vk.vkCmdPipelineBarrier(cmd, src_s, dst_s, 0, 0, nullptr, 0, nullptr, 1, &b);
+  };
+
+  // Fill color with mid-teal (0.25, 0.75, 0.5) and depth with 0.5, then transition.
+  barrier(color_img.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
+          VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+          VK_PIPELINE_STAGE_TRANSFER_BIT);
+  barrier(depth_img.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
+          VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+          VK_PIPELINE_STAGE_TRANSFER_BIT);
+  const VkImageSubresourceRange subrange{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+  const VkClearColorValue color_val = {{0.25f, 0.75f, 0.50f, 1.0f}};
+  const VkClearColorValue depth_val = {{0.50f, 0.0f, 0.0f, 0.0f}};
+  vk.vkCmdClearColorImage(cmd, color_img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &color_val, 1,
+                          &subrange);
+  vk.vkCmdClearColorImage(cmd, depth_img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &depth_val, 1,
+                          &subrange);
+  barrier(color_img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+          VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+  barrier(depth_img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+          VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+  barrier(out_img.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0,
+          VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+
+  ui::TemporalUpscalerFrame frame{};
+  frame.command_buffer = cmd;
+  frame.color = {reinterpret_cast<void*>(color_img.image), reinterpret_cast<void*>(color_img.view),
+                 kInW, kInH, uint32_t(kFmt), VK_IMAGE_USAGE_SAMPLED_BIT};
+  frame.depth = {reinterpret_cast<void*>(depth_img.image), reinterpret_cast<void*>(depth_img.view),
+                 kInW, kInH, uint32_t(VK_FORMAT_R32_SFLOAT), VK_IMAGE_USAGE_SAMPLED_BIT};
+  frame.output = {reinterpret_cast<void*>(out_img.image), reinterpret_cast<void*>(out_img.view),
+                  kOutW, kOutH, uint32_t(kFmt),
+                  VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
+  frame.pre_exposure = 1.0f;
+
+  // Run 3 jittered frames covering reset, standard-Z, reverse-Z, and no-depth paths.
+  const std::array<std::pair<float, float>, 3> jitters = {
+      {{0.0f, 0.0f}, {0.25f, -0.16667f}, {-0.25f, 0.16667f}}};
+  for (size_t i = 0; i < jitters.size(); ++i) {
+    frame.jitter_x = jitters[i].first;
+    frame.jitter_y = jitters[i].second;
+    frame.reset = (i == 0);
+    frame.inverted_depth = (i == 1);
+    if (i == 2) {
+      frame.depth = {};
+    }
+    REQUIRE(upscaler->Record(frame));
+    if (i + 1 < jitters.size()) {
+      barrier(out_img.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+              VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    }
+  }
+
+  barrier(out_img.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+          VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+  VkBufferImageCopy copy{};
+  copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+  copy.imageExtent = {kOutW, kOutH, 1};
+  vk.vkCmdCopyImageToBuffer(cmd, out_img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback, 1,
+                            &copy);
+  REQUIRE(vk.vkEndCommandBuffer(cmd) == VK_SUCCESS);
+
+  VkFenceCreateInfo fence_ci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+  VkFence fence = VK_NULL_HANDLE;
+  REQUIRE(vk.vkCreateFence(handle, &fence_ci, nullptr, &fence) == VK_SUCCESS);
+  VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+  submit.commandBufferCount = 1;
+  submit.pCommandBuffers = &cmd;
+  {
+    auto q = device.AcquireQueue(device.queue_family_graphics_compute(), 0);
+    REQUIRE(vk.vkQueueSubmit(q.queue(), 1, &submit, fence) == VK_SUCCESS);
+  }
+  REQUIRE(vk.vkWaitForFences(handle, 1, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
+
+  void* mapped = nullptr;
+  REQUIRE(vk.vkMapMemory(handle, readback_mem, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS);
+  const auto* pixels = static_cast<const uint32_t*>(mapped);
+  // Check interior pixel (64, 36) matches expected R~0.25, G~0.75, B~0.50 in A2B10G10R10.
+  const uint32_t center = pixels[36 * kOutW + 64];
+  const float r = float(center & 0x3FFu) / 1023.0f;
+  const float g = float((center >> 10) & 0x3FFu) / 1023.0f;
+  const float b = float((center >> 20) & 0x3FFu) / 1023.0f;
+  const uint32_t a = (center >> 30) & 0x3u;
+  CHECK(a == 3u);
+  CHECK(r > 0.15f);
+  CHECK(r < 0.35f);
+  CHECK(g > 0.65f);
+  CHECK(g < 0.85f);
+  CHECK(b > 0.40f);
+  CHECK(b < 0.60f);
+  vk.vkUnmapMemory(handle, readback_mem);
+
+  upscaler->Destroy();
+  vk.vkDestroyFence(handle, fence, nullptr);
+  vk.vkDestroyCommandPool(handle, pool, nullptr);
+  vk.vkDestroyBuffer(handle, readback, nullptr);
+  vk.vkFreeMemory(handle, readback_mem, nullptr);
+  destroy_img(color_img);
+  destroy_img(depth_img);
+  destroy_img(out_img);
 }

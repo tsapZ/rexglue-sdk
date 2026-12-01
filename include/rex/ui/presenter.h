@@ -271,6 +271,8 @@ class Presenter {
       kDlss,
       // Runtime Intel XeSS provider (a clean hook for C2).
       kXess,
+      // Built-in Qualcomm Snapdragon Game Super Resolution 2 (SGSR 2).
+      kSgsr2,
       // Pick the best available temporal provider, then spatial FSR, then
       // bilinear.
       kAuto,

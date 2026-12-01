@@ -1,0 +1,159 @@
+#version 450
+
+//============================================================================================================
+//
+//
+//                  Copyright (c) 2024, Qualcomm Innovation Center, Inc. All rights reserved.
+//                              SPDX-License-Identifier: BSD-3-Clause
+//
+// Adapted from the Qualcomm Snapdragon Game Super Resolution 2 (SGSR 2) reference
+// sgsr2_convert.comp for Vulkan 1.0 compute. Changes: Vulkan #version 450 and
+// descriptor set 0 with unique bindings, an explicit std140 parameter block, a
+// dispatch bounds guard, and optional depth / motion inputs selected by flags.
+//============================================================================================================
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std140) uniform Params {
+  uvec2 renderSize;
+  uvec2 displaySize;
+  vec2 renderSizeRcp;
+  vec2 displaySizeRcp;
+  vec2 jitterOffset;
+  vec2 motionToNdc;
+  vec4 clipToPrevClip[4];
+  float preExposure;
+  float cameraFovAngleHor;
+  float cameraNear;
+  float minLerpContribution;
+  uint bSameCamera;
+  uint reset;
+  uint flags;
+  uint pad;
+} params;
+
+layout(set = 0, binding = 1) uniform sampler2D InputColor;
+layout(set = 0, binding = 2) uniform sampler2D InputDepth;
+layout(set = 0, binding = 3) uniform sampler2D InputVelocity;
+layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D MotionDepthClipAlphaBuffer;
+layout(set = 0, binding = 5, r32ui) uniform writeonly uimage2D YCoCgColor;
+
+void main() {
+  if (gl_GlobalInvocationID.x >= params.renderSize.x ||
+      gl_GlobalInvocationID.y >= params.renderSize.y) {
+    return;
+  }
+
+  const uvec2 InputPos = gl_GlobalInvocationID.xy;
+  const ivec2 input_pixel = ivec2(InputPos);
+
+  const bool has_depth = (params.flags & 2u) != 0u;
+  const bool inverted_depth = (params.flags & 1u) != 0u;
+  const bool has_motion = (params.flags & 4u) != 0u;
+
+  const vec2 gatherCoord = vec2(InputPos) * params.renderSizeRcp;
+  const vec2 ViewportUV = gatherCoord + vec2(0.5) * params.renderSizeRcp;
+
+  // Derived from ffx_fsr2_reconstruct_dilated_velocity_and_previous_depth.h:
+  // find the nearest depth in the 2x2 (and edge) neighborhood for motion
+  // reprojection, and the depth separation confidence for history rejection.
+  float depthclip = 0.0;
+  float nearestDepth = 0.5;
+
+  if (has_depth) {
+    const vec2 offset_x = vec2(params.renderSizeRcp.x * 2.0, 0.0);
+    const vec2 offset_y = vec2(0.0, params.renderSizeRcp.y * 2.0);
+    const vec2 offset_xy = offset_x + offset_y;
+    const vec4 topleft = textureGather(InputDepth, gatherCoord, 0);
+    const vec4 topRight = textureGather(InputDepth, gatherCoord + offset_x, 0);
+    const vec4 bottomLeft = textureGather(InputDepth, gatherCoord + offset_y, 0);
+    const vec4 bottomRight = textureGather(InputDepth, gatherCoord + offset_xy, 0);
+
+    float maxC;
+    float topleft4;
+    if (inverted_depth) {
+      // Reverse-Z: the nearest surface has the greatest depth value.
+      maxC = max(max(max(topleft.y, topRight.x), bottomLeft.z), bottomRight.w);
+      topleft4 = max(max(max(topleft.y, topleft.x), topleft.z), topleft.w);
+      nearestDepth = max(bottomLeft.w, max(max(maxC, topleft4), topRight.w));
+    } else {
+      maxC = min(min(min(topleft.y, topRight.x), bottomLeft.z), bottomRight.w);
+      topleft4 = min(min(min(topleft.y, topleft.x), topleft.z), topleft.w);
+      nearestDepth = min(bottomLeft.w, min(min(maxC, topleft4), topRight.w));
+    }
+
+    const bool depth_edge = inverted_depth ? (maxC > 1.0e-05f) : (maxC < 1.0 - 1.0e-05f);
+    if (depth_edge) {
+      const float topRight4 = inverted_depth
+                                  ? max(max(max(topRight.y, topRight.x), topRight.z), topRight.w)
+                                  : min(min(min(topRight.y, topRight.x), topRight.z), topRight.w);
+      const float bottomLeft4 =
+          inverted_depth
+              ? max(max(max(bottomLeft.y, bottomLeft.x), bottomLeft.z), bottomLeft.w)
+              : min(min(min(bottomLeft.y, bottomLeft.x), bottomLeft.z), bottomLeft.w);
+      const float bottomRight4 =
+          inverted_depth
+              ? max(max(max(bottomRight.y, bottomRight.x), bottomRight.z), bottomRight.w)
+              : min(min(min(bottomRight.y, bottomRight.x), bottomRight.z), bottomRight.w);
+
+      const float Ksep = 1.37e-05f;
+      const float Kfov = params.cameraFovAngleHor;
+      const float diagonal_length = length(vec2(params.renderSize));
+      const float Ksep_Kfov_diagonal = Ksep * Kfov * diagonal_length;
+      const float Depthsep =
+          inverted_depth ? (Ksep_Kfov_diagonal * maxC) : (Ksep_Kfov_diagonal * (1.0 - maxC));
+      const float EPSILON = 1.19e-07f;
+      float Wdepth = 0.0;
+      Wdepth += clamp((Depthsep / (abs(maxC - topleft4) + EPSILON)), 0.0, 1.0);
+      Wdepth += clamp((Depthsep / (abs(maxC - topRight4) + EPSILON)), 0.0, 1.0);
+      Wdepth += clamp((Depthsep / (abs(maxC - bottomLeft4) + EPSILON)), 0.0, 1.0);
+      Wdepth += clamp((Depthsep / (abs(maxC - bottomRight4) + EPSILON)), 0.0, 1.0);
+      depthclip = clamp(1.0f - Wdepth * 0.25, 0.0, 1.0);
+    }
+  }
+
+  vec2 motion;
+  if (has_motion) {
+    // The presenter stores the previous-minus-current offset; motionToNdc turns
+    // it into SGSR 2's current-minus-previous NDC motion (Vulkan Y-down), which
+    // the upscale pass consumes as PrevUV = clamp(-0.5 * Motion + Hruv, 0, 1).
+    const vec2 mv = texelFetch(InputVelocity, input_pixel, 0).xy;
+    motion = mv * params.motionToNdc;
+  } else {
+    // No motion texture: reproject through the (identity when unavailable)
+    // clip-to-previous-clip matrix. With the identity matrix this is zero.
+    const vec2 ScreenPos = vec2(2.0f * ViewportUV - 1.0f);
+    const vec3 Position = vec3(ScreenPos, nearestDepth);
+    const vec4 PreClip =
+        params.clipToPrevClip[3] +
+        ((params.clipToPrevClip[2] * Position.z) +
+         ((params.clipToPrevClip[1] * ScreenPos.y) + (params.clipToPrevClip[0] * ScreenPos.x)));
+    if (abs(PreClip.w) < 1.0e-09f) {
+      motion = vec2(0.0);
+    } else {
+      const vec2 PreScreen = PreClip.xy / PreClip.w;
+      motion = Position.xy - PreScreen;
+    }
+  }
+  if (any(isnan(motion)) || any(isinf(motion))) {
+    motion = vec2(0.0);
+  }
+
+  // Compute the luma and store YCoCg, all in [0, 1].
+  const float Exposure_co_rcp = max(params.preExposure, 1.0e-04f);
+  vec3 Colorrgb = texelFetch(InputColor, input_pixel, 0).xyz;
+  const float ColorMax = max(max(Colorrgb.x, Colorrgb.y), Colorrgb.z) + Exposure_co_rcp;
+  Colorrgb /= vec3(max(ColorMax, 1.0e-04f));
+
+  vec3 Colorycocg;
+  Colorycocg.x = 0.25 * (Colorrgb.x + 2.0 * Colorrgb.y + Colorrgb.z);
+  Colorycocg.y = clamp(0.5 * Colorrgb.x + 0.5 - 0.5 * Colorrgb.z, 0.0, 1.0);
+  Colorycocg.z = clamp(Colorycocg.x + Colorycocg.y - Colorrgb.x, 0.0, 1.0);
+
+  const uint x11 = uint(Colorycocg.x * 2047.5);
+  const uint y11 = uint(Colorycocg.y * 2047.5);
+  const uint z10 = uint(Colorycocg.z * 1023.5);
+  imageStore(YCoCgColor, input_pixel, uvec4(((x11 << 21u) | (y11 << 10u)) | z10));
+
+  imageStore(MotionDepthClipAlphaBuffer, input_pixel, vec4(motion, depthclip, ColorMax));
+}

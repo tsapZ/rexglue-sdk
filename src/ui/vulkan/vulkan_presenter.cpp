@@ -247,6 +247,8 @@ void VulkanPresenter::ResolveTemporalProvider() {
         return CreateDlssTemporalUpscaler();
       case GuestOutputPaintConfig::Effect::kXess:
         return CreateXessTemporalUpscaler();
+      case GuestOutputPaintConfig::Effect::kSgsr2:
+        return CreateSgsr2TemporalUpscaler();
       case GuestOutputPaintConfig::Effect::kFsr2:
       case GuestOutputPaintConfig::Effect::kFsr3:
         return CreateFfxTemporalUpscaler();
@@ -262,7 +264,8 @@ void VulkanPresenter::ResolveTemporalProvider() {
       // runtime, then spatial FSR, then bilinear.
       const GuestOutputPaintConfig::Effect candidates[] = {
           GuestOutputPaintConfig::Effect::kFsr4, GuestOutputPaintConfig::Effect::kDlss,
-          GuestOutputPaintConfig::Effect::kXess, GuestOutputPaintConfig::Effect::kFsr3};
+          GuestOutputPaintConfig::Effect::kXess, GuestOutputPaintConfig::Effect::kFsr3,
+          GuestOutputPaintConfig::Effect::kSgsr2};
       for (const GuestOutputPaintConfig::Effect candidate : candidates) {
         temporal_upscaler_ = try_provider(create_for_effect(candidate));
         if (temporal_upscaler_) {
@@ -283,7 +286,8 @@ void VulkanPresenter::ResolveTemporalProvider() {
     case GuestOutputPaintConfig::Effect::kFsr3:
     case GuestOutputPaintConfig::Effect::kFsr4:
     case GuestOutputPaintConfig::Effect::kDlss:
-    case GuestOutputPaintConfig::Effect::kXess: {
+    case GuestOutputPaintConfig::Effect::kXess:
+    case GuestOutputPaintConfig::Effect::kSgsr2: {
       temporal_upscaler_ = try_provider(create_for_effect(requested));
       if (temporal_upscaler_ && requested == GuestOutputPaintConfig::Effect::kFsr2) {
         // The built-in FFX provider is FSR 3; expose the name of what runs.

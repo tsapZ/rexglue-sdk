@@ -37,6 +37,7 @@ set(REXUI_VULKAN_SOURCES
     temporal_upscaler_fsr4.cpp
     temporal_upscaler_dlss.cpp
     temporal_upscaler_xess.cpp
+    temporal_upscaler_sgsr2.cpp
     vulkan/linked_type_descriptor_set_allocator.cpp
     vulkan/vulkan_moltenvk.cpp
     vulkan/single_layout_descriptor_set_pool.cpp

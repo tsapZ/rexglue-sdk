@@ -124,6 +124,9 @@ TEST_CASE("present_effect parses every documented mode", "[ui][upscaler]") {
   REQUIRE(GuestOutputPaintConfig::ParseEffect("fsr4") == GuestOutputPaintConfig::Effect::kFsr4);
   REQUIRE(GuestOutputPaintConfig::ParseEffect("dlss") == GuestOutputPaintConfig::Effect::kDlss);
   REQUIRE(GuestOutputPaintConfig::ParseEffect("xess") == GuestOutputPaintConfig::Effect::kXess);
+  REQUIRE(GuestOutputPaintConfig::ParseEffect("sgsr2") == GuestOutputPaintConfig::Effect::kSgsr2);
+  REQUIRE(GuestOutputPaintConfig::ParseEffect("sgsr") == GuestOutputPaintConfig::Effect::kSgsr2);
+  REQUIRE(GuestOutputPaintConfig::ParseEffect("SGSR2") == GuestOutputPaintConfig::Effect::kSgsr2);
   REQUIRE(GuestOutputPaintConfig::ParseEffect("auto") == GuestOutputPaintConfig::Effect::kAuto);
   REQUIRE(GuestOutputPaintConfig::ParseEffect("off") == GuestOutputPaintConfig::Effect::kOff);
 
@@ -140,7 +143,8 @@ TEST_CASE("present_effect parses every documented mode", "[ui][upscaler]") {
       GuestOutputPaintConfig::Effect::kFsr,      GuestOutputPaintConfig::Effect::kFsr2,
       GuestOutputPaintConfig::Effect::kFsr3,     GuestOutputPaintConfig::Effect::kFsr4,
       GuestOutputPaintConfig::Effect::kDlss,     GuestOutputPaintConfig::Effect::kXess,
-      GuestOutputPaintConfig::Effect::kAuto,     GuestOutputPaintConfig::Effect::kOff};
+      GuestOutputPaintConfig::Effect::kSgsr2,    GuestOutputPaintConfig::Effect::kAuto,
+      GuestOutputPaintConfig::Effect::kOff};
   for (const GuestOutputPaintConfig::Effect effect : effects) {
     const std::string name = GuestOutputPaintConfig::EffectName(effect);
     REQUIRE_FALSE(name.empty());
@@ -152,9 +156,20 @@ TEST_CASE("present_effect parses every documented mode", "[ui][upscaler]") {
   REQUIRE(GuestOutputPaintConfig::IsTemporalEffect(GuestOutputPaintConfig::Effect::kFsr4));
   REQUIRE(GuestOutputPaintConfig::IsTemporalEffect(GuestOutputPaintConfig::Effect::kDlss));
   REQUIRE(GuestOutputPaintConfig::IsTemporalEffect(GuestOutputPaintConfig::Effect::kXess));
+  REQUIRE(GuestOutputPaintConfig::IsTemporalEffect(GuestOutputPaintConfig::Effect::kSgsr2));
   REQUIRE_FALSE(GuestOutputPaintConfig::IsTemporalEffect(GuestOutputPaintConfig::Effect::kFsr));
   REQUIRE_FALSE(GuestOutputPaintConfig::IsTemporalEffect(GuestOutputPaintConfig::Effect::kAuto));
   REQUIRE_FALSE(GuestOutputPaintConfig::IsTemporalEffect(GuestOutputPaintConfig::Effect::kOff));
+
+  REQUIRE(std::string(rex::ui::TemporalUpscalerKindName(rex::ui::TemporalUpscalerKind::kSgsr2)) ==
+          "sgsr2");
+  auto sgsr2 = rex::ui::CreateSgsr2TemporalUpscaler();
+#if REX_HAS_VULKAN
+  REQUIRE(sgsr2 != nullptr);
+  REQUIRE(sgsr2->kind() == rex::ui::TemporalUpscalerKind::kSgsr2);
+#else
+  REQUIRE(sgsr2 == nullptr);
+#endif
 }
 
 TEST_CASE("TemporalState has conservative defaults", "[ui][upscaler]") {

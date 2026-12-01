@@ -35,6 +35,8 @@ const char* TemporalUpscalerKindName(TemporalUpscalerKind kind) {
       return "dlss";
     case TemporalUpscalerKind::kXess:
       return "xess";
+    case TemporalUpscalerKind::kSgsr2:
+      return "sgsr2";
   }
   return "none";
 }

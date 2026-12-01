@@ -26,6 +26,7 @@ enum class TemporalUpscalerKind {
   kFsr4,
   kDlss,
   kXess,
+  kSgsr2,
 };
 
 const char* TemporalUpscalerKindName(TemporalUpscalerKind kind);
@@ -138,6 +139,10 @@ std::unique_ptr<TemporalUpscaler> CreateDlssTemporalUpscaler();
 // Runtime Intel XeSS provider: loads librex_xess_shim.so on Linux (bridging to
 // a user-supplied libxess.dll via Wine) or libxess.dll directly on Windows.
 std::unique_ptr<TemporalUpscaler> CreateXessTemporalUpscaler();
+// Built-in Qualcomm Snapdragon Game Super Resolution 2 (SGSR 2) provider. A two-
+// pass Vulkan compute implementation with its own BSD-3-Clause shaders, so it
+// needs neither the FidelityFX SDK nor any user-supplied runtime library.
+std::unique_ptr<TemporalUpscaler> CreateSgsr2TemporalUpscaler();
 
 }  // namespace ui
 }  // namespace rex
