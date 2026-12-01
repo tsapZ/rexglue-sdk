@@ -74,6 +74,9 @@ bool NativeTextureCache::Initialize(bool watch_pages) {
 }
 
 void NativeTextureCache::InvalidateAll() {
+  // Called with the GPU idle. The fallback textures are cleared again with the next commands: the
+  // recording that cleared them may have been abandoned before it was submitted.
+  null_textures_initialized_ = false;
   cached_textures_.clear();
   texture_evictions_.clear();
   for (auto& bucket : texture_buckets_) {
