@@ -256,6 +256,10 @@ uint32_t XmaDecoder::ReadRegister(uint32_t addr) {
       break;
     }
     default: {
+      // The register lookup only feeds the noisy log, so it is skipped without it.
+      if (!REXCVAR_GET(log_noisy)) {
+        break;
+      }
       const auto register_info = register_file_.GetRegisterInfo(r);
       if (register_info) {
         REXAPU_NOISY_DEBUG("XMA: Read from unhandled register ({:04X}, {})", r,
@@ -337,8 +341,9 @@ void XmaDecoder::WriteRegister(uint32_t addr, uint32_t value) {
         context.Clear();
       }
     }
-  } else {
-    // 0601h (1804h) is written around a lock operation.
+  } else if (REXCVAR_GET(log_noisy)) {
+    // 0601h (1804h) is written around a lock operation. The register lookup only feeds the
+    // noisy log, so it is skipped without it.
     const auto register_info = register_file_.GetRegisterInfo(r);
     if (register_info) {
       REXAPU_NOISY_DEBUG("XMA: Write to unhandled register ({:04X}, {}): {:08X}", r,
