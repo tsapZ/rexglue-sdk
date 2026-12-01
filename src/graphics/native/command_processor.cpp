@@ -3724,15 +3724,19 @@ void NativeCommandProcessor::BuildPendingImageEvents() {
         record_event(d->colors[i], idx, false, {});
       }
       const auto& pass = pending_passes_[d->pass_index];
-      const uint32_t first_op = pass.first_texture_op();
-      const uint32_t end_op = first_op + pass.texture_op_count();
-      for (uint32_t op_idx = first_op; op_idx < end_op; ++op_idx) {
-        const auto& op = pending_texture_ops_[op_idx];
-        record_event(op.resolved, idx, false, {});
-        record_event(op.crop_source, idx, false, {});
-        record_event(op.depth_pack_source, idx, false, {});
-        for (ColorImage* face : op.resolved_cube_faces) {
-          record_event(face, idx, false, {});
+      if (pass.has_texture_image_ops()) {
+        const uint32_t first_op = pass.first_texture_op();
+        const uint32_t end_op = first_op + pass.texture_op_count();
+        for (uint32_t op_idx = first_op; op_idx < end_op; ++op_idx) {
+          const auto& op = pending_texture_ops_[op_idx];
+          record_event(op.resolved, idx, false, {});
+          record_event(op.crop_source, idx, false, {});
+          record_event(op.depth_pack_source, idx, false, {});
+          if (op.has_resolved_faces) {
+            for (ColorImage* face : op.resolved_cube_faces) {
+              record_event(face, idx, false, {});
+            }
+          }
         }
       }
     } else if (const auto* t = std::get_if<QueuedTileTransfer>(&cmd)) {
@@ -3807,26 +3811,33 @@ bool NativeCommandProcessor::RecordDraws(std::span<const FrameCommand> commands,
                                                        pass.clip_disable(), pass.is_point());
     covered.width = std::max(covered.width, bounds.width);
     covered.height = std::max(covered.height, bounds.height);
+    if (!pass.has_texture_record_ops()) {
+      continue;
+    }
     const uint32_t first_op = pass.first_texture_op();
     const uint32_t end_op = first_op + pass.texture_op_count();
     for (uint32_t op_idx = first_op; op_idx < end_op; ++op_idx) {
       const auto& op = pending_texture_ops_[op_idx];
-      if (op.resolved) FlushDeferredClear(op.resolved);
-      if (op.crop_source) FlushDeferredClear(op.crop_source);
-      if (op.depth_pack_source) FlushDeferredClear(op.depth_pack_source);
       bool has_resolved_faces = false;
-      for (ColorImage* face : op.resolved_cube_faces) {
-        if (face) {
-          FlushDeferredClear(face);
-          has_resolved_faces = true;
+      if (pass.has_texture_image_ops()) {
+        if (op.resolved) FlushDeferredClear(op.resolved);
+        if (op.crop_source) FlushDeferredClear(op.crop_source);
+        if (op.depth_pack_source) FlushDeferredClear(op.depth_pack_source);
+        if (op.has_resolved_faces) {
+          for (ColorImage* face : op.resolved_cube_faces) {
+            if (face) {
+              FlushDeferredClear(face);
+              has_resolved_faces = true;
+            }
+          }
         }
-      }
-      if (candidate_dest &&
-          (op.resolved == candidate_dest || op.crop_source == candidate_dest ||
-           op.depth_pack_source == candidate_dest ||
-           std::ranges::find(op.resolved_cube_faces, candidate_dest) !=
-               op.resolved_cube_faces.end())) {
-        dest_used_as_texture = true;
+        if (candidate_dest &&
+            (op.resolved == candidate_dest || op.crop_source == candidate_dest ||
+             op.depth_pack_source == candidate_dest ||
+             std::ranges::find(op.resolved_cube_faces, candidate_dest) !=
+                 op.resolved_cube_faces.end())) {
+          dest_used_as_texture = true;
+        }
       }
       if (op.resolved) {
         resolved_transitions.push_back(op.resolved);

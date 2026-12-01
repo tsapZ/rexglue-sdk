@@ -661,6 +661,8 @@ DrawPass& DrawPass::operator=(DrawPass&& other) noexcept {
   buffer_memory_ = std::exchange(other.buffer_memory_, VkDeviceMemory(VK_NULL_HANDLE));
   first_texture_op_ = std::exchange(other.first_texture_op_, 0);
   texture_op_count_ = std::exchange(other.texture_op_count_, 0);
+  has_texture_image_ops_ = std::exchange(other.has_texture_image_ops_, false);
+  has_texture_upload_ops_ = std::exchange(other.has_texture_upload_ops_, false);
   indexed_ = other.indexed_;
   index_buffer_ = other.index_buffer_;
   index_offset_ = other.index_offset_;
@@ -739,6 +741,8 @@ bool DrawPass::Initialize(const DrawInput& input, const IndexBinding& index_bind
   const size_t ops_start = ops.size();
   first_texture_op_ = uint32_t(ops_start);
   texture_op_count_ = 0;
+  has_texture_image_ops_ = false;
+  has_texture_upload_ops_ = false;
   constexpr size_t kInlineTextures = 32;
   std::array<uint32_t, kInlineTextures> inline_op_index{};
   std::array<VkImageView, kInlineTextures> inline_texture_views{};
@@ -914,9 +918,13 @@ bool DrawPass::Initialize(const DrawInput& input, const IndexBinding& index_bind
     op.depth_pack_swap = input_texture.depth_pack_swap;
     for (uint32_t face = 0; face < kTextureCubeArrayLayers; ++face) {
       op.resolved_cube_faces[face] = input_texture.resolved_cube_faces[face];
+      op.has_resolved_faces |= op.resolved_cube_faces[face] != nullptr;
     }
     op.cached = input_texture.cached_texture;
     op.upload_cached = input_texture.upload_cached;
+    has_texture_image_ops_ |= op.resolved || op.crop_source || op.depth_pack_source ||
+                              op.has_resolved_faces;
+    has_texture_upload_ops_ |= !op.cached || op.upload_cached;
     op.array_layers = op.resolved || input_texture.view_type == VK_IMAGE_VIEW_TYPE_3D
                           ? 1
                           : input_texture.array_layers;

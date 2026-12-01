@@ -442,6 +442,8 @@ struct DrawTextureOp {
   ColorImage* crop_source = nullptr;
   ColorImage* depth_pack_source = nullptr;
   std::array<ColorImage*, kTextureCubeArrayLayers> resolved_cube_faces{};
+  // Any entry of `resolved_cube_faces` is set, so the face walk can be skipped.
+  bool has_resolved_faces = false;
   CachedTexture* cached = nullptr;
   VkImage image = VK_NULL_HANDLE;
   VkDeviceMemory memory = VK_NULL_HANDLE;
@@ -505,6 +507,13 @@ class DrawPass {
   uint32_t first_texture_op() const { return first_texture_op_; }
   uint32_t texture_op_count() const { return texture_op_count_; }
   bool has_texture_work() const { return texture_op_count_ != 0; }
+  // Any texture op references a ColorImage (resolved, crop, depth-pack or cube face), so the
+  // per-op image-event and deferred-clear walks must run.
+  bool has_texture_image_ops() const { return has_texture_image_ops_; }
+  // Any texture op still uploads/copies into an image, so RecordDraws must walk the ops.
+  bool has_texture_record_ops() const {
+    return has_texture_image_ops_ || has_texture_upload_ops_;
+  }
 
  private:
   void Release();
@@ -532,6 +541,8 @@ class DrawPass {
   VkDeviceMemory buffer_memory_ = VK_NULL_HANDLE;
   uint32_t first_texture_op_ = 0;
   uint32_t texture_op_count_ = 0;
+  bool has_texture_image_ops_ = false;
+  bool has_texture_upload_ops_ = false;
   bool indexed_ = true;
   VkBuffer index_buffer_ = VK_NULL_HANDLE;
   VkDeviceSize index_offset_ = 0;
