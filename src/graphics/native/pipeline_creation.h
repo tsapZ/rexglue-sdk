@@ -71,6 +71,9 @@ struct PendingPipeline {
   VkGraphicsPipelineCreateInfo pipeline{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
   // How many earlier jobs for this key failed (see kMaxPipelineAttempts).
   uint32_t attempt = 0;
+  // Frame serial of the attempt above; a retry waits for a later frame so the attempts are spread
+  // out instead of all being spent in the frame that first saw the failure.
+  uint64_t attempt_frame = 0;
 
   // Creation. Begin is called by the creation thread (or by the recording thread in synchronous
   // mode); Complete publishes the result and wakes every waiter.
@@ -80,6 +83,9 @@ struct PendingPipeline {
   bool Wait(VkPipeline& pipeline, uint64_t& wait_ns);
   // Whether creation finished and failed; false while it is queued or running.
   bool Failed() const;
+  // Whether a failed job may be replaced by its next attempt at this frame: only on a frame after
+  // the attempt was made in, and only below kMaxPipelineAttempts.
+  bool CanRetryAtFrame(uint64_t frame_serial) const;
   // The pipeline handle, valid after Wait or after the creation queue's WaitAll.
   VkPipeline pipeline_handle() const { return pipeline_handle_; }
   // Takes this job's creation time once, after it finished.
@@ -89,7 +95,8 @@ struct PendingPipeline {
   enum class State : uint8_t { kQueued, kRunning, kDone, kFailed };
   mutable std::mutex mutex_;
   std::condition_variable done_cond_;
-  State state_ = State::kQueued;
+  // Read without the mutex once the result is published, so a warm cache hit does not lock.
+  std::atomic<State> state_{State::kQueued};
   VkPipeline pipeline_handle_ = VK_NULL_HANDLE;
   uint64_t creation_ns_ = 0;
   bool stats_taken_ = false;

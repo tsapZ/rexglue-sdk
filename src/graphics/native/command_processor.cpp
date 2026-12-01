@@ -2506,7 +2506,8 @@ size_t NativeCommandProcessor::AddPendingPass(const DrawInput& input,
   const uint32_t shared_count = uint32_t(1) << translator_->GetSharedMemoryStorageBufferCountLog2();
   if (!pass.Initialize(input, index_binding, inline_indices, vertex, pixel, shared_count,
                        pipeline_cache_, pipelines_, draw_bindings_, *draw_uploads_, clock_.next,
-                       clock_.retired, DrawBindings::kPendingTextureSetSlot, shared_vertex_buffer,
+                       clock_.retired, guest_frame_count() + 1,
+                       DrawBindings::kPendingTextureSetSlot, shared_vertex_buffer,
                        pipeline_creation_.get(), &pipeline_cache_mutex_, preuploaded_constants,
                        depth_resolve_.get(), &pending_texture_ops_)) {
     pending_passes_.pop_back();

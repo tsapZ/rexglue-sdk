@@ -482,7 +482,7 @@ class DrawPass {
                   uint32_t shared_buffer_count, VkPipelineCache pipeline_cache,
                   DrawPipelines& pipelines, DrawBindingCache& binding_cache,
                   ui::vulkan::VulkanUploadBufferPool& uploads, uint64_t submission,
-                  uint64_t retired_submission, uint32_t frame_slot = 0,
+                  uint64_t retired_submission, uint64_t frame_serial, uint32_t frame_slot = 0,
                   VkBuffer shared_vertex_buffer = VK_NULL_HANDLE,
                   PipelineCreationQueue* pipeline_creation = nullptr,
                   std::shared_timed_mutex* pipeline_cache_mutex = nullptr,

@@ -65,21 +65,24 @@ PendingPipeline::PendingPipeline(DrawPipelineKey key) : key(key) {
 
 void PendingPipeline::Begin() {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (state_ == State::kQueued) {
-    state_ = State::kRunning;
+  if (state_.load(std::memory_order_relaxed) == State::kQueued) {
+    state_.store(State::kRunning, std::memory_order_relaxed);
   }
 }
 
 void PendingPipeline::Complete(VkPipeline pipeline, bool failed, uint64_t creation_ns) {
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (state_ == State::kDone || state_ == State::kFailed) {
+    const State current = state_.load(std::memory_order_relaxed);
+    if (current == State::kDone || current == State::kFailed) {
       // Already published (for example by an exception handler after the creator completed).
       return;
     }
     pipeline_handle_ = pipeline;
     creation_ns_ = creation_ns;
-    state_ = failed || pipeline == VK_NULL_HANDLE ? State::kFailed : State::kDone;
+    // The handle and time are written before the state that publishes them.
+    state_.store(failed || pipeline == VK_NULL_HANDLE ? State::kFailed : State::kDone,
+                 std::memory_order_release);
     // The SPIR-V is only needed for vkCreateShaderModule; the entry lives as long as the cache.
     std::vector<uint8_t>().swap(vs_code);
     std::vector<uint8_t>().swap(ps_code);
@@ -89,20 +92,33 @@ void PendingPipeline::Complete(VkPipeline pipeline, bool failed, uint64_t creati
 }
 
 bool PendingPipeline::Wait(VkPipeline& pipeline, uint64_t& wait_ns) {
+  // Warm cache hit: the state is final after Complete, so read it without the mutex.
+  const State fast = state_.load(std::memory_order_acquire);
+  if (fast == State::kDone || fast == State::kFailed) {
+    wait_ns = 0;
+    pipeline = (fast == State::kDone) ? pipeline_handle_ : VK_NULL_HANDLE;
+    return fast == State::kDone;
+  }
   const auto start = std::chrono::steady_clock::now();
   std::unique_lock<std::mutex> lock(mutex_);
-  done_cond_.wait(lock, [this]() { return state_ == State::kDone || state_ == State::kFailed; });
+  done_cond_.wait(lock, [this]() {
+    const State state = state_.load(std::memory_order_relaxed);
+    return state == State::kDone || state == State::kFailed;
+  });
   wait_ns = uint64_t(
       std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start)
           .count());
-  const bool created = state_ == State::kDone;
+  const bool created = state_.load(std::memory_order_relaxed) == State::kDone;
   pipeline = created ? pipeline_handle_ : VK_NULL_HANDLE;
   return created;
 }
 
 bool PendingPipeline::Failed() const {
-  std::lock_guard<std::mutex> lock(mutex_);
-  return state_ == State::kFailed;
+  return state_.load(std::memory_order_acquire) == State::kFailed;
+}
+
+bool PendingPipeline::CanRetryAtFrame(uint64_t frame_serial) const {
+  return attempt + 1 < kMaxPipelineAttempts && frame_serial > attempt_frame;
 }
 
 bool PendingPipeline::TakeStats(uint64_t& creation_ns, bool& created) {
@@ -117,7 +133,7 @@ bool PendingPipeline::TakeStats(uint64_t& creation_ns, bool& created) {
   stats_taken_ = true;
   stats_pending_.store(false, std::memory_order_release);
   creation_ns = creation_ns_;
-  created = state_ == State::kDone;
+  created = state_.load(std::memory_order_relaxed) == State::kDone;
   return true;
 }
 

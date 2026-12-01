@@ -726,7 +726,7 @@ bool DrawPass::Initialize(const DrawInput& input, const IndexBinding& index_bind
                           uint32_t shared_buffer_count, VkPipelineCache pipeline_cache,
                           DrawPipelines& pipelines, DrawBindingCache& binding_cache,
                           ui::vulkan::VulkanUploadBufferPool& uploads, uint64_t submission,
-                          uint64_t retired_submission, uint32_t frame_slot,
+                          uint64_t retired_submission, uint64_t frame_serial, uint32_t frame_slot,
                           VkBuffer shared_vertex_buffer, PipelineCreationQueue* pipeline_creation,
                           std::shared_timed_mutex* pipeline_cache_mutex,
                           const PreuploadedConstants* preuploaded_constants,
@@ -1214,10 +1214,11 @@ bool DrawPass::Initialize(const DrawInput& input, const IndexBinding& index_bind
                     ((uint64_t(color.colorWriteMask) & 0xFu) << 43);
   }
   PendingPipeline* const cached = pipelines.FindOrNull(key);
-  if (cached && !(cached->Failed() && cached->attempt + 1 < kMaxPipelineAttempts)) {
+  if (cached && !(cached->Failed() && cached->CanRetryAtFrame(frame_serial))) {
     // Ready, or still being created for an earlier draw with the same key: reused rather than
     // created again, and waited for when this draw is recorded. A failed entry is created again
-    // a few times before its failure is kept.
+    // a few times before its failure is kept, but only on a frame after the attempt was made, so
+    // a draw on the same frame reuses the failed entry and is skipped.
     pending_pipeline_ = cached;
     ops_guard.committed = true;
     return true;
@@ -1271,6 +1272,7 @@ bool DrawPass::Initialize(const DrawInput& input, const IndexBinding& index_bind
   // The pointers in the create-info point into the job, which the cache keeps alive until the
   // pipeline cache is cleared, so the job can be handed to a creation thread.
   job->attempt = cached ? cached->attempt + 1 : 0;
+  job->attempt_frame = frame_serial;
   pending_pipeline_ = cached ? pipelines.Replace(key, job) : pipelines.Insert(key, job);
   if (pipeline_creation) {
     pipeline_creation->Push(std::move(job));

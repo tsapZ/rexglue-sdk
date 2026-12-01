@@ -133,6 +133,22 @@ TEST_CASE("Native pipeline cache replaces a failed entry and keeps the old job a
   CHECK(pipelines.FindOrNull(key) == nullptr);
 }
 
+TEST_CASE("Native pipeline retries wait for a later frame", "[gpu][native]") {
+  native::PendingPipeline job(MakeKey(0xE000));
+  job.attempt = 0;
+  job.attempt_frame = 10;
+  // The frame that made the attempt does not retry, so its draws reuse the failed entry.
+  CHECK_FALSE(job.CanRetryAtFrame(10));
+  CHECK(job.CanRetryAtFrame(11));
+  job.attempt = 1;
+  job.attempt_frame = 11;
+  CHECK_FALSE(job.CanRetryAtFrame(11));
+  CHECK(job.CanRetryAtFrame(12));
+  // The last attempt is kept for the rest of the cache's life, however many frames pass.
+  job.attempt = native::kMaxPipelineAttempts - 1;
+  CHECK_FALSE(job.CanRetryAtFrame(1000));
+}
+
 TEST_CASE("Native pipeline wait blocks until the creation finishes", "[gpu][native]") {
   native::PendingPipeline job(MakeKey(0x3000));
   std::atomic<bool> start{false};
@@ -161,6 +177,29 @@ TEST_CASE("Native pipeline wait reports a failed creation", "[gpu][native]") {
   CHECK_FALSE(job.Wait(result, wait_ns));
   CHECK(result == VK_NULL_HANDLE);
   CHECK(job.pipeline_handle() == VK_NULL_HANDLE);
+}
+
+TEST_CASE("Native pipeline completed state is readable without blocking", "[gpu][native]") {
+  native::PendingPipeline done(MakeKey(0xC000));
+  done.Begin();
+  done.Complete(FakePipeline(0xDEAD), false, 11);
+  CHECK_FALSE(done.Failed());
+  VkPipeline pipeline = VK_NULL_HANDLE;
+  uint64_t wait_ns = 123;
+  CHECK(done.Wait(pipeline, wait_ns));
+  CHECK(pipeline == FakePipeline(0xDEAD));
+  // The published state is final, so a warm hit does not wait.
+  CHECK(wait_ns == 0);
+
+  native::PendingPipeline failed(MakeKey(0xD000));
+  failed.Begin();
+  failed.Complete(VK_NULL_HANDLE, true, 22);
+  CHECK(failed.Failed());
+  pipeline = FakePipeline(0x1);
+  wait_ns = 123;
+  CHECK_FALSE(failed.Wait(pipeline, wait_ns));
+  CHECK(pipeline == VK_NULL_HANDLE);
+  CHECK(wait_ns == 0);
 }
 
 TEST_CASE("Native pipeline wait wakes every waiter", "[gpu][native]") {
