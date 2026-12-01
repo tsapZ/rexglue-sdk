@@ -207,7 +207,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.check:
             stale.append(path)
         else:
-            path.write_text(text, encoding="utf-8", newline="\n")
+            # Path.write_text takes newline= only from Python 3.10.
+            with path.open("w", encoding="utf-8", newline="\n") as out:
+                out.write(text)
             print(f"wrote {path.relative_to(args.root)}")
     if stale:
         for path in stale:
