@@ -18,6 +18,7 @@
 #include <rex/assert.h>
 #include <rex/chrono/clock.h>
 #include <rex/cvar.h>
+#include <rex/filesystem.h>
 #include <rex/input/flags.h>
 #include <rex/input/sdl/sdl_input_driver.h>
 #include <rex/logging.h>
@@ -122,7 +123,8 @@ void SDLInputDriver::OnWindowAvailable(rex::ui::Window* window) {
 
       // Load custom controller mappings if available
       if (!REXCVAR_GET(hid_mappings_file).empty()) {
-        std::filesystem::path mappings_path(REXCVAR_GET(hid_mappings_file));
+        // UTF-8 settings text: rex::to_path (see rex_app.cpp, the data folders).
+        std::filesystem::path mappings_path(rex::to_path(REXCVAR_GET(hid_mappings_file)));
         if (!std::filesystem::exists(mappings_path)) {
           // The file is optional and no setup ships one: SDL's own mappings then do the job. Not a
           // warning, it stood in every log and read like a problem in players' reports.
