@@ -493,7 +493,8 @@ void D3D12Presenter::DisconnectPaintingFromSurfaceFromUIThreadImpl() {
 
 bool D3D12Presenter::RefreshGuestOutputImpl(
     uint32_t mailbox_index, uint32_t frontbuffer_width, uint32_t frontbuffer_height,
-    std::function<bool(GuestOutputRefreshContext& context)> refresher, bool& is_8bpc_out_ref) {
+    std::function<bool(GuestOutputRefreshContext& context)> refresher, bool& is_8bpc_out_ref,
+    [[maybe_unused]] GuestOutputRefreshContext::TemporalState& temporal) {
   assert_not_zero(frontbuffer_width);
   assert_not_zero(frontbuffer_height);
   // The previous refresh's signal may still be on its way (TakeEnqueuedCallback): the refresher

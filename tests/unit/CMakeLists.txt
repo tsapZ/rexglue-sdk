@@ -36,6 +36,7 @@ add_executable(unit_tests
 # unconditionally in graphics/native_helpers_test.cpp.
 if(REXGLUE_USE_VULKAN)
     target_sources(unit_tests PRIVATE
+        ui/temporal_upscaler_test.cpp
         graphics/native_draw_test.cpp
         graphics/native_pipeline_creation_test.cpp
         # The pipeline creation queue and job state are pure thread code. The Vulkan call itself

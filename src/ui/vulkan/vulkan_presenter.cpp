@@ -24,14 +24,9 @@
 #include <rex/logging.h>
 #include <rex/math.h>
 #include <rex/platform.h>
+#include <rex/ui/temporal_upscaler.h>
 #include <rex/ui/vulkan/presenter.h>
 #include <rex/ui/vulkan/util.h>
-
-#if defined(REX_HAS_FIDELITYFX_RUNTIME) && REX_HAS_FIDELITYFX_RUNTIME
-#include <ffx_api/ffx_api.h>
-#include <ffx_api/ffx_upscale.h>
-#include <ffx_api/vk/ffx_api_vk.h>
-#endif
 
 #if REX_PLATFORM_ANDROID
 #include <rex/ui/surface_android.h>
@@ -63,49 +58,6 @@ REXCVAR_DEFINE_BOOL(vulkan_allow_present_mode_fifo_relaxed, true, "UI/Vulkan",
 namespace rex {
 namespace ui {
 namespace vulkan {
-
-#if defined(REX_HAS_FIDELITYFX_RUNTIME) && REX_HAS_FIDELITYFX_RUNTIME
-namespace {
-
-std::atomic<PFN_vkGetDeviceProcAddr> g_ffx_vk_get_device_proc_addr{nullptr};
-
-VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL FfxVkGetDeviceProcAddrCompat(VkDevice device,
-                                                                      const char* p_name) {
-  if (!p_name) {
-    return nullptr;
-  }
-
-  PFN_vkGetDeviceProcAddr get_device_proc_addr =
-      g_ffx_vk_get_device_proc_addr.load(std::memory_order_relaxed);
-  if (!get_device_proc_addr) {
-    return nullptr;
-  }
-
-  PFN_vkVoidFunction proc = get_device_proc_addr(device, p_name);
-  if (proc) {
-    return proc;
-  }
-
-  // Some drivers expose Vulkan 1.1+ core entry points, but not the legacy KHR
-  // aliases expected by parts of FidelityFX VK backend initialization.
-  if (!std::strcmp(p_name, "vkGetBufferMemoryRequirements2KHR")) {
-    return get_device_proc_addr(device, "vkGetBufferMemoryRequirements2");
-  }
-  if (!std::strcmp(p_name, "vkGetImageMemoryRequirements2KHR")) {
-    return get_device_proc_addr(device, "vkGetImageMemoryRequirements2");
-  }
-  if (!std::strcmp(p_name, "vkBindBufferMemory2KHR")) {
-    return get_device_proc_addr(device, "vkBindBufferMemory2");
-  }
-  if (!std::strcmp(p_name, "vkBindImageMemory2KHR")) {
-    return get_device_proc_addr(device, "vkBindImageMemory2");
-  }
-
-  return nullptr;
-}
-
-}  // namespace
-#endif  // defined(REX_HAS_FIDELITYFX_RUNTIME) && REX_HAS_FIDELITYFX_RUNTIME
 
 // Generated with `xb buildshaders`.
 namespace shaders {
@@ -191,9 +143,7 @@ VulkanPresenter::~VulkanPresenter() {
   // just one sleep will likely be needed.
   ui_submission_tracker_.Shutdown();
   guest_output_image_refresher_submission_tracker_.Shutdown();
-#if defined(REX_HAS_FIDELITYFX_RUNTIME) && REX_HAS_FIDELITYFX_RUNTIME
-  DestroyTemporalUpscalerContext();
-#endif
+  DestroyTemporalUpscaler();
 
   const VulkanDevice::Functions& dfn = vulkan_device_->functions();
   const VkDevice device = vulkan_device_->device();
@@ -233,173 +183,215 @@ VulkanPresenter::~VulkanPresenter() {
                              guest_output_paint_image_descriptor_set_layout_);
 }
 
-#if defined(REX_HAS_FIDELITYFX_RUNTIME) && REX_HAS_FIDELITYFX_RUNTIME
-void VulkanPresenter::DestroyTemporalUpscalerContext() {
-  if (!temporal_upscaler_context_) {
-    return;
+void VulkanPresenter::DestroyTemporalUpscaler() {
+  if (temporal_upscaler_) {
+    temporal_upscaler_->Destroy();
+    temporal_upscaler_.reset();
   }
-  ffxContext* context = reinterpret_cast<ffxContext*>(&temporal_upscaler_context_);
-  ffxDestroyContext(context, nullptr);
-  temporal_upscaler_context_ = nullptr;
-  temporal_upscaler_max_render_width_ = 0;
-  temporal_upscaler_max_render_height_ = 0;
-  temporal_upscaler_max_output_width_ = 0;
-  temporal_upscaler_max_output_height_ = 0;
 }
 
-bool VulkanPresenter::EnsureTemporalUpscalerContext(uint32_t render_width, uint32_t render_height,
-                                                    uint32_t output_width, uint32_t output_height) {
-  if (!temporal_upscaler_context_ || temporal_upscaler_max_render_width_ != render_width ||
-      temporal_upscaler_max_render_height_ != render_height ||
-      temporal_upscaler_max_output_width_ != output_width ||
-      temporal_upscaler_max_output_height_ != output_height) {
-    DestroyTemporalUpscalerContext();
+TemporalUpscalerDevice VulkanPresenter::GetTemporalUpscalerDevice() const {
+  TemporalUpscalerDevice device = {};
+  const VulkanDevice::Properties& properties = vulkan_device_->properties();
+  const VulkanDevice::Extensions& extensions = vulkan_device_->extensions();
+  device.instance = reinterpret_cast<void*>(vulkan_device_->vulkan_instance()->instance());
+  device.device = reinterpret_cast<void*>(vulkan_device_->device());
+  device.physical_device = reinterpret_cast<void*>(vulkan_device_->physical_device());
+  device.get_device_proc_addr = reinterpret_cast<void*>(
+      vulkan_device_->vulkan_instance()->functions().vkGetDeviceProcAddr);
+  device.get_instance_proc_addr =
+      reinterpret_cast<void*>(vulkan_device_->vulkan_instance()->functions().vkGetInstanceProcAddr);
+  device.vendor_id = properties.vendorID;
+  device.device_id = properties.deviceID;
+  device.cooperative_matrix = properties.cooperativeMatrix;
+  device.shader_float8 = properties.shaderFloat8;
+  device.shader_float8_cooperative_matrix = properties.shaderFloat8CooperativeMatrix;
+  device.shader_int8 = properties.shaderInt8;
+  device.shader_storage_image_write_without_format =
+      properties.shaderStorageImageWriteWithoutFormat;
+  device.mutable_descriptor_type = properties.mutableDescriptorType;
+  device.push_descriptor = extensions.ext_KHR_push_descriptor;
+  device.nvx_binary_import = extensions.ext_NVX_binary_import;
+  device.nvx_image_view_handle = extensions.ext_NVX_image_view_handle;
+  return device;
+}
 
-    ffxCreateContextDescUpscale create_desc = {};
-    create_desc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
-    create_desc.header.pNext = nullptr;
-    create_desc.flags = FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE | FFX_UPSCALE_ENABLE_AUTO_EXPOSURE;
-    create_desc.maxRenderSize.width = render_width;
-    create_desc.maxRenderSize.height = render_height;
-    create_desc.maxUpscaleSize.width = output_width;
-    create_desc.maxUpscaleSize.height = output_height;
-    create_desc.fpMessage = nullptr;
+void VulkanPresenter::ResolveTemporalProvider() {
+  GuestOutputPaintConfig config;
+  {
+    std::lock_guard<std::mutex> config_lock(guest_output_paint_config_mutex_);
+    config = guest_output_paint_config_;
+  }
+  const GuestOutputPaintConfig::Effect requested = config.GetEffect();
+  temporal_upscaler_requested_effect_ = requested;
+  DestroyTemporalUpscaler();
 
-    ffxCreateBackendVKDesc backend_desc = {};
-    backend_desc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK;
-    backend_desc.header.pNext = nullptr;
-    backend_desc.vkDevice = vulkan_device_->device();
-    backend_desc.vkPhysicalDevice = vulkan_device_->physical_device();
-    PFN_vkGetDeviceProcAddr vk_device_proc_addr = reinterpret_cast<PFN_vkGetDeviceProcAddr>(
-        vulkan_device_->vulkan_instance()->functions().vkGetInstanceProcAddr(
-            vulkan_device_->vulkan_instance()->instance(), "vkGetDeviceProcAddr"));
-    if (!vk_device_proc_addr) {
-      REXLOG_WARN("VulkanPresenter: vkGetDeviceProcAddr is unavailable for FidelityFX");
-      return false;
+  const TemporalUpscalerDevice device = GetTemporalUpscalerDevice();
+  const auto try_provider = [&device](std::unique_ptr<TemporalUpscaler> provider)
+      -> std::unique_ptr<TemporalUpscaler> {
+    if (!provider) {
+      return nullptr;
     }
-    g_ffx_vk_get_device_proc_addr.store(vk_device_proc_addr, std::memory_order_relaxed);
-    backend_desc.vkDeviceProcAddr = FfxVkGetDeviceProcAddrCompat;
-
-    create_desc.header.pNext = &backend_desc.header;
-
-    ffxContext* context = reinterpret_cast<ffxContext*>(&temporal_upscaler_context_);
-    if (ffxCreateContext(context, &create_desc.header, nullptr) != FFX_API_RETURN_OK) {
-      REXLOG_WARN(
-          "VulkanPresenter: Failed to create FidelityFX temporal upscaler "
-          "context");
-      temporal_upscaler_context_ = nullptr;
-      return false;
+    if (!provider->Initialize(device, TemporalUpscalerImage(), TemporalUpscalerImage())) {
+      provider->Destroy();
+      return nullptr;
     }
+    return provider;
+  };
+  const auto create_for_effect = [](GuestOutputPaintConfig::Effect effect)
+      -> std::unique_ptr<TemporalUpscaler> {
+    switch (effect) {
+      case GuestOutputPaintConfig::Effect::kFsr4:
+        return CreateFsr4TemporalUpscaler();
+      case GuestOutputPaintConfig::Effect::kDlss:
+        return CreateDlssTemporalUpscaler();
+      case GuestOutputPaintConfig::Effect::kXess:
+        return CreateXessTemporalUpscaler();
+      case GuestOutputPaintConfig::Effect::kFsr2:
+      case GuestOutputPaintConfig::Effect::kFsr3:
+        return CreateFfxTemporalUpscaler();
+      default:
+        return nullptr;
+    }
+  };
 
-    temporal_upscaler_max_render_width_ = render_width;
-    temporal_upscaler_max_render_height_ = render_height;
-    temporal_upscaler_max_output_width_ = output_width;
-    temporal_upscaler_max_output_height_ = output_height;
-    temporal_upscaler_provider_logged_ = false;
+  GuestOutputPaintConfig::Effect resolved = requested;
+  switch (requested) {
+    case GuestOutputPaintConfig::Effect::kAuto: {
+      // Best available temporal provider first, then the built-in FSR 3
+      // runtime, then spatial FSR, then bilinear.
+      const GuestOutputPaintConfig::Effect candidates[] = {
+          GuestOutputPaintConfig::Effect::kFsr4, GuestOutputPaintConfig::Effect::kDlss,
+          GuestOutputPaintConfig::Effect::kXess, GuestOutputPaintConfig::Effect::kFsr3};
+      for (const GuestOutputPaintConfig::Effect candidate : candidates) {
+        temporal_upscaler_ = try_provider(create_for_effect(candidate));
+        if (temporal_upscaler_) {
+          resolved = candidate;
+          break;
+        }
+      }
+      if (!temporal_upscaler_) {
+#if defined(REX_HAS_FIDELITYFX_SDK)
+        resolved = GuestOutputPaintConfig::Effect::kFsr;
+#else
+        resolved = GuestOutputPaintConfig::Effect::kBilinear;
+#endif
+      }
+      break;
+    }
+    case GuestOutputPaintConfig::Effect::kFsr2:
+    case GuestOutputPaintConfig::Effect::kFsr3:
+    case GuestOutputPaintConfig::Effect::kFsr4:
+    case GuestOutputPaintConfig::Effect::kDlss:
+    case GuestOutputPaintConfig::Effect::kXess: {
+      temporal_upscaler_ = try_provider(create_for_effect(requested));
+      if (temporal_upscaler_ && requested == GuestOutputPaintConfig::Effect::kFsr2) {
+        // The built-in FFX provider is FSR 3; expose the name of what runs.
+        resolved = GuestOutputPaintConfig::Effect::kFsr3;
+      }
+      break;
+    }
+    default:
+      break;
   }
 
-  if (!temporal_upscaler_provider_logged_) {
-    ffxQueryGetProviderVersion provider_version = {};
-    provider_version.header.type = FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
-    provider_version.header.pNext = nullptr;
-    ffxContext* context = reinterpret_cast<ffxContext*>(&temporal_upscaler_context_);
-    if (ffxQuery(context, &provider_version.header) == FFX_API_RETURN_OK &&
-        provider_version.versionName) {
-      REXLOG_INFO("VulkanPresenter: FidelityFX upscaler provider {}", provider_version.versionName);
-    }
-    temporal_upscaler_provider_logged_ = true;
+  if (temporal_upscaler_) {
+    REXLOG_INFO("VulkanPresenter: present_effect {} resolved to {} using temporal provider {} ({})",
+                GuestOutputPaintConfig::EffectName(requested),
+                GuestOutputPaintConfig::EffectName(resolved),
+                TemporalUpscalerKindName(temporal_upscaler_->kind()),
+                temporal_upscaler_->provider_version());
+  } else if (requested != resolved) {
+    REXLOG_INFO("VulkanPresenter: present_effect {} resolved to {} without a temporal provider",
+                GuestOutputPaintConfig::EffectName(requested),
+                GuestOutputPaintConfig::EffectName(resolved));
+  } else if (GuestOutputPaintConfig::IsTemporalEffect(requested)) {
+    REXLOG_INFO("VulkanPresenter: present_effect {} has no temporal provider; falling back",
+                GuestOutputPaintConfig::EffectName(requested));
+  } else {
+    REXLOG_INFO("VulkanPresenter: present_effect {} uses the spatial path",
+                GuestOutputPaintConfig::EffectName(requested));
   }
 
-  return temporal_upscaler_context_ != nullptr;
+  if (resolved != requested) {
+    std::lock_guard<std::mutex> config_lock(guest_output_paint_config_mutex_);
+    guest_output_paint_config_.SetEffect(resolved);
+  }
 }
 
 bool VulkanPresenter::DispatchTemporalUpscaler(VkCommandBuffer command_buffer, VkImage input_image,
-                                               uint32_t input_width, uint32_t input_height,
-                                               VkImage output_image, uint32_t output_width,
+                                               VkImageView input_view, uint32_t input_width,
+                                               uint32_t input_height, VkImage output_image,
+                                               VkImageView output_view, uint32_t output_width,
                                                uint32_t output_height,
+                                               const GuestOutputImage* guest_output_image,
+                                               const GuestOutputRefreshContext::TemporalState& temporal,
                                                const GuestOutputPaintConfig& config) {
-  if (command_buffer == VK_NULL_HANDLE || input_image == VK_NULL_HANDLE ||
+  if (!temporal_upscaler_ || command_buffer == VK_NULL_HANDLE || input_image == VK_NULL_HANDLE ||
       output_image == VK_NULL_HANDLE || !input_width || !input_height || !output_width ||
       !output_height) {
     return false;
   }
-  if (!EnsureTemporalUpscalerContext(input_width, input_height, output_width, output_height)) {
-    return false;
+
+  const auto make_image = [](VkImage image, VkImageView image_view, uint32_t width,
+                             uint32_t height, VkFormat format) {
+    TemporalUpscalerImage out = {};
+    out.image = reinterpret_cast<void*>(image);
+    out.image_view = reinterpret_cast<void*>(image_view);
+    out.width = width;
+    out.height = height;
+    out.format = uint32_t(format);
+    out.usage = uint32_t(VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
+                         VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+    return out;
+  };
+
+  TemporalUpscalerFrame frame = {};
+  frame.command_buffer = command_buffer;
+  frame.color = make_image(input_image, input_view, input_width, input_height, kGuestOutputFormat);
+  frame.output =
+      make_image(output_image, output_view, output_width, output_height, kGuestOutputFormat);
+  if (guest_output_image) {
+    if (temporal.depth_valid && guest_output_image->depth_image() != VK_NULL_HANDLE) {
+      frame.depth = make_image(guest_output_image->depth_image(),
+                               guest_output_image->depth_view(), input_width, input_height,
+                               VK_FORMAT_R32_SFLOAT);
+    }
+    if (temporal.motion_valid && guest_output_image->motion_image() != VK_NULL_HANDLE) {
+      frame.motion = make_image(guest_output_image->motion_image(),
+                                guest_output_image->motion_view(), input_width, input_height,
+                                VK_FORMAT_R16G16_SFLOAT);
+    }
+    if (temporal.reactive_valid && guest_output_image->reactive_image() != VK_NULL_HANDLE) {
+      frame.reactive = make_image(guest_output_image->reactive_image(),
+                                  guest_output_image->reactive_view(), input_width, input_height,
+                                  VK_FORMAT_R8_UNORM);
+    }
   }
-
-  VkImageCreateInfo source_image_create_info = {};
-  source_image_create_info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-  source_image_create_info.imageType = VK_IMAGE_TYPE_2D;
-  source_image_create_info.format = kGuestOutputFormat;
-  source_image_create_info.extent.width = input_width;
-  source_image_create_info.extent.height = input_height;
-  source_image_create_info.extent.depth = 1;
-  source_image_create_info.mipLevels = 1;
-  source_image_create_info.arrayLayers = 1;
-  source_image_create_info.samples = VK_SAMPLE_COUNT_1_BIT;
-  source_image_create_info.tiling = VK_IMAGE_TILING_OPTIMAL;
-  source_image_create_info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-                                   VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
-  source_image_create_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-  source_image_create_info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-
-  FfxApiResourceDescription source_desc = ffxApiGetImageResourceDescriptionVK(
-      input_image, source_image_create_info, FFX_API_RESOURCE_USAGE_READ_ONLY);
-  FfxApiResource source = ffxApiGetResourceVK(reinterpret_cast<void*>(input_image), source_desc,
-                                              FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ);
-  FfxApiResource depth =
-      ffxApiGetResourceVK(reinterpret_cast<void*>(input_image),
-                          ffxApiGetImageResourceDescriptionVK(input_image, source_image_create_info,
-                                                              FFX_API_RESOURCE_USAGE_DEPTHTARGET),
-                          FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ);
-  FfxApiResource motion_vectors = source;
-
-  VkImageCreateInfo output_image_create_info = source_image_create_info;
-  output_image_create_info.extent.width = output_width;
-  output_image_create_info.extent.height = output_height;
-  FfxApiResourceDescription output_desc = ffxApiGetImageResourceDescriptionVK(
-      output_image, output_image_create_info,
-      FFX_API_RESOURCE_USAGE_UAV | FFX_API_RESOURCE_USAGE_READ_ONLY);
-  FfxApiResource output = ffxApiGetResourceVK(reinterpret_cast<void*>(output_image), output_desc,
-                                              FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
-
-  ffxDispatchDescUpscale dispatch_desc = {};
-  dispatch_desc.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
-  dispatch_desc.header.pNext = nullptr;
-  dispatch_desc.commandList = command_buffer;
-  dispatch_desc.color = source;
-  dispatch_desc.depth = depth;
-  dispatch_desc.motionVectors = motion_vectors;
-  dispatch_desc.exposure = {};
-  dispatch_desc.reactive = {};
-  dispatch_desc.transparencyAndComposition = {};
-  dispatch_desc.output = output;
-  dispatch_desc.jitterOffset.x = 0.0f;
-  dispatch_desc.jitterOffset.y = 0.0f;
-  dispatch_desc.motionVectorScale.x = float(input_width);
-  dispatch_desc.motionVectorScale.y = float(input_height);
-  dispatch_desc.renderSize.width = input_width;
-  dispatch_desc.renderSize.height = input_height;
-  dispatch_desc.upscaleSize.width = output_width;
-  dispatch_desc.upscaleSize.height = output_height;
-  dispatch_desc.enableSharpening = true;
-  dispatch_desc.sharpness = std::clamp(1.0f - config.GetFsrSharpnessReduction() * 0.5f, 0.0f, 1.0f);
-  dispatch_desc.reset = true;
-  dispatch_desc.frameTimeDelta = 16.666f;
-  dispatch_desc.preExposure = 1.0f;
-  dispatch_desc.cameraNear = 0.1f;
-  dispatch_desc.cameraFar = 1000.0f;
-  dispatch_desc.cameraFovAngleVertical = 1.0472f;
-  dispatch_desc.viewSpaceToMetersFactor = 1.0f;
-  dispatch_desc.flags = 0;
-
-  ffxContext* context = reinterpret_cast<ffxContext*>(&temporal_upscaler_context_);
-  if (ffxDispatch(context, &dispatch_desc.header) != FFX_API_RETURN_OK) {
-    return false;
-  }
-  return true;
-}
+  frame.jitter_x = temporal.jitter_x;
+  frame.jitter_y = temporal.jitter_y;
+  frame.motion_scale_x = temporal.motion_scale_x;
+  frame.motion_scale_y = temporal.motion_scale_y;
+  frame.reset = temporal.reset;
+  frame.inverted_depth = temporal.inverted_depth;
+  frame.depth_is_linear = temporal.depth_is_linear;
+  frame.frame_time_delta_ms = temporal.frame_time_delta_ms;
+  frame.pre_exposure = temporal.pre_exposure;
+  frame.camera_near = temporal.camera_near;
+  frame.camera_far = temporal.camera_far;
+  frame.camera_fov_y = temporal.camera_fov_y;
+  frame.view_space_to_meters = temporal.view_space_to_meters;
+#if defined(REX_HAS_FIDELITYFX_SDK)
+  // The temporal provider already sharpens; the spatial RCAS pass is skipped in
+  // the paint flow, so this is the only sharpening amount.
+  frame.sharpness = std::clamp(1.0f - config.GetFsrSharpnessReduction() * 0.5f, 0.0f, 1.0f);
+#else
+  frame.sharpness = 0.5f;
 #endif
+
+  return temporal_upscaler_->Record(frame);
+}
 
 Surface::TypeFlags VulkanPresenter::GetSurfaceTypesSupportedByInstance(
     const VulkanInstance::Extensions& instance_extensions) {
@@ -1044,7 +1036,8 @@ void VulkanPresenter::DisconnectPaintingFromSurfaceFromUIThreadImpl() {
 
 bool VulkanPresenter::RefreshGuestOutputImpl(
     uint32_t mailbox_index, uint32_t frontbuffer_width, uint32_t frontbuffer_height,
-    std::function<bool(GuestOutputRefreshContext& context)> refresher, bool& is_8bpc_out_ref) {
+    std::function<bool(GuestOutputRefreshContext& context)> refresher, bool& is_8bpc_out_ref,
+    GuestOutputRefreshContext::TemporalState& temporal) {
   assert_not_zero(frontbuffer_width);
   assert_not_zero(frontbuffer_height);
   VkExtent2D max_framebuffer_extent = util::GetMax2DFramebufferExtent(vulkan_device_->properties());
@@ -1062,22 +1055,28 @@ bool VulkanPresenter::RefreshGuestOutputImpl(
         image_instance.last_refresher_submission);
     image_instance.image.reset();
   }
+  const bool with_temporal_attachments = IsGuestOutputTemporalUpscalerRequested();
   if (!image_instance.image) {
-    std::unique_ptr<GuestOutputImage> new_image =
-        GuestOutputImage::Create(vulkan_device_, frontbuffer_width, frontbuffer_height);
+    std::unique_ptr<GuestOutputImage> new_image = GuestOutputImage::Create(
+        vulkan_device_, frontbuffer_width, frontbuffer_height, with_temporal_attachments);
     if (!new_image) {
       return false;
     }
     image_instance.SetToNewImage(std::move(new_image), guest_output_image_next_version_++);
   }
 
-  VulkanGuestOutputRefreshContext context(is_8bpc_out_ref, image_instance.image->image(),
-                                          image_instance.image->view(), image_instance.version,
-                                          image_instance.ever_successfully_refreshed);
+  VulkanGuestOutputRefreshContext context(
+      is_8bpc_out_ref, image_instance.image->image(), image_instance.image->view(),
+      image_instance.version, image_instance.ever_successfully_refreshed,
+      image_instance.image->depth_image(), image_instance.image->depth_view(),
+      image_instance.image->motion_image(), image_instance.image->motion_view(),
+      image_instance.image->reactive_image(), image_instance.image->reactive_view(), temporal);
   bool refresher_succeeded = refresher(context);
   if (refresher_succeeded) {
     image_instance.ever_successfully_refreshed = true;
   }
+  // The refresher may have filled in jitter / validity / camera information.
+  temporal = context.temporal_state();
   // Even if the refresher has returned false, it still might have submitted
   // some commands referencing the image. It's better to put an excessive
   // signal and wait slightly longer, for nothing important, while shutting down
@@ -1473,24 +1472,36 @@ void VulkanPresenter::PaintContext::DestroySwapchainAndVulkanSurface() {
 VulkanPresenter::GuestOutputImage::~GuestOutputImage() {
   const VulkanDevice::Functions& dfn = vulkan_device_->functions();
   const VkDevice device = vulkan_device_->device();
-  if (view_ != VK_NULL_HANDLE) {
-    dfn.vkDestroyImageView(device, view_, nullptr);
-  }
-  if (image_ != VK_NULL_HANDLE) {
-    dfn.vkDestroyImage(device, image_, nullptr);
-  }
-  if (memory_ != VK_NULL_HANDLE) {
-    dfn.vkFreeMemory(device, memory_, nullptr);
-  }
+  const auto destroy = [&dfn, device](VkImageView& view, VkImage& image, VkDeviceMemory& memory) {
+    if (view != VK_NULL_HANDLE) {
+      dfn.vkDestroyImageView(device, view, nullptr);
+      view = VK_NULL_HANDLE;
+    }
+    if (image != VK_NULL_HANDLE) {
+      dfn.vkDestroyImage(device, image, nullptr);
+      image = VK_NULL_HANDLE;
+    }
+    if (memory != VK_NULL_HANDLE) {
+      dfn.vkFreeMemory(device, memory, nullptr);
+      memory = VK_NULL_HANDLE;
+    }
+  };
+  destroy(reactive_view_, reactive_image_, reactive_memory_);
+  destroy(motion_view_, motion_image_, motion_memory_);
+  destroy(depth_view_, depth_image_, depth_memory_);
+  destroy(view_, image_, memory_);
 }
 
-bool VulkanPresenter::GuestOutputImage::Initialize() {
-  VkImageCreateInfo image_create_info;
+bool VulkanPresenter::GuestOutputImage::CreateImageAndView(VkFormat format,
+                                                           VkImageUsageFlags usage,
+                                                           VkImage& image_out,
+                                                           VkDeviceMemory& memory_out,
+                                                           VkImageView& view_out,
+                                                           const char* description) {
+  VkImageCreateInfo image_create_info = {};
   image_create_info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-  image_create_info.pNext = nullptr;
-  image_create_info.flags = 0;
   image_create_info.imageType = VK_IMAGE_TYPE_2D;
-  image_create_info.format = kGuestOutputFormat;
+  image_create_info.format = format;
   image_create_info.extent.width = extent_.width;
   image_create_info.extent.height = extent_.height;
   image_create_info.extent.depth = 1;
@@ -1498,29 +1509,24 @@ bool VulkanPresenter::GuestOutputImage::Initialize() {
   image_create_info.arrayLayers = 1;
   image_create_info.samples = VK_SAMPLE_COUNT_1_BIT;
   image_create_info.tiling = VK_IMAGE_TILING_OPTIMAL;
-  image_create_info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-                            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+  image_create_info.usage = usage;
   image_create_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-  image_create_info.queueFamilyIndexCount = 0;
-  image_create_info.pQueueFamilyIndices = nullptr;
   image_create_info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
   if (!ui::vulkan::util::CreateDedicatedAllocationImage(
-          vulkan_device_, image_create_info, ui::vulkan::util::MemoryPurpose::kDeviceLocal, image_,
-          memory_)) {
-    REXLOG_ERROR("VulkanPresenter: Failed to create a guest output image");
+          vulkan_device_, image_create_info, ui::vulkan::util::MemoryPurpose::kDeviceLocal,
+          image_out, memory_out)) {
+    REXLOG_ERROR("VulkanPresenter: Failed to create the guest output {}", description);
     return false;
   }
 
   const VulkanDevice::Functions& dfn = vulkan_device_->functions();
   const VkDevice device = vulkan_device_->device();
 
-  VkImageViewCreateInfo image_view_create_info;
+  VkImageViewCreateInfo image_view_create_info = {};
   image_view_create_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-  image_view_create_info.pNext = nullptr;
-  image_view_create_info.flags = 0;
-  image_view_create_info.image = image_;
+  image_view_create_info.image = image_out;
   image_view_create_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
-  image_view_create_info.format = kGuestOutputFormat;
+  image_view_create_info.format = format;
   image_view_create_info.components.r = VK_COMPONENT_SWIZZLE_IDENTITY;
   image_view_create_info.components.g = VK_COMPONENT_SWIZZLE_IDENTITY;
   image_view_create_info.components.b = VK_COMPONENT_SWIZZLE_IDENTITY;
@@ -1530,11 +1536,46 @@ bool VulkanPresenter::GuestOutputImage::Initialize() {
   image_view_create_info.subresourceRange.levelCount = 1;
   image_view_create_info.subresourceRange.baseArrayLayer = 0;
   image_view_create_info.subresourceRange.layerCount = 1;
-  if (dfn.vkCreateImageView(device, &image_view_create_info, nullptr, &view_) != VK_SUCCESS) {
-    REXLOG_ERROR("VulkanPresenter: Failed to create a guest output image view");
+  if (dfn.vkCreateImageView(device, &image_view_create_info, nullptr, &view_out) != VK_SUCCESS) {
+    REXLOG_ERROR("VulkanPresenter: Failed to create the guest output {} view", description);
+    return false;
+  }
+  return true;
+}
+
+bool VulkanPresenter::GuestOutputImage::Initialize() {
+  if (!CreateImageAndView(kGuestOutputFormat,
+                          VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                              VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                              VK_IMAGE_USAGE_STORAGE_BIT,
+                          image_, memory_, view_, "image")) {
     return false;
   }
 
+  if (!with_temporal_attachments_) {
+    return true;
+  }
+
+  // Temporal inputs written by the guest output refresher and sampled by the
+  // temporal upscaler provider. They are colour-aspect images; depth is encoded
+  // as R32_SFLOAT rather than a depth format so it can also be written by
+  // ordinary colour/compute work in the producer.
+  const VkImageUsageFlags temporal_usage =
+      VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
+      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+      VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+  if (!CreateImageAndView(VK_FORMAT_R32_SFLOAT, temporal_usage, depth_image_, depth_memory_,
+                          depth_view_, "depth image")) {
+    return false;
+  }
+  if (!CreateImageAndView(VK_FORMAT_R16G16_SFLOAT, temporal_usage, motion_image_, motion_memory_,
+                          motion_view_, "motion image")) {
+    return false;
+  }
+  if (!CreateImageAndView(VK_FORMAT_R8_UNORM, temporal_usage, reactive_image_, reactive_memory_,
+                          reactive_view_, "reactive image")) {
+    return false;
+  }
   return true;
 }
 
@@ -1879,12 +1920,9 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
           paint_context_.guest_output_intermediate_image_last_submission =
               current_paint_submission_index;
         }
-        [[maybe_unused]] bool temporal_effect_selected = false;
-#if defined(REX_HAS_FIDELITYFX_RUNTIME) && REX_HAS_FIDELITYFX_RUNTIME
-        temporal_effect_selected =
-            guest_output_paint_config.GetEffect() == GuestOutputPaintConfig::Effect::kFsr2 ||
-            guest_output_paint_config.GetEffect() == GuestOutputPaintConfig::Effect::kFsr3;
-#endif
+        const bool temporal_effect_selected =
+            temporal_upscaler_ != nullptr &&
+            GuestOutputPaintConfig::IsTemporalEffect(guest_output_paint_config.GetEffect());
         for (size_t i = 0; i < guest_output_flow.effect_count; ++i) {
           bool is_final_effect = i + 1 >= guest_output_flow.effect_count;
           GuestOutputPaintEffect effect = guest_output_flow.effects[i];
@@ -1911,41 +1949,53 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
             guest_output_flow.output_y = 0;
             guest_output_flow.letterbox_clear_rectangle_count = 0;
           }
-#if defined(REX_HAS_FIDELITYFX_RUNTIME) && REX_HAS_FIDELITYFX_RUNTIME
-          bool use_temporal_upscaler =
+          const bool use_temporal_upscaler =
               temporal_effect_selected && effect == GuestOutputPaintEffect::kFsrEasu;
           if (use_temporal_upscaler && !is_final_effect) {
-            VkImage source_image =
-                i ? paint_context_.guest_output_intermediate_images[i - 1]->image()
-                  : guest_output_image->image();
-            VkImage output_image = paint_context_.guest_output_intermediate_images[i]->image();
+            const GuestOutputImage* source_guest_image =
+                i ? paint_context_.guest_output_intermediate_images[i - 1].get()
+                  : guest_output_image.get();
+            const GuestOutputImage* output_guest_image =
+                paint_context_.guest_output_intermediate_images[i].get();
+            VkImage source_image = source_guest_image->image();
+            VkImageView source_view = source_guest_image->view();
+            VkImage output_image = output_guest_image->image();
+            VkImageView output_view = output_guest_image->view();
 
-            VkImageMemoryBarrier barrier_to_uav = {};
-            barrier_to_uav.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-            barrier_to_uav.srcAccessMask = 0;
-            barrier_to_uav.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-            barrier_to_uav.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-            barrier_to_uav.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-            barrier_to_uav.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            barrier_to_uav.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            barrier_to_uav.image = output_image;
-            barrier_to_uav.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-            barrier_to_uav.subresourceRange.baseMipLevel = 0;
-            barrier_to_uav.subresourceRange.levelCount = 1;
-            barrier_to_uav.subresourceRange.baseArrayLayer = 0;
-            barrier_to_uav.subresourceRange.layerCount = 1;
-            dfn.vkCmdPipelineBarrier(draw_command_buffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0,
-                                     nullptr, 1, &barrier_to_uav);
+            const bool sync_provider =
+                temporal_upscaler_ && temporal_upscaler_->ExecutesSynchronously();
+            if (!sync_provider) {
+              VkImageMemoryBarrier barrier_to_uav = {};
+              barrier_to_uav.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+              barrier_to_uav.srcAccessMask = 0;
+              barrier_to_uav.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+              barrier_to_uav.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+              barrier_to_uav.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+              barrier_to_uav.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+              barrier_to_uav.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+              barrier_to_uav.image = output_image;
+              barrier_to_uav.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+              barrier_to_uav.subresourceRange.baseMipLevel = 0;
+              barrier_to_uav.subresourceRange.levelCount = 1;
+              barrier_to_uav.subresourceRange.baseArrayLayer = 0;
+              barrier_to_uav.subresourceRange.layerCount = 1;
+              dfn.vkCmdPipelineBarrier(draw_command_buffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0,
+                                       nullptr, 1, &barrier_to_uav);
+            }
 
             uint32_t effect_input_width = 0, effect_input_height = 0;
             guest_output_flow.GetEffectInputSize(i, effect_input_width, effect_input_height);
-            if (DispatchTemporalUpscaler(draw_command_buffer, source_image, effect_input_width,
-                                         effect_input_height, output_image, effect_rect_size.first,
-                                         effect_rect_size.second, guest_output_paint_config)) {
+            if (DispatchTemporalUpscaler(draw_command_buffer, source_image, source_view,
+                                         effect_input_width, effect_input_height, output_image,
+                                         output_view, effect_rect_size.first,
+                                         effect_rect_size.second, guest_output_image.get(),
+                                         guest_output_flow.properties.temporal,
+                                         guest_output_paint_config)) {
               VkImageMemoryBarrier barrier_to_shader_read = {};
               barrier_to_shader_read.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-              barrier_to_shader_read.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+              barrier_to_shader_read.srcAccessMask =
+                  sync_provider ? 0 : VK_ACCESS_SHADER_WRITE_BIT;
               barrier_to_shader_read.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
               barrier_to_shader_read.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
               barrier_to_shader_read.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -1958,13 +2008,14 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
               barrier_to_shader_read.subresourceRange.baseArrayLayer = 0;
               barrier_to_shader_read.subresourceRange.layerCount = 1;
               dfn.vkCmdPipelineBarrier(
-                  draw_command_buffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                  draw_command_buffer,
+                  sync_provider ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
+                                : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                   VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
                   0, nullptr, 0, nullptr, 1, &barrier_to_shader_read);
               continue;
             }
           }
-#endif
 
           int32_t effect_rect_x, effect_rect_y;
           if (is_final_effect) {
@@ -2586,7 +2637,11 @@ bool VulkanPresenter::InitializeSurfaceIndependent() {
     return false;
   }
 
-  return InitializeCommonSurfaceIndependent();
+  if (!InitializeCommonSurfaceIndependent()) {
+    return false;
+  }
+  ResolveTemporalProvider();
+  return true;
 }
 
 VkPipeline VulkanPresenter::CreateGuestOutputPaintPipeline(GuestOutputPaintEffect effect,

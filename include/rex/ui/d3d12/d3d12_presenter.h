@@ -113,10 +113,10 @@ class D3D12Presenter final : public Presenter {
       bool was_paintable, bool& is_vsync_implicit_out) override;
   void DisconnectPaintingFromSurfaceFromUIThreadImpl() override;
 
-  bool RefreshGuestOutputImpl(uint32_t mailbox_index, uint32_t frontbuffer_width,
-                              uint32_t frontbuffer_height,
-                              std::function<bool(GuestOutputRefreshContext& context)> refresher,
-                              bool& is_8bpc_out) override;
+  bool RefreshGuestOutputImpl(
+      uint32_t mailbox_index, uint32_t frontbuffer_width, uint32_t frontbuffer_height,
+      std::function<bool(GuestOutputRefreshContext& context)> refresher, bool& is_8bpc_out,
+      GuestOutputRefreshContext::TemporalState& temporal) override;
 
   PaintResult PaintAndPresentImpl(bool execute_ui_drawers) override;
 

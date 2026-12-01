@@ -169,6 +169,24 @@ class VulkanDevice {
     // VK_EXT_robustness2
 
     bool nullDescriptor = false;
+
+    // Optional capabilities used by the temporal upscaler providers. These are
+    // enabled when the driver supports them and are never required for device
+    // creation.
+
+    // VK_KHR_cooperative_matrix
+    bool cooperativeMatrix = false;
+
+    // VK_EXT_shader_float8
+    bool shaderFloat8 = false;
+    bool shaderFloat8CooperativeMatrix = false;
+
+    // VK_EXT_mutable_descriptor_type
+    bool mutableDescriptorType = false;
+
+    // Core VkPhysicalDeviceFeatures (may be absent on some drivers).
+    bool shaderInt8 = false;
+    bool shaderStorageImageWriteWithoutFormat = false;
   };
 
   // Properties of the core API and enabled extensions, and enabled features.
@@ -200,6 +218,18 @@ class VulkanDevice {
     bool ext_1_3_KHR_maintenance4 = false;  // #414
     // Has optional features not implied by this being true.
     bool ext_1_3_KHR_dynamic_rendering = false;  // #55
+
+    // Optional Vulkan extensions used by the temporal upscaler providers. They
+    // are enabled only when the driver advertises them, and their absence never
+    // fails device creation.
+    bool ext_KHR_cooperative_matrix = false;
+    bool ext_EXT_shader_float8 = false;
+    bool ext_EXT_mutable_descriptor_type = false;
+    bool ext_KHR_external_memory_fd = false;
+    bool ext_KHR_external_semaphore_fd = false;
+    bool ext_NVX_binary_import = false;
+    bool ext_NVX_image_view_handle = false;
+    bool ext_KHR_push_descriptor = false;
   };
 
   const Extensions& extensions() const { return extensions_; }

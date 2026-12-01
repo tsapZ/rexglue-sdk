@@ -203,6 +203,25 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
     XE_UI_VULKAN_STRUCT_EXTENSION(KHR_swapchain)
   }
 
+  // Optional capabilities for the runtime temporal upscaler providers (FSR 4,
+  // DLSS and XeSS). Device creation continues without any of them; providers
+  // fail closed in the presenter when their required capability is absent.
+  XE_UI_VULKAN_STRUCT_EXTENSION(KHR_cooperative_matrix)
+#if defined(VK_EXT_shader_float8)
+  XE_UI_VULKAN_STRUCT_EXTENSION(EXT_shader_float8)
+#endif
+  XE_UI_VULKAN_STRUCT_EXTENSION(EXT_mutable_descriptor_type)
+#if !REX_PLATFORM_WIN32
+  // FD-backed external memory and semaphores are what the Linux out-of-process
+  // XeSS bridge copies through.
+  XE_UI_VULKAN_STRUCT_EXTENSION(KHR_external_memory_fd)
+  XE_UI_VULKAN_STRUCT_EXTENSION(KHR_external_semaphore_fd)
+#endif
+  // NVIDIA-specific VK_NVX_* interfaces and push descriptors, if advertised.
+  XE_UI_VULKAN_STRUCT_EXTENSION(NVX_binary_import)
+  XE_UI_VULKAN_STRUCT_EXTENSION(NVX_image_view_handle)
+  XE_UI_VULKAN_STRUCT_EXTENSION(KHR_push_descriptor)
+
   bool ext_1_2_KHR_sampler_mirror_clamp_to_edge = false;
   bool ext_1_1_KHR_maintenance1 = false;
   bool ext_1_2_KHR_shader_float_controls = false;
@@ -335,6 +354,17 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
   VulkanFeatures<VkPhysicalDeviceRobustness2FeaturesEXT,
                  VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT>
       features_EXT_robustness2;
+  VulkanFeatures<VkPhysicalDeviceCooperativeMatrixFeaturesKHR,
+                 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR>
+      features_KHR_cooperative_matrix;
+#if defined(VK_EXT_shader_float8)
+  VulkanFeatures<VkPhysicalDeviceShaderFloat8FeaturesEXT,
+                 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT>
+      features_EXT_shader_float8;
+#endif
+  VulkanFeatures<VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT,
+                 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MUTABLE_DESCRIPTOR_TYPE_FEATURES_EXT>
+      features_EXT_mutable_descriptor_type;
 
   if (get_physical_device_properties2_supported) {
     if (properties.apiVersion >= VK_MAKE_API_VERSION(0, 1, 2, 0)) {
@@ -375,6 +405,17 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
     }
     if (device->extensions_.ext_EXT_robustness2) {
       features_EXT_robustness2.Link(supported_features_2, device_create_info);
+    }
+    if (device->extensions_.ext_KHR_cooperative_matrix) {
+      features_KHR_cooperative_matrix.Link(supported_features_2, device_create_info);
+    }
+#if defined(VK_EXT_shader_float8)
+    if (device->extensions_.ext_EXT_shader_float8) {
+      features_EXT_shader_float8.Link(supported_features_2, device_create_info);
+    }
+#endif
+    if (device->extensions_.ext_EXT_mutable_descriptor_type) {
+      features_EXT_mutable_descriptor_type.Link(supported_features_2, device_create_info);
     }
     ifn.vkGetPhysicalDeviceProperties2(physical_device, &properties_2);
     ifn.vkGetPhysicalDeviceFeatures2(physical_device, &supported_features_2);
@@ -646,12 +687,19 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
     XE_UI_VULKAN_FEATURE(sparseResidencyBuffer)
   }
 
+  // Optional core features used by the temporal upscaler providers. They are
+  // advertised by most drivers, but never required for device creation.
+  // shaderInt8 is a Vulkan 1.2 feature, so it is enabled through
+  // VkPhysicalDeviceVulkan12Features below rather than VkPhysicalDeviceFeatures.
+  XE_UI_VULKAN_FEATURE(shaderStorageImageWriteWithoutFormat)
+
   if (properties.apiVersion >= VK_MAKE_API_VERSION(0, 1, 2, 0)) {
     if (with_gpu_emulation) {
       XE_UI_VULKAN_FEATURE_2(features_1_2, samplerMirrorClampToEdge);
       XE_UI_VULKAN_FEATURE_2(features_1_2, uniformBufferStandardLayout);
       XE_UI_VULKAN_FEATURE_2(features_1_2, scalarBlockLayout);
     }
+    XE_UI_VULKAN_FEATURE_2(features_1_2, shaderInt8)
   } else {
     if (ext_1_2_KHR_sampler_mirror_clamp_to_edge) {
       XE_UI_VULKAN_FEATURE_IMPLIED(samplerMirrorClampToEdge)
@@ -730,6 +778,19 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
     if (with_gpu_emulation) {
       XE_UI_VULKAN_FEATURE_2(features_EXT_robustness2, nullDescriptor)
     }
+  }
+
+  if (device->extensions_.ext_KHR_cooperative_matrix) {
+    XE_UI_VULKAN_FEATURE_2(features_KHR_cooperative_matrix, cooperativeMatrix)
+  }
+#if defined(VK_EXT_shader_float8)
+  if (device->extensions_.ext_EXT_shader_float8) {
+    XE_UI_VULKAN_FEATURE_2(features_EXT_shader_float8, shaderFloat8)
+    XE_UI_VULKAN_FEATURE_2(features_EXT_shader_float8, shaderFloat8CooperativeMatrix)
+  }
+#endif
+  if (device->extensions_.ext_EXT_mutable_descriptor_type) {
+    XE_UI_VULKAN_FEATURE_2(features_EXT_mutable_descriptor_type, mutableDescriptorType)
   }
 
 #undef XE_UI_VULKAN_LIMIT

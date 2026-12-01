@@ -73,12 +73,20 @@ REXCVAR_DEFINE_INT32(present_safe_area_y, 90, "UI/Presenter",
                      "Vertical safe area percentage (0-100)")
     .range(0, 100);
 
-#if defined(REX_HAS_FIDELITYFX_SDK)
-REXCVAR_DEFINE_STRING(present_effect, "bilinear", "UI/Presenter",
-                      "Guest output effect: bilinear, cas, fsr, fsr2, fsr3")
-    .allowed({"bilinear", "cas", "fsr", "fsr2", "fsr3"})
+REXCVAR_DEFINE_STRING(
+    present_effect, "bilinear", "UI/Presenter",
+    "Guest output effect: bilinear, cas, fsr, fsr2, fsr3, fsr4, dlss, xess, auto, off")
+    .allowed(
+        {"bilinear", "cas", "fsr", "fsr2", "fsr3", "fsr4", "dlss", "xess", "auto", "off"})
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
+REXCVAR_DEFINE_STRING(
+    present_upscaler_path, "", "UI/Presenter",
+    "Temporal upscaler runtime library path (a file, or a directory searched first). Empty "
+    "searches the executable directory and the per-user rexglue/upscalers directory.")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
+#if defined(REX_HAS_FIDELITYFX_SDK)
 REXCVAR_DEFINE_DOUBLE(present_cas_additional_sharpness,
                       rex::ui::Presenter::GuestOutputPaintConfig::kCasAdditionalSharpnessDefault,
                       "UI/Presenter", "Additional CAS sharpness in [0, 1]")
@@ -104,11 +112,7 @@ REXCVAR_DEFINE_STRING(
     "Temporal FSR quality mode: auto, nativeaa, quality, balanced, performance, ultra_performance")
     .allowed({"auto", "nativeaa", "quality", "balanced", "performance", "ultra_performance"})
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
-#else
-REXCVAR_DEFINE_STRING(present_effect, "bilinear", "UI/Presenter", "Guest output effect: bilinear")
-    .allowed({"bilinear"})
-    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
-#endif
+#endif  // defined(REX_HAS_FIDELITYFX_SDK)
 
 REXCVAR_DEFINE_BOOL(present_dither, false, "UI/Presenter",
                     "Enable output dithering in the final present pass")
@@ -121,31 +125,9 @@ REXCVAR_DEFINE_BOOL(present_allow_overscan_cutoff, false, "UI/Presenter",
 namespace {
 using GuestOutputPaintConfig = rex::ui::Presenter::GuestOutputPaintConfig;
 
-GuestOutputPaintConfig::Effect ParsePresentEffect(const std::string& effect_name) {
-  std::string lowered = effect_name;
-  std::transform(lowered.begin(), lowered.end(), lowered.begin(),
-                 [](unsigned char c) { return char(std::tolower(c)); });
-#if defined(REX_HAS_FIDELITYFX_SDK)
-  if (lowered == "cas") {
-    return GuestOutputPaintConfig::Effect::kCas;
-  }
-  if (lowered == "fsr") {
-    return GuestOutputPaintConfig::Effect::kFsr;
-  }
-  if (lowered == "fsr2") {
-    return GuestOutputPaintConfig::Effect::kFsr2;
-  }
-  if (lowered == "fsr3") {
-    return GuestOutputPaintConfig::Effect::kFsr3;
-  }
-#endif
-  return GuestOutputPaintConfig::Effect::kBilinear;
-}
-
 #if defined(REX_HAS_FIDELITYFX_SDK)
 bool IsTemporalFsrCompatibilityEffect(GuestOutputPaintConfig::Effect effect) {
-  return effect == GuestOutputPaintConfig::Effect::kFsr2 ||
-         effect == GuestOutputPaintConfig::Effect::kFsr3;
+  return GuestOutputPaintConfig::IsTemporalEffect(effect);
 }
 
 GuestOutputPaintConfig::FsrQualityMode ParsePresentFsrQualityMode(const std::string& mode_name) {
@@ -286,7 +268,8 @@ void LogTemporalFsrQualityModeInputLimitOnce() {
 
 GuestOutputPaintConfig BuildGuestOutputPaintConfigFromCVar() {
   GuestOutputPaintConfig config;
-  GuestOutputPaintConfig::Effect parsed_effect = ParsePresentEffect(REXCVAR_GET(present_effect));
+  GuestOutputPaintConfig::Effect parsed_effect =
+      GuestOutputPaintConfig::ParseEffect(REXCVAR_GET(present_effect));
 #if defined(REX_HAS_FIDELITYFX_SDK)
   if (IsTemporalFsrCompatibilityEffect(parsed_effect)) {
     LogTemporalFsrCompatibilityPathOnce();
@@ -309,6 +292,80 @@ GuestOutputPaintConfig BuildGuestOutputPaintConfigFromCVar() {
 
 namespace rex {
 namespace ui {
+
+Presenter::GuestOutputPaintConfig::Effect Presenter::GuestOutputPaintConfig::ParseEffect(
+    const std::string& effect_name) {
+  std::string lowered = effect_name;
+  std::transform(lowered.begin(), lowered.end(), lowered.begin(),
+                 [](unsigned char c) { return char(std::tolower(c)); });
+  if (lowered == "cas") {
+    return Effect::kCas;
+  }
+  if (lowered == "fsr") {
+    return Effect::kFsr;
+  }
+  if (lowered == "fsr2") {
+    return Effect::kFsr2;
+  }
+  if (lowered == "fsr3") {
+    return Effect::kFsr3;
+  }
+  if (lowered == "fsr4") {
+    return Effect::kFsr4;
+  }
+  if (lowered == "dlss") {
+    return Effect::kDlss;
+  }
+  if (lowered == "xess") {
+    return Effect::kXess;
+  }
+  if (lowered == "auto") {
+    return Effect::kAuto;
+  }
+  if (lowered == "off" || lowered == "none" || lowered == "disabled") {
+    return Effect::kOff;
+  }
+  return Effect::kBilinear;
+}
+
+bool Presenter::GuestOutputPaintConfig::IsTemporalEffect(Effect effect) {
+  switch (effect) {
+    case Effect::kFsr2:
+    case Effect::kFsr3:
+    case Effect::kFsr4:
+    case Effect::kDlss:
+    case Effect::kXess:
+      return true;
+    default:
+      return false;
+  }
+}
+
+const char* Presenter::GuestOutputPaintConfig::EffectName(Effect effect) {
+  switch (effect) {
+    case Effect::kBilinear:
+      return "bilinear";
+    case Effect::kCas:
+      return "cas";
+    case Effect::kFsr:
+      return "fsr";
+    case Effect::kFsr2:
+      return "fsr2";
+    case Effect::kFsr3:
+      return "fsr3";
+    case Effect::kFsr4:
+      return "fsr4";
+    case Effect::kDlss:
+      return "dlss";
+    case Effect::kXess:
+      return "xess";
+    case Effect::kAuto:
+      return "auto";
+    case Effect::kOff:
+      return "off";
+  }
+  return "bilinear";
+}
 
 void Presenter::FatalErrorHostGpuLossCallback([[maybe_unused]] bool is_responsible,
                                               [[maybe_unused]] bool statically_from_ui_thread) {
@@ -627,6 +684,16 @@ bool Presenter::RefreshGuestOutput(
     uint32_t frontbuffer_width, uint32_t frontbuffer_height, uint32_t display_aspect_ratio_x,
     uint32_t display_aspect_ratio_y,
     std::function<bool(GuestOutputRefreshContext& context)> refresher) {
+  return RefreshGuestOutput(frontbuffer_width, frontbuffer_height, display_aspect_ratio_x,
+                            display_aspect_ratio_y, std::move(refresher),
+                            GuestOutputRefreshContext::TemporalState());
+}
+
+bool Presenter::RefreshGuestOutput(
+    uint32_t frontbuffer_width, uint32_t frontbuffer_height, uint32_t display_aspect_ratio_x,
+    uint32_t display_aspect_ratio_y,
+    std::function<bool(GuestOutputRefreshContext& context)> refresher,
+    const GuestOutputRefreshContext::TemporalState& temporal) {
   GuestOutputProperties& writable_properties =
       guest_output_properties_[guest_output_mailbox_writable_];
   writable_properties.frontbuffer_width = frontbuffer_width;
@@ -634,11 +701,13 @@ bool Presenter::RefreshGuestOutput(
   writable_properties.display_aspect_ratio_x = display_aspect_ratio_x;
   writable_properties.display_aspect_ratio_y = display_aspect_ratio_y;
   writable_properties.is_8bpc = false;
+  writable_properties.temporal = temporal;
   bool is_active = writable_properties.IsActive();
   guest_output_refresh_enqueued_later_ = false;
   if (is_active) {
     if (!RefreshGuestOutputImpl(guest_output_mailbox_writable_, frontbuffer_width,
-                                frontbuffer_height, refresher, writable_properties.is_8bpc)) {
+                                frontbuffer_height, refresher, writable_properties.is_8bpc,
+                                writable_properties.temporal)) {
       // If failed to refresh, don't send the currently writable image to the
       // mailbox as it may be in an undefined state. Don't disable the guest
       // output either though because the failure may be something transient.
@@ -749,8 +818,7 @@ void Presenter::SetGuestOutputPaintConfigFromUIThread(const GuestOutputPaintConf
       new_config.GetFsrSharpnessReduction()) {
     modified = true;
     if (new_config.GetEffect() == GuestOutputPaintConfig::Effect::kFsr ||
-        new_config.GetEffect() == GuestOutputPaintConfig::Effect::kFsr2 ||
-        new_config.GetEffect() == GuestOutputPaintConfig::Effect::kFsr3) {
+        GuestOutputPaintConfig::IsTemporalEffect(new_config.GetEffect())) {
       request_repaint = true;
     }
   }
@@ -759,8 +827,7 @@ void Presenter::SetGuestOutputPaintConfigFromUIThread(const GuestOutputPaintConf
     modified = true;
     if (new_config.GetEffect() == GuestOutputPaintConfig::Effect::kCas ||
         new_config.GetEffect() == GuestOutputPaintConfig::Effect::kFsr ||
-        new_config.GetEffect() == GuestOutputPaintConfig::Effect::kFsr2 ||
-        new_config.GetEffect() == GuestOutputPaintConfig::Effect::kFsr3) {
+        GuestOutputPaintConfig::IsTemporalEffect(new_config.GetEffect())) {
       request_repaint = true;
     }
   }
@@ -772,8 +839,7 @@ void Presenter::SetGuestOutputPaintConfigFromUIThread(const GuestOutputPaintConf
 #if defined(REX_HAS_FIDELITYFX_SDK)
   if (guest_output_paint_config_.GetFsrQualityMode() != new_config.GetFsrQualityMode()) {
     modified = true;
-    if (new_config.GetEffect() == GuestOutputPaintConfig::Effect::kFsr2 ||
-        new_config.GetEffect() == GuestOutputPaintConfig::Effect::kFsr3) {
+    if (GuestOutputPaintConfig::IsTemporalEffect(new_config.GetEffect())) {
       request_repaint = true;
     }
   }
@@ -935,6 +1001,13 @@ std::unique_lock<std::mutex> Presenter::ConsumeGuestOutput(
   return std::move(consumer_lock);
 }
 
+bool Presenter::IsGuestOutputTemporalUpscalerRequested() {
+  std::lock_guard<std::mutex> config_lock(guest_output_paint_config_mutex_);
+  const GuestOutputPaintConfig::Effect effect = guest_output_paint_config_.GetEffect();
+  return effect == GuestOutputPaintConfig::Effect::kAuto ||
+         GuestOutputPaintConfig::IsTemporalEffect(effect);
+}
+
 Presenter::GuestOutputPaintFlow Presenter::GetGuestOutputPaintFlow(
     const GuestOutputProperties& properties, uint32_t host_rt_width, uint32_t host_rt_height,
     uint32_t max_rt_width, uint32_t max_rt_height, const GuestOutputPaintConfig& config) const {
@@ -959,6 +1032,11 @@ Presenter::GuestOutputPaintFlow Presenter::GetGuestOutputPaintFlow(
   }
 
   flow.properties = properties;
+
+  if (config.GetEffect() == GuestOutputPaintConfig::Effect::kOff) {
+    // Disabled by the user: only the letterbox clear rectangle remains.
+    return flow;
+  }
 
   // Multiplication-division rounding to the nearest.
   auto rescale_unsigned = [](uint32_t value, uint32_t new_scale, uint32_t old_scale) -> uint32_t {
@@ -1115,11 +1193,12 @@ Presenter::GuestOutputPaintFlow Presenter::GetGuestOutputPaintFlow(
   uint32_t output_width_clamped = std::min(output_width, max_rt_width);
   uint32_t output_height_clamped = std::min(output_height, max_rt_height);
 
+  [[maybe_unused]] bool temporal_easu_added = false;
 #if defined(REX_HAS_FIDELITYFX_SDK)
-  if (config.GetEffect() == GuestOutputPaintConfig::Effect::kCas ||
-      config.GetEffect() == GuestOutputPaintConfig::Effect::kFsr ||
-      config.GetEffect() == GuestOutputPaintConfig::Effect::kFsr2 ||
-      config.GetEffect() == GuestOutputPaintConfig::Effect::kFsr3) {
+  const GuestOutputPaintConfig::Effect effect = config.GetEffect();
+  const bool is_temporal_effect = GuestOutputPaintConfig::IsTemporalEffect(effect);
+  if (effect == GuestOutputPaintConfig::Effect::kCas ||
+      effect == GuestOutputPaintConfig::Effect::kFsr || is_temporal_effect) {
     // FidelityFX Super Resolution and Contrast Adaptive Sharpening only work
     // good for up to 2x2 upscaling due to the way they fetch texels.
     // CAS is primarily a sharpening filter, not an upscaling one (its upscaling
@@ -1141,74 +1220,75 @@ Presenter::GuestOutputPaintFlow Presenter::GetGuestOutputPaintFlow(
       ffx_last_size.first = properties.frontbuffer_width;
       ffx_last_size.second = properties.frontbuffer_height;
     }
-    bool is_temporal_effect = config.GetEffect() == GuestOutputPaintConfig::Effect::kFsr2 ||
-                              config.GetEffect() == GuestOutputPaintConfig::Effect::kFsr3;
-    bool temporal_quality_mode_forced =
-        is_temporal_effect &&
-        config.GetFsrQualityMode() != GuestOutputPaintConfig::FsrQualityMode::kAuto;
-    if ((config.GetEffect() == GuestOutputPaintConfig::Effect::kFsr || is_temporal_effect) &&
-        ((ffx_last_size.first < output_width_clamped ||
-          ffx_last_size.second < output_height_clamped) ||
-         temporal_quality_mode_forced)) {
+    if (is_temporal_effect) {
+      // Temporal providers own both the upscale and the sharpening. A single
+      // dispatch replaces the whole spatial EASU/RCAS chain; in particular no
+      // trailing kFsrRcas is appended, otherwise the image would be sharpened
+      // twice (once by the provider, once by RCAS).
+      const bool is_fsr_temporal = effect == GuestOutputPaintConfig::Effect::kFsr2 ||
+                                   effect == GuestOutputPaintConfig::Effect::kFsr3 ||
+                                   effect == GuestOutputPaintConfig::Effect::kFsr4;
+      uint32_t temporal_input_width = ffx_last_size.first;
+      uint32_t temporal_input_height = ffx_last_size.second;
+      uint32_t quality_mode_render_width = 0;
+      uint32_t quality_mode_render_height = 0;
+      if (is_fsr_temporal &&
+          config.GetFsrQualityMode() != GuestOutputPaintConfig::FsrQualityMode::kAuto &&
+          QueryTemporalFsrRenderResolutionFromQualityMode(
+              output_width_clamped, output_height_clamped, config.GetFsrQualityMode(),
+              quality_mode_render_width, quality_mode_render_height)) {
+        quality_mode_render_width =
+            std::max(uint32_t(1), std::min(quality_mode_render_width, output_width_clamped));
+        quality_mode_render_height =
+            std::max(uint32_t(1), std::min(quality_mode_render_height, output_height_clamped));
+        if (quality_mode_render_width < temporal_input_width ||
+            quality_mode_render_height < temporal_input_height) {
+          temporal_input_width = quality_mode_render_width;
+          temporal_input_height = quality_mode_render_height;
+          if (temporal_input_width != ffx_last_size.first ||
+              temporal_input_height != ffx_last_size.second) {
+            assert_true(flow.effect_count < flow.effects.size());
+            flow.effect_output_sizes[flow.effect_count] =
+                std::make_pair(temporal_input_width, temporal_input_height);
+            // Pre-temporal quality mode may request a lower render resolution.
+            // Use CAS resample since bilinear is not allowed in intermediate
+            // passes.
+            flow.effects[flow.effect_count++] = GuestOutputPaintEffect::kCasResample;
+            ffx_last_size.first = temporal_input_width;
+            ffx_last_size.second = temporal_input_height;
+          }
+        } else if (quality_mode_render_width > temporal_input_width ||
+                   quality_mode_render_height > temporal_input_height) {
+          LogTemporalFsrQualityModeInputLimitOnce();
+        }
+      }
+
+      // A single temporal upscaler dispatch can target the final clamped size
+      // directly, unlike the spatial multi-pass chain.
+      ffx_last_size.first = output_width_clamped;
+      ffx_last_size.second = output_height_clamped;
+      assert_true(flow.effect_count < flow.effects.size());
+      flow.effect_output_sizes[flow.effect_count] = ffx_last_size;
+      flow.effects[flow.effect_count++] = GuestOutputPaintEffect::kFsrEasu;
+      temporal_easu_added = true;
+    } else if (effect == GuestOutputPaintConfig::Effect::kFsr &&
+               (ffx_last_size.first < output_width_clamped ||
+                ffx_last_size.second < output_height_clamped)) {
       // AMD FidelityFX Super Resolution - upsample along at least one axis.
       // Using the output size clamped to the maximum render target size here as
       // EASU will always write to intermediate images, and RCAS supports only
       // 1:1.
-      if (is_temporal_effect) {
-        uint32_t temporal_input_width = ffx_last_size.first;
-        uint32_t temporal_input_height = ffx_last_size.second;
-        uint32_t quality_mode_render_width = 0;
-        uint32_t quality_mode_render_height = 0;
-        if (QueryTemporalFsrRenderResolutionFromQualityMode(
-                output_width_clamped, output_height_clamped, config.GetFsrQualityMode(),
-                quality_mode_render_width, quality_mode_render_height)) {
-          quality_mode_render_width =
-              std::max(uint32_t(1), std::min(quality_mode_render_width, output_width_clamped));
-          quality_mode_render_height =
-              std::max(uint32_t(1), std::min(quality_mode_render_height, output_height_clamped));
-          if (quality_mode_render_width < temporal_input_width ||
-              quality_mode_render_height < temporal_input_height) {
-            temporal_input_width = quality_mode_render_width;
-            temporal_input_height = quality_mode_render_height;
-            if (temporal_input_width != ffx_last_size.first ||
-                temporal_input_height != ffx_last_size.second) {
-              assert_true(flow.effect_count < flow.effects.size());
-              flow.effect_output_sizes[flow.effect_count] =
-                  std::make_pair(temporal_input_width, temporal_input_height);
-              // Pre-temporal quality mode may request a lower render
-              // resolution. Use CAS resample since bilinear is not allowed in
-              // intermediate passes.
-              flow.effects[flow.effect_count++] = GuestOutputPaintEffect::kCasResample;
-              ffx_last_size.first = temporal_input_width;
-              ffx_last_size.second = temporal_input_height;
-            }
-          } else if (quality_mode_render_width > temporal_input_width ||
-                     quality_mode_render_height > temporal_input_height) {
-            LogTemporalFsrQualityModeInputLimitOnce();
-          }
-        }
-
-        // A single temporal upscaler dispatch can target the final clamped
-        // size directly, unlike the spatial multi-pass chain.
-        ffx_last_size.first = output_width_clamped;
-        ffx_last_size.second = output_height_clamped;
+      uint32_t easu_max_passes = config.GetFsrMaxUpsamplingPasses();
+      uint32_t easu_pass_count = 0;
+      while (easu_pass_count < easu_max_passes &&
+             (ffx_last_size.first < output_width_clamped ||
+              ffx_last_size.second < output_height_clamped)) {
+        ffx_last_size.first = std::min(ffx_last_size.first * uint32_t(2), output_width_clamped);
+        ffx_last_size.second = std::min(ffx_last_size.second * uint32_t(2), output_height_clamped);
         assert_true(flow.effect_count < flow.effects.size());
         flow.effect_output_sizes[flow.effect_count] = ffx_last_size;
         flow.effects[flow.effect_count++] = GuestOutputPaintEffect::kFsrEasu;
-      } else {
-        uint32_t easu_max_passes = config.GetFsrMaxUpsamplingPasses();
-        uint32_t easu_pass_count = 0;
-        while (easu_pass_count < easu_max_passes &&
-               (ffx_last_size.first < output_width_clamped ||
-                ffx_last_size.second < output_height_clamped)) {
-          ffx_last_size.first = std::min(ffx_last_size.first * uint32_t(2), output_width_clamped);
-          ffx_last_size.second =
-              std::min(ffx_last_size.second * uint32_t(2), output_height_clamped);
-          assert_true(flow.effect_count < flow.effects.size());
-          flow.effect_output_sizes[flow.effect_count] = ffx_last_size;
-          flow.effects[flow.effect_count++] = GuestOutputPaintEffect::kFsrEasu;
-          ++easu_pass_count;
-        }
+        ++easu_pass_count;
       }
       assert_true(flow.effect_count < flow.effects.size());
       flow.effect_output_sizes[flow.effect_count] = ffx_last_size;
@@ -1256,6 +1336,23 @@ Presenter::GuestOutputPaintFlow Presenter::GetGuestOutputPaintFlow(
     flow.effect_output_sizes[flow.effect_count] = std::make_pair(output_width, output_height);
     flow.effects[flow.effect_count++] = GuestOutputPaintEffect::kBilinear;
   }
+
+#if defined(REX_HAS_FIDELITYFX_SDK)
+  if (temporal_easu_added &&
+      flow.effects[flow.effect_count - 1] == GuestOutputPaintEffect::kFsrEasu) {
+    // The temporal provider renders into an intermediate image (it cannot
+    // target the swapchain directly), so finish with a plain bilinear
+    // copy/scale. RCAS is intentionally not added here: the provider already
+    // sharpened the image, and appending it would sharpen it twice.
+    std::pair<uint32_t, uint32_t>& temporal_size =
+        flow.effect_output_sizes[flow.effect_count - 1];
+    temporal_size.first = std::min(temporal_size.first, max_rt_width);
+    temporal_size.second = std::min(temporal_size.second, max_rt_height);
+    assert_true(flow.effect_count < flow.effects.size());
+    flow.effect_output_sizes[flow.effect_count] = std::make_pair(output_width, output_height);
+    flow.effects[flow.effect_count++] = GuestOutputPaintEffect::kBilinear;
+  }
+#endif  // defined(REX_HAS_FIDELITYFX_SDK)
 
   assert_not_zero(flow.effect_count);
 

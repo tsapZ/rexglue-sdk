@@ -23,6 +23,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -191,6 +192,36 @@ class Presenter {
 
   class GuestOutputRefreshContext {
    public:
+    // Renderer-agnostic description of the temporal inputs available for an
+    // upscaler (FSR 3/4, DLSS, XeSS). Backends fill in the image handles in
+    // their own refresh context; this structure only carries the scalars and
+    // validity flags so it can live in a Vulkan-free public header.
+    struct TemporalState {
+      // Whether the backend has written the depth / motion / reactive images
+      // for this frame. Providers substitute neutral inputs when false.
+      bool depth_valid = false;
+      bool motion_valid = false;
+      bool reactive_valid = false;
+      // Depth convention and scale.
+      bool inverted_depth = false;
+      bool depth_is_linear = false;
+      // Motion vectors in UV space when 0; in render pixels otherwise.
+      float motion_scale_x = 0.0f;
+      float motion_scale_y = 0.0f;
+      // Subpixel camera jitter applied to the scene this frame, in render pixels.
+      float jitter_x = 0.0f;
+      float jitter_y = 0.0f;
+      // Whether the upscaler must discard its history (first frame, resize,
+      // discontinuous camera move).
+      bool reset = true;
+      float frame_time_delta_ms = 16.666f;
+      float pre_exposure = 1.0f;
+      float camera_near = 0.1f;
+      float camera_far = 1000.0f;
+      float camera_fov_y = 1.0472f;
+      float view_space_to_meters = 1.0f;
+    };
+
     GuestOutputRefreshContext(const GuestOutputRefreshContext& context) = delete;
     GuestOutputRefreshContext& operator=(const GuestOutputRefreshContext& context) = delete;
     virtual ~GuestOutputRefreshContext() = default;
@@ -200,34 +231,60 @@ class Presenter {
     // storage precision). If never called, assuming it's false.
     void SetIs8bpc(bool is_8bpc) { is_8bpc_out_ref_ = is_8bpc; }
 
+    // The refresher may describe the temporal inputs it wrote for the upscaler.
+    void SetTemporalState(const TemporalState& temporal_state) {
+      temporal_state_ = temporal_state;
+    }
+    const TemporalState& temporal_state() const { return temporal_state_; }
+
    protected:
     GuestOutputRefreshContext(bool& is_8bpc_out_ref) : is_8bpc_out_ref_(is_8bpc_out_ref) {
+      is_8bpc_out_ref = false;
+    }
+    GuestOutputRefreshContext(bool& is_8bpc_out_ref, const TemporalState& temporal_state)
+        : is_8bpc_out_ref_(is_8bpc_out_ref), temporal_state_(temporal_state) {
       is_8bpc_out_ref = false;
     }
 
    private:
     bool& is_8bpc_out_ref_;
+    TemporalState temporal_state_;
   };
 
   class GuestOutputPaintConfig {
    public:
+    // The temporal effects are intentionally not gated by the FidelityFX SDK
+    // define: the provider seam ships in every build, and the spatial shader
+    // fallback simply runs when no provider is available. This also keeps the
+    // set of accepted present_effect values identical across builds.
     enum class Effect {
       kBilinear,
-#if defined(REX_HAS_FIDELITYFX_SDK)
       kCas,
-      // AMD FidelityFX Super Resolution upsampling, Contrast Adaptive
+      // AMD FidelityFX Super Resolution spatial upsampling, Contrast Adaptive
       // Sharpening otherwise.
       kFsr,
-      // FidelityFX FSR2 selection. Uses the runtime temporal upscaler path
-      // where available; currently still experimental due to limited temporal
-      // inputs in the presenter path.
       kFsr2,
-      // FidelityFX FSR3 selection. Uses the runtime temporal upscaler path
-      // where available; currently still experimental due to limited temporal
-      // inputs in the presenter path.
       kFsr3,
-#endif
+      // Runtime FSR 4 provider (FidelityFX Upscaling 4.x).
+      kFsr4,
+      // Runtime NVIDIA DLSS NGX provider.
+      kDlss,
+      // Runtime Intel XeSS provider (a clean hook for C2).
+      kXess,
+      // Pick the best available temporal provider, then spatial FSR, then
+      // bilinear.
+      kAuto,
+      // Do not display the guest output at all.
+      kOff,
     };
+
+    // Parses a present_effect value (case-insensitive). Unknown values keep the
+    // conservative bilinear behavior.
+    static Effect ParseEffect(const std::string& effect_name);
+    // Whether the effect is expected to go through the temporal provider seam.
+    static bool IsTemporalEffect(Effect effect);
+    // A stable, lowercase name for logging.
+    static const char* EffectName(Effect effect);
 
 #if defined(REX_HAS_FIDELITYFX_SDK)
     enum class FsrQualityMode {
@@ -356,9 +413,19 @@ class Presenter {
   // returned true. The callback must submit all updating work to the host GPU
   // before successfully returning, and also signal all the GPU synchronization
   // primitives required by the GuestOutputRefreshContext implementation.
-  bool RefreshGuestOutput(uint32_t frontbuffer_width, uint32_t frontbuffer_height,
-                          uint32_t display_aspect_ratio_x, uint32_t display_aspect_ratio_y,
-                          std::function<bool(GuestOutputRefreshContext& context)> refresher);
+  bool RefreshGuestOutput(
+      uint32_t frontbuffer_width, uint32_t frontbuffer_height, uint32_t display_aspect_ratio_x,
+      uint32_t display_aspect_ratio_y,
+      std::function<bool(GuestOutputRefreshContext& context)> refresher);
+  // Overload taking the temporal inputs described by the refresher for the
+  // upscaler. Split from the overload above because a default argument for
+  // TemporalState cannot be used here: its default member initializers are not
+  // available while Presenter is still incomplete.
+  bool RefreshGuestOutput(
+      uint32_t frontbuffer_width, uint32_t frontbuffer_height, uint32_t display_aspect_ratio_x,
+      uint32_t display_aspect_ratio_y,
+      std::function<bool(GuestOutputRefreshContext& context)> refresher,
+      const GuestOutputRefreshContext::TemporalState& temporal);
   // The implementation must be callable from any thread, including from
   // multiple at the same time, and it should acquire the latest guest output
   // image via ConsumeGuestOutput.
@@ -408,6 +475,8 @@ class Presenter {
     uint32_t display_aspect_ratio_x;
     uint32_t display_aspect_ratio_y;
     bool is_8bpc;
+    // Temporal inputs written by the refresher for the upscaler.
+    GuestOutputRefreshContext::TemporalState temporal;
 
     GuestOutputProperties() { SetToInactive(); }
 
@@ -422,6 +491,7 @@ class Presenter {
       display_aspect_ratio_x = 0;
       display_aspect_ratio_y = 0;
       is_8bpc = false;
+      temporal = GuestOutputRefreshContext::TemporalState();
     }
   };
 
@@ -680,13 +750,18 @@ class Presenter {
                                                uint32_t host_rt_width, uint32_t host_rt_height,
                                                uint32_t max_rt_width, uint32_t max_rt_height,
                                                const GuestOutputPaintConfig& config) const;
+  // Whether the current paint configuration may need the temporal attachments
+  // (depth, motion vectors, reactive mask) on the guest output images. kAuto is
+  // treated as potentially temporal so the images exist if a provider is found.
+  bool IsGuestOutputTemporalUpscalerRequested();
   // is_8bpc_out_ref is where to write whether the source actually has no more
   // than 8 bits of precision per channel (though the image provided by the
   // refresher may still have a higher storage precision) - if not written, it
   // will be assumed to be false.
   virtual bool RefreshGuestOutputImpl(
       uint32_t mailbox_index, uint32_t frontbuffer_width, uint32_t frontbuffer_height,
-      std::function<bool(GuestOutputRefreshContext& context)> refresher, bool& is_8bpc_out_ref) = 0;
+      std::function<bool(GuestOutputRefreshContext& context)> refresher, bool& is_8bpc_out_ref,
+      GuestOutputRefreshContext::TemporalState& temporal) = 0;
   // Set by RefreshGuestOutputImpl (reset before it): the refreshed image's commands reach the
   // queue only later (the D3D12 command processor's submit thread), so painting it would wait for
   // them. Then the UI thread paints it even where the guest output thread would paint at once.
@@ -938,10 +1013,14 @@ class Presenter {
   // repaint request anyway.
   std::atomic<bool> ui_thread_paint_requested_{false};
 
+ protected:
+  // Backends may need to inspect the configured effect, or rewrite it to the
+  // effect that will actually run, while resolving a temporal provider.
   std::mutex guest_output_paint_config_mutex_;
   // UI thread: writable, guest output thread: read-only.
   GuestOutputPaintConfig guest_output_paint_config_;
 
+ private:
   // Single-producer-multiple-consumers (lock-free SPSC + consumer lock) mailbox
   // for presenting of the most up-to-date guest output image without long
   // interlocking between guest output refreshing and painting.
