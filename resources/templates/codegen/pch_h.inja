@@ -310,26 +310,13 @@ inline void ppc_trap(PPCContext& ctx, u8* base, u16 trap_type) {
 // Interrupt Locks
 //=============================================================================
 
-inline std::atomic<i32>& ppc_global_lock_count_() {
-  static std::atomic<i32> count{0};
-  return count;
-}
-
-#define REX_CHECK_GLOBAL_LOCK()                                        \
-  ([&]() -> u64 {                                                      \
-    auto lock_ = rex::thread::global_critical_region::AcquireDirect(); \
-    return ppc_global_lock_count_().load() ? 0 : 0x8000;               \
-  }())
-
-#define REX_ENTER_GLOBAL_LOCK()                          \
-  do {                                                   \
-    rex::thread::global_critical_region::mutex().lock(); \
-    ppc_global_lock_count_().fetch_add(1);               \
-  } while (0)
-
-#define REX_LEAVE_GLOBAL_LOCK()                                                           \
-  do {                                                                                    \
-    auto old_count_ = ppc_global_lock_count_().fetch_sub(1);                              \
-    assert(old_count_ >= 1 && "LeaveGlobalLock called without matching EnterGlobalLock"); \
-    rex::thread::global_critical_region::mutex().unlock();                                \
-  } while (0)
+// The guest's "interrupts off" (mtmsrd r13 ... mtmsrd rX) holds for its own hardware thread only, as on the
+// console: never a lock across threads. Before, every mfmsr and every mtmsrd r13 took the process-wide
+// global_critical_region, so each atomic op of the CRT (mfmsr; mtmsrd r13,1; lwarx; ...; stwcx.; mtmsrd rX,1)
+// was two round trips on one mutex that the runtime holds too (object table, MMIO, GPU interrupt dispatch):
+// Imaginators' main thread waited on it in 12 % of its busy samples in the hub (2026-12-01). Upstream did the same
+// in a07615e0. ctx.msr starts with 0x8000 set (interrupts on, PPCContext); build_mtmsrd writes it from the
+// register before these run.
+#define REX_CHECK_GLOBAL_LOCK() (static_cast<u64>(ctx.msr))
+#define REX_ENTER_GLOBAL_LOCK() (ctx.msr &= ~static_cast<uint32_t>(0x8000))
+#define REX_LEAVE_GLOBAL_LOCK() ((void)0)
