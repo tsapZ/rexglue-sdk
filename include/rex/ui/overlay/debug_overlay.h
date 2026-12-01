@@ -12,8 +12,11 @@
 #pragma once
 #include <rex/ui/imgui_dialog.h>
 #include <array>
+#include <chrono>
 #include <cstdint>
+#include <deque>
 #include <functional>
+#include <utility>
 
 namespace rex::ui {
 
@@ -37,6 +40,8 @@ class DebugOverlayDialog : public ImGuiDialog {
 
  private:
   FrameStatsProvider stats_provider_;
+  // The FPS-only box's last five seconds of readings (debug_overlay_compact_stats): when, and the frame rate then.
+  std::deque<std::pair<std::chrono::steady_clock::time_point, float>> fps_window_;
 #ifdef REXGLUE_ENABLE_PERF_COUNTERS
   static constexpr size_t kFrameHistorySize = 120;
   std::array<float, kFrameHistorySize> frame_time_history_{};

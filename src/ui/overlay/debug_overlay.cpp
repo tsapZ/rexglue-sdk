@@ -13,6 +13,7 @@
 #include <rex/cvar.h>
 #include <rex/version.h>
 #include <imgui.h>
+#include <algorithm>
 #ifdef REXGLUE_ENABLE_PERF_COUNTERS
 #include <rex/perf/counter.h>
 #include <cinttypes>
@@ -22,6 +23,8 @@ REXCVAR_DEFINE_BOOL(debug_overlay_build_stamp, true, "UI",
                     "The debug overlay draws the build stamp at the bottom of the screen");
 REXCVAR_DEFINE_BOOL(debug_overlay_compact, false, "UI",
                     "The debug overlay shows only the guest frame rate, in a small frameless box");
+REXCVAR_DEFINE_BOOL(debug_overlay_compact_stats, false, "UI",
+                    "The FPS-only box also shows the lowest, average and highest frame rate of the last five seconds");
 
 namespace rex::ui {
 
@@ -41,7 +44,24 @@ void DebugOverlayDialog::OnDraw(ImGuiIO& io) {
       const FrameStats stats = stats_provider_ ? stats_provider_() : FrameStats{};
       if (stats.frame_count > 0) {
         ImGui::Text("%.0f FPS", stats.fps);
+        if (REXCVAR_GET(debug_overlay_compact_stats)) {
+          // One reading per drawn frame, the last five seconds: what a speedrunner's FPS counter shows (CoL #175).
+          const auto now = std::chrono::steady_clock::now();
+          fps_window_.emplace_back(now, static_cast<float>(stats.fps));
+          while (!fps_window_.empty() && now - fps_window_.front().first > std::chrono::seconds(5)) {
+            fps_window_.pop_front();
+          }
+          float lo = fps_window_.front().second, hi = lo;
+          double sum = 0.0;
+          for (const auto& [when, fps] : fps_window_) {
+            lo = std::min(lo, fps);
+            hi = std::max(hi, fps);
+            sum += fps;
+          }
+          ImGui::Text("min %.0f  avg %.0f  max %.0f", lo, sum / fps_window_.size(), hi);
+        }
       } else {
+        fps_window_.clear();
         ImGui::TextUnformatted("- FPS");
       }
     }
