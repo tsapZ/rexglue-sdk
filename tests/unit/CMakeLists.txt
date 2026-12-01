@@ -24,14 +24,16 @@ add_executable(unit_tests
     input/input_assignment_test.cpp
     graphics/shader_constant_overrides_test.cpp
     graphics/edram_layout_test.cpp
+    graphics/native_helpers_test.cpp
     codegen/codegen_writer_test.cpp
     codegen/output_partition_test.cpp
     codegen/output_stamp_test.cpp
     codegen/gapfill_split_test.cpp
 )
 
-# The native renderer's helpers are tested without the GPU plugin, but they use the Vulkan headers,
-# which exist only with REXGLUE_USE_VULKAN (off by default on Windows).
+# The native renderer's Vulkan format/swizzle/sampler helpers need the Vulkan headers, which exist
+# only with REXGLUE_USE_VULKAN (off by default on Windows). The Vulkan-free helpers are tested
+# unconditionally in graphics/native_helpers_test.cpp.
 if(REXGLUE_USE_VULKAN)
     target_sources(unit_tests PRIVATE
         graphics/native_draw_test.cpp

@@ -6,7 +6,7 @@
 
 #include <rex/graphics/pipeline/texture/util.h>
 
-#include "draw_input.h"
+#include "host_helpers.h"
 
 namespace rex::graphics::native {
 
