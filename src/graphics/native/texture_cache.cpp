@@ -793,13 +793,17 @@ void NativeTextureCache::RemoveTextureFromBuckets(const GuestTextureKey& key,
 }
 
 void NativeTextureCache::SelectTextureEvictions() {
+  // A queued victim used again since the scan is no longer among the least recently used, even
+  // once that use has retired; when every queued victim was used, the map is scanned again.
   std::erase_if(texture_evictions_, [this](const GuestTextureKey& victim) {
     const auto it = cached_textures_.find(victim);
-    return it == cached_textures_.end() || it->second.last_use_submission > clock_.retired;
+    return it == cached_textures_.end() ||
+           it->second.last_use_submission > texture_evictions_retired_;
   });
   if (!texture_evictions_.empty()) {
     return;
   }
+  texture_evictions_retired_ = clock_.retired;
   std::vector<GuestTextureKey> victims;
   SelectRetiredEvictions(cached_textures_, clock_.retired + 1,
                          [](const GuestTextureKey&, const CachedTextureEntry&) { return true; },
@@ -814,7 +818,8 @@ void NativeTextureCache::EvictTextures(size_t count) {
     const GuestTextureKey victim = texture_evictions_.back();
     texture_evictions_.pop_back();
     const auto it = cached_textures_.find(victim);
-    if (it == cached_textures_.end() || it->second.last_use_submission > clock_.retired) {
+    if (it == cached_textures_.end() ||
+        it->second.last_use_submission > texture_evictions_retired_) {
       continue;
     }
     victims.push_back(victim);

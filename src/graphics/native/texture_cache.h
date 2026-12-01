@@ -234,6 +234,8 @@ class NativeTextureCache {
   // Entries a scan selected to evict, least recently used last. Entries are rechecked when
   // evicted, since a selected entry may have been used or dropped in the meantime.
   std::vector<GuestTextureKey> texture_evictions_;
+  // clock_.retired when texture_evictions_ was filled: its victims were last used at or before it.
+  uint64_t texture_evictions_retired_ = 0;
   std::optional<uint32_t> presented_resolve_address_;
   std::unordered_map<DrawSampler, CachedSampler, DrawSamplerHash> samplers_;
   std::unordered_map<GuestTextureKey, CachedTextureEntry, GuestTextureKeyHash> cached_textures_;
