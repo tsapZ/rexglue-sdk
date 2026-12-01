@@ -22,6 +22,7 @@ REXCVAR_DEFINE_BOOL(writable_executable_memory, true, "Memory",
 #endif
 
 #include <algorithm>
+#include <utility>
 
 namespace rex {
 namespace memory {
@@ -55,121 +56,90 @@ void copy_128_aligned(void* dest, const void* src, size_t count) {
 #else
 #define REX_WORKAROUND_CONSTANT_RETURN_IF(x)
 #endif
-void copy_and_swap_16_aligned(void* dest_ptr, const void* src_ptr, size_t count) {
-  assert_zero(reinterpret_cast<uintptr_t>(dest_ptr) & 0xF);
-  assert_zero(reinterpret_cast<uintptr_t>(src_ptr) & 0xF);
 
-  auto dest = reinterpret_cast<uint16_t*>(dest_ptr);
-  auto src = reinterpret_cast<const uint16_t*>(src_ptr);
-  __m128i shufmask = _mm_set_epi8(0x0E, 0x0F, 0x0C, 0x0D, 0x0A, 0x0B, 0x08, 0x09, 0x06, 0x07, 0x04,
-                                  0x05, 0x02, 0x03, 0x00, 0x01);
+namespace {
+
+// _mm_set_epi8 takes the bytes from the highest to the lowest. Byte-swaps each element in
+// place: argument I is register byte 15 - I, which is byte (sizeof(T) - 1) - (15 - I) % sizeof(T)
+// of element (15 - I) / sizeof(T).
+template <size_t kSize, size_t... I>
+__m128i CopyAndSwapShufmask(std::index_sequence<I...>) {
+  return _mm_set_epi8(char((15 - I) / kSize * kSize + (kSize - 1) - (15 - I) % kSize)...);
+}
+
+// 16-byte registers swapped two at a time, then one register, then the scalar tail.
+template <typename T, bool kAligned>
+void copy_and_swap_ssse3(void* dest_ptr, const void* src_ptr, size_t count) {
+  if constexpr (kAligned) {
+    assert_zero(reinterpret_cast<uintptr_t>(dest_ptr) & 0xF);
+    assert_zero(reinterpret_cast<uintptr_t>(src_ptr) & 0xF);
+  }
+
+  auto dest = reinterpret_cast<T*>(dest_ptr);
+  auto src = reinterpret_cast<const T*>(src_ptr);
+  // Elements per 16-byte register: 8, 4 and 2 for 16-, 32- and 64-bit elements.
+  constexpr size_t kElems = 16 / sizeof(T);
+  const __m128i shufmask = CopyAndSwapShufmask<sizeof(T)>(std::make_index_sequence<16>());
+
+  auto load = [](const T* p) {
+    if constexpr (kAligned) {
+      return _mm_load_si128(reinterpret_cast<const __m128i*>(p));
+    } else {
+      return _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
+    }
+  };
+  auto store = [](T* p, __m128i v) {
+    if constexpr (kAligned) {
+      _mm_store_si128(reinterpret_cast<__m128i*>(p), v);
+    } else {
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(p), v);
+    }
+  };
 
   size_t i = 0;
-  for (i = 0; i + 8 <= count; i += 8) {
-    __m128i input = _mm_load_si128(reinterpret_cast<const __m128i*>(&src[i]));
-    __m128i output = _mm_shuffle_epi8(input, shufmask);
-    _mm_store_si128(reinterpret_cast<__m128i*>(&dest[i]), output);
+  for (; i + 2 * kElems <= count; i += 2 * kElems) {
+    __m128i in0 = load(&src[i]);
+    __m128i in1 = load(&src[i + kElems]);
+    store(&dest[i], _mm_shuffle_epi8(in0, shufmask));
+    store(&dest[i + kElems], _mm_shuffle_epi8(in1, shufmask));
   }
-  REX_WORKAROUND_CONSTANT_RETURN_IF(count % 8 == 0);
-  for (; i < count; ++i) {  // handle residual elements
-    dest[i] = byte_swap(src[i]);
+  if (i + kElems <= count) {
+    store(&dest[i], _mm_shuffle_epi8(load(&src[i]), shufmask));
+    i += kElems;
   }
-}
-
-void copy_and_swap_16_unaligned(void* dest_ptr, const void* src_ptr, size_t count) {
-  auto dest = reinterpret_cast<uint16_t*>(dest_ptr);
-  auto src = reinterpret_cast<const uint16_t*>(src_ptr);
-  __m128i shufmask = _mm_set_epi8(0x0E, 0x0F, 0x0C, 0x0D, 0x0A, 0x0B, 0x08, 0x09, 0x06, 0x07, 0x04,
-                                  0x05, 0x02, 0x03, 0x00, 0x01);
-
-  size_t i;
-  for (i = 0; i + 8 <= count; i += 8) {
-    __m128i input = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&src[i]));
-    __m128i output = _mm_shuffle_epi8(input, shufmask);
-    _mm_storeu_si128(reinterpret_cast<__m128i*>(&dest[i]), output);
-  }
-  REX_WORKAROUND_CONSTANT_RETURN_IF(count % 8 == 0);
-  for (; i < count; ++i) {  // handle residual elements
-    dest[i] = byte_swap(src[i]);
+  REX_WORKAROUND_CONSTANT_RETURN_IF(count % kElems == 0);
+  // Residual elements, through memcpy: the unaligned variants may get any address.
+  for (; i < count; ++i) {
+    memory::store_and_swap<T>(
+        reinterpret_cast<uint8_t*>(dest_ptr) + i * sizeof(T),
+        memory::load<T>(reinterpret_cast<const uint8_t*>(src_ptr) + i * sizeof(T)));
   }
 }
 
-void copy_and_swap_32_aligned(void* dest_ptr, const void* src_ptr, size_t count) {
-  assert_zero(reinterpret_cast<uintptr_t>(dest_ptr) & 0xF);
-  assert_zero(reinterpret_cast<uintptr_t>(src_ptr) & 0xF);
+}  // namespace
 
-  auto dest = reinterpret_cast<uint32_t*>(dest_ptr);
-  auto src = reinterpret_cast<const uint32_t*>(src_ptr);
-  __m128i shufmask = _mm_set_epi8(0x0C, 0x0D, 0x0E, 0x0F, 0x08, 0x09, 0x0A, 0x0B, 0x04, 0x05, 0x06,
-                                  0x07, 0x00, 0x01, 0x02, 0x03);
-
-  size_t i;
-  for (i = 0; i + 4 <= count; i += 4) {
-    __m128i input = _mm_load_si128(reinterpret_cast<const __m128i*>(&src[i]));
-    __m128i output = _mm_shuffle_epi8(input, shufmask);
-    _mm_store_si128(reinterpret_cast<__m128i*>(&dest[i]), output);
-  }
-  REX_WORKAROUND_CONSTANT_RETURN_IF(count % 4 == 0);
-  for (; i < count; ++i) {  // handle residual elements
-    dest[i] = byte_swap(src[i]);
-  }
+void copy_and_swap_16_aligned(void* dest, const void* src, size_t count) {
+  copy_and_swap_ssse3<uint16_t, true>(dest, src, count);
 }
 
-void copy_and_swap_32_unaligned(void* dest_ptr, const void* src_ptr, size_t count) {
-  auto dest = reinterpret_cast<uint32_t*>(dest_ptr);
-  auto src = reinterpret_cast<const uint32_t*>(src_ptr);
-  __m128i shufmask = _mm_set_epi8(0x0C, 0x0D, 0x0E, 0x0F, 0x08, 0x09, 0x0A, 0x0B, 0x04, 0x05, 0x06,
-                                  0x07, 0x00, 0x01, 0x02, 0x03);
-
-  size_t i;
-  for (i = 0; i + 4 <= count; i += 4) {
-    __m128i input = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&src[i]));
-    __m128i output = _mm_shuffle_epi8(input, shufmask);
-    _mm_storeu_si128(reinterpret_cast<__m128i*>(&dest[i]), output);
-  }
-  REX_WORKAROUND_CONSTANT_RETURN_IF(count % 4 == 0);
-  for (; i < count; ++i) {  // handle residual elements
-    dest[i] = byte_swap(src[i]);
-  }
+void copy_and_swap_16_unaligned(void* dest, const void* src, size_t count) {
+  copy_and_swap_ssse3<uint16_t, false>(dest, src, count);
 }
 
-void copy_and_swap_64_aligned(void* dest_ptr, const void* src_ptr, size_t count) {
-  assert_zero(reinterpret_cast<uintptr_t>(dest_ptr) & 0xF);
-  assert_zero(reinterpret_cast<uintptr_t>(src_ptr) & 0xF);
-
-  auto dest = reinterpret_cast<uint64_t*>(dest_ptr);
-  auto src = reinterpret_cast<const uint64_t*>(src_ptr);
-  __m128i shufmask = _mm_set_epi8(0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x00, 0x01, 0x02,
-                                  0x03, 0x04, 0x05, 0x06, 0x07);
-
-  size_t i;
-  for (i = 0; i + 2 <= count; i += 2) {
-    __m128i input = _mm_load_si128(reinterpret_cast<const __m128i*>(&src[i]));
-    __m128i output = _mm_shuffle_epi8(input, shufmask);
-    _mm_store_si128(reinterpret_cast<__m128i*>(&dest[i]), output);
-  }
-  REX_WORKAROUND_CONSTANT_RETURN_IF(count % 2 == 0);
-  for (; i < count; ++i) {  // handle residual elements
-    dest[i] = byte_swap(src[i]);
-  }
+void copy_and_swap_32_aligned(void* dest, const void* src, size_t count) {
+  copy_and_swap_ssse3<uint32_t, true>(dest, src, count);
 }
 
-void copy_and_swap_64_unaligned(void* dest_ptr, const void* src_ptr, size_t count) {
-  auto dest = reinterpret_cast<uint64_t*>(dest_ptr);
-  auto src = reinterpret_cast<const uint64_t*>(src_ptr);
-  __m128i shufmask = _mm_set_epi8(0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x00, 0x01, 0x02,
-                                  0x03, 0x04, 0x05, 0x06, 0x07);
+void copy_and_swap_32_unaligned(void* dest, const void* src, size_t count) {
+  copy_and_swap_ssse3<uint32_t, false>(dest, src, count);
+}
 
-  size_t i;
-  for (i = 0; i + 2 <= count; i += 2) {
-    __m128i input = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&src[i]));
-    __m128i output = _mm_shuffle_epi8(input, shufmask);
-    _mm_storeu_si128(reinterpret_cast<__m128i*>(&dest[i]), output);
-  }
-  REX_WORKAROUND_CONSTANT_RETURN_IF(count % 2 == 0);
-  for (; i < count; ++i) {  // handle residual elements
-    dest[i] = byte_swap(src[i]);
-  }
+void copy_and_swap_64_aligned(void* dest, const void* src, size_t count) {
+  copy_and_swap_ssse3<uint64_t, true>(dest, src, count);
+}
+
+void copy_and_swap_64_unaligned(void* dest, const void* src, size_t count) {
+  copy_and_swap_ssse3<uint64_t, false>(dest, src, count);
 }
 
 void copy_and_swap_16_in_32_aligned(void* dest_ptr, const void* src_ptr, size_t count) {
@@ -197,108 +167,87 @@ void copy_and_swap_16_in_32_unaligned(void* dest_ptr, const void* src_ptr, size_
     _mm_storeu_si128(reinterpret_cast<__m128i*>(&dest[i]), output);
   }
   REX_WORKAROUND_CONSTANT_RETURN_IF(count % 4 == 0);
-  for (; i < count; ++i) {  // handle residual elements
-    dest[i] = (src[i] >> 16) | (src[i] << 16);
+  for (; i < count; ++i) {  // residual elements, which may be unaligned
+    const uint32_t value = load<uint32_t>(reinterpret_cast<const uint8_t*>(src_ptr) + i * 4);
+    store<uint32_t>(reinterpret_cast<uint8_t*>(dest_ptr) + i * 4, (value >> 16) | (value << 16));
   }
 }
 
 #elif REX_ARCH_ARM64
 
-// Although NEON offers vector rev instructions (like vrev32q_u8), they are
-// slower in benchmarks. Also, using uint8x16xN_t wasn't any faster in the
-// benchmarks, hence we use just use one SIMD register to minimize residual
-// processing.
+// NEON vrev16q/vrev32q/vrev64q_u8 swap two 16-byte registers per iteration, then
+// one register, then scalar elements for the tail.
 
-void copy_and_swap_16_aligned(void* dst_ptr, const void* src_ptr, size_t count) {
-  copy_and_swap_16_unaligned(dst_ptr, src_ptr, count);
+namespace {
+
+// Byte-swaps every element of B* src, two full registers (16 elements) per iteration.
+template <typename B>
+uint8x16_t ReverseNeon(uint8x16_t v) {
+  if constexpr (sizeof(B) == 2) {
+    return vrev16q_u8(v);
+  } else if constexpr (sizeof(B) == 4) {
+    return vrev32q_u8(v);
+  } else {
+    return vrev64q_u8(v);
+  }
 }
 
-void copy_and_swap_16_unaligned(void* dst_ptr, const void* src_ptr, size_t count) {
+template <typename B>
+void copy_and_swap_neon(void* dst_ptr, const void* src_ptr, size_t count) {
+  constexpr size_t kElems = 16 / sizeof(B);
   auto dst = reinterpret_cast<uint8_t*>(dst_ptr);
   auto src = reinterpret_cast<const uint8_t*>(src_ptr);
 
-  const uint8x16_t tbl_idx = vcombine_u8(vcreate_u8(UINT64_C(0x0607040502030001)),
-                                         vcreate_u8(UINT64_C(0x0E0F0C0D0A0B0809)));
+  while (count >= 2 * kElems) {
+    uint8x16_t d0 = ReverseNeon<B>(vld1q_u8(src));
+    uint8x16_t d1 = ReverseNeon<B>(vld1q_u8(src + 16));
+    vst1q_u8(dst, d0);
+    vst1q_u8(dst + 16, d1);
+    count -= 2 * kElems;
+    dst += 32;
+    src += 32;
+  }
 
-  while (count >= 8) {
-    uint8x16_t data = vld1q_u8(src);
-    data = vqtbl1q_u8(data, tbl_idx);
-    vst1q_u8(dst, data);
-
-    count -= 8;
-    // These pointer increments will be combined with the load/stores (ldr/str)
-    // into single instructions (at least by clang)
+  if (count >= kElems) {
+    vst1q_u8(dst, ReverseNeon<B>(vld1q_u8(src)));
+    count -= kElems;
     dst += 16;
     src += 16;
   }
 
   while (count > 0) {
-    store_and_swap<uint16_t>(dst, load<uint16_t>(src));
+    store_and_swap<B>(dst, load<B>(src));
 
     count--;
-    dst += 2;
-    src += 2;
+    dst += sizeof(B);
+    src += sizeof(B);
   }
+}
+
+}  // namespace
+
+void copy_and_swap_16_aligned(void* dst, const void* src, size_t count) {
+  copy_and_swap_16_unaligned(dst, src, count);
+}
+
+void copy_and_swap_16_unaligned(void* dst, const void* src, size_t count) {
+  copy_and_swap_neon<uint16_t>(dst, src, count);
 }
 
 void copy_and_swap_32_aligned(void* dst, const void* src, size_t count) {
   copy_and_swap_32_unaligned(dst, src, count);
 }
 
-void copy_and_swap_32_unaligned(void* dst_ptr, const void* src_ptr, size_t count) {
-  auto dst = reinterpret_cast<uint8_t*>(dst_ptr);
-  auto src = reinterpret_cast<const uint8_t*>(src_ptr);
-
-  const uint8x16_t tbl_idx = vcombine_u8(vcreate_u8(UINT64_C(0x405060700010203)),
-                                         vcreate_u8(UINT64_C(0x0C0D0E0F08090A0B)));
-
-  while (count >= 4) {
-    uint8x16_t data = vld1q_u8(src);
-    data = vqtbl1q_u8(data, tbl_idx);
-    vst1q_u8(dst, data);
-
-    count -= 4;
-    dst += 16;
-    src += 16;
-  }
-
-  while (count > 0) {
-    store_and_swap<uint32_t>(dst, load<uint32_t>(src));
-
-    count--;
-    dst += 4;
-    src += 4;
-  }
+void copy_and_swap_32_unaligned(void* dst, const void* src, size_t count) {
+  copy_and_swap_neon<uint32_t>(dst, src, count);
 }
 
 void copy_and_swap_64_aligned(void* dst, const void* src, size_t count) {
   copy_and_swap_64_unaligned(dst, src, count);
 }
 
-void copy_and_swap_64_unaligned(void* dst_ptr, const void* src_ptr, size_t count) {
-  auto dst = reinterpret_cast<uint8_t*>(dst_ptr);
-  auto src = reinterpret_cast<const uint8_t*>(src_ptr);
-
-  const uint8x16_t tbl_idx = vcombine_u8(vcreate_u8(UINT64_C(0x0001020304050607)),
-                                         vcreate_u8(UINT64_C(0x08090A0B0C0D0E0F)));
-
-  while (count >= 2) {
-    uint8x16_t data = vld1q_u8(src);
-    data = vqtbl1q_u8(data, tbl_idx);
-    vst1q_u8(dst, data);
-
-    count -= 2;
-    dst += 16;
-    src += 16;
-  }
-
-  while (count > 0) {
-    store_and_swap<uint64_t>(dst, load<uint64_t>(src));
-
-    count--;
-    dst += 8;
-    src += 8;
-  }
+void copy_and_swap_64_unaligned(void* dst, const void* src, size_t count) {
+  copy_and_swap_neon<uint64_t>(dst, src, count);
 }
 
 void copy_and_swap_16_in_32_aligned(void* dst, const void* src, size_t count) {
@@ -306,55 +255,53 @@ void copy_and_swap_16_in_32_aligned(void* dst, const void* src, size_t count) {
 }
 
 void copy_and_swap_16_in_32_unaligned(void* dst_ptr, const void* src_ptr, size_t count) {
-  auto dst = reinterpret_cast<uint16_t*>(dst_ptr);
-  auto src = reinterpret_cast<const uint16_t*>(src_ptr);
-  while (count > 0) {
-    uint16_t word0 = *src++;
-    uint16_t word1 = *src++;
-    *dst++ = word1;
-    *dst++ = word0;
-
-    count--;
+  auto dst = reinterpret_cast<uint8_t*>(dst_ptr);
+  auto src = reinterpret_cast<const uint8_t*>(src_ptr);
+  for (; count > 0; --count, dst += 4, src += 4) {
+    const uint32_t value = load<uint32_t>(src);
+    store<uint32_t>(dst, (value >> 16) | (value << 16));
   }
 }
 
 #else
 
 // Generic routines.
+namespace {
+
+template <typename T>
+void copy_and_swap_scalar(void* dest_ptr, const void* src_ptr, size_t count) {
+  // Through memcpy: the unaligned variants may get any address.
+  auto dest = reinterpret_cast<uint8_t*>(dest_ptr);
+  auto src = reinterpret_cast<const uint8_t*>(src_ptr);
+  for (size_t i = 0; i < count; ++i) {
+    store_and_swap<T>(dest + i * sizeof(T), load<T>(src + i * sizeof(T)));
+  }
+}
+
+}  // namespace
+
 void copy_and_swap_16_aligned(void* dest, const void* src, size_t count) {
   return copy_and_swap_16_unaligned(dest, src, count);
 }
 
-void copy_and_swap_16_unaligned(void* dest_ptr, const void* src_ptr, size_t count) {
-  auto dest = reinterpret_cast<uint16_t*>(dest_ptr);
-  auto src = reinterpret_cast<const uint16_t*>(src_ptr);
-  for (size_t i = 0; i < count; ++i) {
-    dest[i] = byte_swap(src[i]);
-  }
+void copy_and_swap_16_unaligned(void* dest, const void* src, size_t count) {
+  copy_and_swap_scalar<uint16_t>(dest, src, count);
 }
 
 void copy_and_swap_32_aligned(void* dest, const void* src, size_t count) {
   return copy_and_swap_32_unaligned(dest, src, count);
 }
 
-void copy_and_swap_32_unaligned(void* dest_ptr, const void* src_ptr, size_t count) {
-  auto dest = reinterpret_cast<uint32_t*>(dest_ptr);
-  auto src = reinterpret_cast<const uint32_t*>(src_ptr);
-  for (size_t i = 0; i < count; ++i) {
-    dest[i] = byte_swap(src[i]);
-  }
+void copy_and_swap_32_unaligned(void* dest, const void* src, size_t count) {
+  copy_and_swap_scalar<uint32_t>(dest, src, count);
 }
 
 void copy_and_swap_64_aligned(void* dest, const void* src, size_t count) {
   return copy_and_swap_64_unaligned(dest, src, count);
 }
 
-void copy_and_swap_64_unaligned(void* dest_ptr, const void* src_ptr, size_t count) {
-  auto dest = reinterpret_cast<uint64_t*>(dest_ptr);
-  auto src = reinterpret_cast<const uint64_t*>(src_ptr);
-  for (size_t i = 0; i < count; ++i) {
-    dest[i] = byte_swap(src[i]);
-  }
+void copy_and_swap_64_unaligned(void* dest, const void* src, size_t count) {
+  copy_and_swap_scalar<uint64_t>(dest, src, count);
 }
 
 void copy_and_swap_16_in_32_aligned(void* dest, const void* src, size_t count) {
@@ -362,15 +309,11 @@ void copy_and_swap_16_in_32_aligned(void* dest, const void* src, size_t count) {
 }
 
 void copy_and_swap_16_in_32_unaligned(void* dst_ptr, const void* src_ptr, size_t count) {
-  auto dst = reinterpret_cast<uint16_t*>(dst_ptr);
-  auto src = reinterpret_cast<const uint16_t*>(src_ptr);
-  while (count > 0) {
-    uint16_t word0 = *src++;
-    uint16_t word1 = *src++;
-    *dst++ = word1;
-    *dst++ = word0;
-
-    count--;
+  auto dst = reinterpret_cast<uint8_t*>(dst_ptr);
+  auto src = reinterpret_cast<const uint8_t*>(src_ptr);
+  for (; count > 0; --count, dst += 4, src += 4) {
+    const uint32_t value = load<uint32_t>(src);
+    store<uint32_t>(dst, (value >> 16) | (value << 16));
   }
 }
 
