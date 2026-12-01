@@ -277,15 +277,15 @@ class NativeCommandProcessor : public CommandProcessor {
   // jobs' statistics (TakePipelineStats), read by FlushShaderStorage on the UI thread.
   std::atomic<size_t> pipeline_count_{0};
   std::atomic<size_t> saved_pipeline_count_{0};
-  // The background pipeline cache write, guarded by pipeline_cache_mutex_. Declared after what the
-  // write touches, so it is joined before those are destroyed.
-  std::future<void> pipeline_cache_writer_;
   uint32_t pipeline_cache_write_count_ = 0;
   // Orders the file writes: data sequence numbers are taken under pipeline_cache_mutex_, the
   // written one under pipeline_cache_file_mutex_.
   uint64_t pipeline_cache_data_sequence_ = 0;
   std::mutex pipeline_cache_file_mutex_;
   uint64_t pipeline_cache_written_sequence_ = 0;
+  // The background pipeline cache write, guarded by pipeline_cache_mutex_. Declared after what the
+  // write touches, so it is joined before those are destroyed.
+  std::future<void> pipeline_cache_writer_;
   uint64_t last_pipeline_created_swap_ = 0;
   PFN_vkCmdResolveImage cmd_resolve_image_ = nullptr;
   PFN_vkCmdBlitImage cmd_blit_image_ = nullptr;

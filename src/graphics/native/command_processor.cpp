@@ -4801,11 +4801,17 @@ bool NativeCommandProcessor::SubmitCommands() {
       graphics_system_->OnHostGpuLossFromAnyThread(true);
     } else if (bind_signaled) {
       // The bind signaled the semaphore but no submission waits on it; signaling it again
-      // would be invalid, so replace it once the queue is idle.
+      // would be invalid, so replace it once the queues are idle. The bind ran on the sparse
+      // binding queue, which can be in another family than the graphics queue.
       const VkDevice device = vulkan_device_->device();
       {
         auto queue =
             vulkan_device_->AcquireQueue(vulkan_device_->queue_family_graphics_compute(), 0);
+        vk.vkQueueWaitIdle(queue.queue());
+      }
+      if (vulkan_device_->queue_family_sparse_binding() !=
+          vulkan_device_->queue_family_graphics_compute()) {
+        auto queue = vulkan_device_->AcquireQueue(vulkan_device_->queue_family_sparse_binding(), 0);
         vk.vkQueueWaitIdle(queue.queue());
       }
       vk.vkDestroySemaphore(device, frame.sparse_bind_semaphore, nullptr);
