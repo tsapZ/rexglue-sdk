@@ -1895,6 +1895,23 @@ TEST_CASE("Native Phase 1 physical page bitmap range helpers", "[gpu][native]") 
   CHECK(native::HasAnyPageBitSet(pages, 1, 3));
 }
 
+TEST_CASE("Native float constant writes find every overlapping used constant", "[gpu][native]") {
+  // A write to vec4 constants [first, end) must mark the buffer dirty exactly when the shader
+  // uses one of them, including constants in the upper half of a bitmap word.
+  for (uint32_t used = 0; used < 256; used += 7) {
+    std::array<uint64_t, 4> bitmap{};
+    bitmap[used >> 6] |= UINT64_C(1) << (used & 63);
+    for (uint32_t first = 0; first < 256; first += 5) {
+      for (uint32_t end : {first + 1, first + 4, first + 37, first + 70}) {
+        end = std::min(end, 256u);
+        const bool expected = used >= first && used < end;
+        INFO("used " << used << ", write [" << first << ", " << end << ")");
+        CHECK(native::BitmapOverlapsVec4Range(bitmap, first, end) == expected);
+      }
+    }
+  }
+}
+
 TEST_CASE("Native page bitmap word masks match the range helpers", "[gpu][native]") {
   for (uint32_t first : {0u, 1u, 62u, 63u, 64u, 127u, 128u, 190u}) {
     for (uint32_t count : {0u, 1u, 2u, 64u, 65u, 130u, 200u}) {

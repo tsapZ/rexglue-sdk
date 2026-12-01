@@ -10,6 +10,7 @@
 #include <optional>
 #include <span>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #include <vulkan/vulkan_core.h>
@@ -188,10 +189,23 @@ constexpr void ForEachBitmapRangeWord(const std::array<uint64_t, WordCount>& wor
                                                    uint64_t(WordCount) << 6));
   for (uint32_t entry = first; entry < end;) {
     const uint32_t word = entry >> 6;
-    const uint32_t word_count = std::min(64u, end - (word << 6));
+    // Counted from `entry`, which is not word-aligned in the first word.
+    const uint32_t word_count = std::min(64u - (entry & 63), end - entry);
     op(word, uint64_t(GetBitmapRangeWordMask(entry, word_count, word)));
     entry = std::min(64 * (word + 1), end);
   }
+}
+
+// Whether any of the vec4 constants [first_vec4, end_vec4_exclusive) is set in a 256-entry float
+// constant bitmap (the constants a shader reads).
+inline bool BitmapOverlapsVec4Range(const std::array<uint64_t, 4>& bitmap, uint32_t first_vec4,
+                                    uint32_t end_vec4_exclusive) {
+  bool overlap = false;
+  ForEachBitmapRangeWord(bitmap, first_vec4, end_vec4_exclusive - first_vec4,
+                         [&](uint32_t word, uint64_t mask) {
+                           overlap = (bitmap[word] & mask) != 0 || overlap;
+                         });
+  return overlap;
 }
 
 // Whether entry `bit` of the bitmap word array `words` is set, for fixed-size bitmaps.

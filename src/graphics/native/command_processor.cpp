@@ -55,16 +55,6 @@ void PurgeDrawBindingsSampler(void* context, VkSampler sampler) {
   }
 }
 
-bool BitmapOverlapsVec4Range(const std::array<uint64_t, 4>& bitmap, uint32_t first_vec4,
-                             uint32_t end_vec4_exclusive) {
-  bool overlap = false;
-  ForEachBitmapRangeWord(bitmap, first_vec4, end_vec4_exclusive - first_vec4,
-                         [&](uint32_t word, uint32_t mask) {
-                           overlap = (bitmap[word] & mask) != 0 || overlap;
-                         });
-  return overlap;
-}
-
 }  // namespace
 namespace {
 
