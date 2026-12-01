@@ -27,6 +27,7 @@
 #include <signal.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -54,6 +55,57 @@ int env_timeout_ms(const char* name, int fallback) {
     if (!value || !*value) return fallback;
     const long parsed = std::strtol(value, nullptr, 10);
     return parsed > 0 && parsed < 3600000 ? (int)parsed : fallback;
+}
+
+// Fills the buffer from getrandom(), falling back to /dev/urandom. Returns false
+// when no kernel entropy can be read, which every caller treats as fatal.
+bool random_bytes(void* buffer, size_t bytes) {
+    size_t remaining = bytes;
+    uint8_t* cursor = (uint8_t*)buffer;
+    while (remaining) {
+        const ssize_t got = getrandom(cursor, remaining, 0);
+        if (got < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (got == 0) break;
+        cursor += (size_t)got;
+        remaining -= (size_t)got;
+    }
+    if (remaining == 0) return true;
+
+    const int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    cursor = (uint8_t*)buffer;
+    remaining = bytes;
+    while (remaining) {
+        const ssize_t got = read(fd, cursor, remaining);
+        if (got < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return false;
+        }
+        if (got == 0) {
+            close(fd);
+            return false;
+        }
+        cursor += (size_t)got;
+        remaining -= (size_t)got;
+    }
+    close(fd);
+    return true;
+}
+
+std::string random_shm_name(const char* direction) {
+    uint8_t bytes[16] = {};
+    if (!random_bytes(bytes, sizeof(bytes))) return {};
+    char hex[33] = {};
+    const char* digits = "0123456789abcdef";
+    for (int i = 0; i < 16; i++) {
+        hex[i * 2] = digits[(bytes[i] >> 4) & 0x0F];
+        hex[i * 2 + 1] = digits[bytes[i] & 0x0F];
+    }
+    return std::string("rex-xess-") + direction + "-" + hex;
 }
 
 bool wait_fd(int fd, short events, int64_t deadline) {
@@ -395,15 +447,7 @@ void stop_helper(Context* ctx) {
     ctx->helper_reaped = true;
 }
 
-void unlink_shm(Context* ctx) {
-    if (ctx->input_fd >= 0) {
-        close(ctx->input_fd);
-        ctx->input_fd = -1;
-    }
-    if (ctx->output_fd >= 0) {
-        close(ctx->output_fd);
-        ctx->output_fd = -1;
-    }
+void unlink_shm_names(Context* ctx) {
     if (!ctx->input_shm_name.empty()) {
         shm_unlink(("/" + ctx->input_shm_name).c_str());
         ctx->input_shm_name.clear();
@@ -411,6 +455,18 @@ void unlink_shm(Context* ctx) {
     if (!ctx->output_shm_name.empty()) {
         shm_unlink(("/" + ctx->output_shm_name).c_str());
         ctx->output_shm_name.clear();
+    }
+}
+
+void unlink_shm(Context* ctx) {
+    unlink_shm_names(ctx);
+    if (ctx->input_fd >= 0) {
+        close(ctx->input_fd);
+        ctx->input_fd = -1;
+    }
+    if (ctx->output_fd >= 0) {
+        close(ctx->output_fd);
+        ctx->output_fd = -1;
     }
 }
 
@@ -428,19 +484,17 @@ void mark_dead(Context* ctx) {
 // shared memory
 // ---------------------------------------------------------------------------
 
-bool create_shm_object(std::string* name_out, int* fd_out, VkDeviceSize bytes, const char* suffix) {
-    static unsigned counter = 0;
+bool create_shm_object(std::string* name_out, int* fd_out, VkDeviceSize bytes, const char* direction) {
     for (unsigned attempt = 0; attempt < 16; attempt++) {
-        char name[REX_XESS_IPC_NAME_MAX] = {};
-        std::snprintf(name, sizeof(name), "rex-xess-%d-%u-%s", (int)getpid(), counter++, suffix);
-        const std::string path = std::string("/") + name;
-        shm_unlink(path.c_str());
+        const std::string name = random_shm_name(direction);
+        if (name.empty() || name.size() >= REX_XESS_IPC_NAME_MAX) return false;
+        const std::string path = "/" + name;
         const int fd = shm_open(path.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
         if (fd < 0) {
             if (errno == EEXIST) continue;
             return false;
         }
-        if (ftruncate(fd, (off_t)bytes) != 0) {
+        if (fchmod(fd, 0600) != 0 || ftruncate(fd, (off_t)bytes) != 0) {
             close(fd);
             shm_unlink(path.c_str());
             continue;
@@ -589,7 +643,7 @@ int bind_loopback(uint16_t* port_out) {
 }
 
 pid_t spawn_helper(const std::string& wine, const std::string& helper, const std::string& dll, uint16_t port,
-                   bool* reaped_out) {
+                   const char* token_hex, bool* reaped_out) {
     std::string port_text = std::to_string((unsigned)port);
     std::string shm_dir = "/dev/shm";
     const pid_t pid = fork();
@@ -598,6 +652,10 @@ pid_t spawn_helper(const std::string& wine, const std::string& helper, const std
     const long max_fd = sysconf(_SC_OPEN_MAX);
     const int limit = max_fd > 0 && max_fd < 8192 ? (int)max_fd : 8192;
     for (int fd = 3; fd < limit; fd++) close(fd);
+    if (setenv("REX_XESS_IPC_TOKEN", token_hex, 1) != 0) {
+        std::fprintf(stderr, "rex_xess_shim: cannot set REX_XESS_IPC_TOKEN: %s\n", std::strerror(errno));
+        _exit(126);
+    }
     std::string argv_storage[10];
     argv_storage[0] = wine;
     argv_storage[1] = helper;
@@ -621,7 +679,28 @@ pid_t spawn_helper(const std::string& wine, const std::string& helper, const std
     return -1;
 }
 
-int accept_with_deadline(int listen_fd, pid_t pid, bool* reaped, int64_t deadline) {
+bool authenticate_client(int client, const uint8_t token[REX_XESS_IPC_TOKEN_BYTES], int64_t deadline) {
+    uint32_t command = 0;
+    RexXessIpcHelloRequest request = {};
+    const bool received = recv_all(client, &command, sizeof(command), deadline) &&
+                          command == REX_XESS_IPC_CMD_HELLO &&
+                          recv_all(client, &request, sizeof(request), deadline);
+    const bool ok = received && request.magic == REX_XESS_IPC_MAGIC &&
+                    request.version == REX_XESS_IPC_VERSION &&
+                    rex_xess_ipc_token_equal(request.token, token);
+    RexXessIpcHelloReply reply = {};
+    reply.magic = REX_XESS_IPC_MAGIC;
+    reply.version = REX_XESS_IPC_VERSION;
+    reply.status = ok ? REX_XESS_IPC_OK : REX_XESS_IPC_ERROR_UNAUTHORIZED;
+    // Best effort: a rogue peer may already have gone away.
+    send_all(client, &reply, sizeof(reply), now_ms() + 250);
+    return ok;
+}
+
+int accept_with_deadline(int listen_fd, pid_t pid, bool* reaped, int64_t deadline,
+                         const uint8_t token[REX_XESS_IPC_TOKEN_BYTES]) {
+    const int auth_timeout_ms = env_timeout_ms("REX_XESS_AUTH_TIMEOUT_MS", 1000);
+    int rejected = 0;
     for (;;) {
         const int64_t remaining = deadline - now_ms();
         if (remaining <= 0) return -1;
@@ -629,7 +708,17 @@ int accept_with_deadline(int listen_fd, pid_t pid, bool* reaped, int64_t deadlin
         const int rc = poll(&descriptor, 1, (int)std::min<int64_t>(remaining, 200));
         if (rc > 0) {
             const int client = accept(listen_fd, nullptr, nullptr);
-            if (client >= 0) return client;
+            if (client >= 0) {
+                const int64_t auth_deadline = std::min<int64_t>(deadline, now_ms() + auth_timeout_ms);
+                if (authenticate_client(client, token, auth_deadline)) return client;
+                close(client);
+                if (++rejected >= 32) {
+                    std::fprintf(stderr, "rex_xess_shim: rejected %d unauthenticated peers, giving up\n",
+                                 rejected);
+                    return -1;
+                }
+                std::fprintf(stderr, "rex_xess_shim: rejected unauthenticated peer (%d)\n", rejected);
+            }
         } else if (rc < 0 && errno != EINTR) {
             return -1;
         }
@@ -649,6 +738,24 @@ bool send_command(Context* ctx, uint32_t command, const void* request, size_t re
     if (request && request_bytes && !send_all(ctx->socket_fd, request, request_bytes, deadline)) return false;
     if (reply && reply_bytes && !recv_all(ctx->socket_fd, reply, reply_bytes, deadline)) return false;
     return true;
+}
+
+bool attach_shm(Context* ctx, int64_t deadline) {
+    RexXessIpcAttachShmRequest request = {};
+    request.magic = REX_XESS_IPC_MAGIC;
+    request.version = REX_XESS_IPC_VERSION;
+    request.in_bytes = (uint64_t)(in_bytes(ctx) * 3);
+    request.out_bytes = (uint64_t)out_bytes(ctx);
+    std::snprintf(request.in_shm_name, sizeof(request.in_shm_name), "%s", ctx->input_shm_name.c_str());
+    std::snprintf(request.out_shm_name, sizeof(request.out_shm_name), "%s", ctx->output_shm_name.c_str());
+
+    RexXessIpcAttachShmReply reply = {};
+    if (!send_command(ctx, REX_XESS_IPC_CMD_ATTACH_SHM, &request, sizeof(request), &reply, sizeof(reply),
+                      deadline) ||
+        reply.magic != REX_XESS_IPC_MAGIC || reply.version != REX_XESS_IPC_VERSION) {
+        return false;
+    }
+    return reply.status == REX_XESS_IPC_OK;
 }
 
 }  // namespace
@@ -738,7 +845,17 @@ REX_XESS_SHIM_API RexXessShimContext* rex_xess_shim_create(const RexXessShimCrea
         return nullptr;
     }
 
-    ctx->helper_pid = spawn_helper(wine, helper_path, dll_path, port, &ctx->helper_reaped);
+    uint8_t token[REX_XESS_IPC_TOKEN_BYTES] = {};
+    if (!random_bytes(token, sizeof(token))) {
+        std::fprintf(stderr, "rex_xess_shim: cannot read entropy for IPC token\n");
+        close(listen_fd);
+        delete ctx;
+        return nullptr;
+    }
+    char token_hex[REX_XESS_IPC_TOKEN_HEX + 1] = {};
+    rex_xess_ipc_hex_encode(token, token_hex);
+
+    ctx->helper_pid = spawn_helper(wine, helper_path, dll_path, port, token_hex, &ctx->helper_reaped);
     if (ctx->helper_pid < 0) {
         close(listen_fd);
         delete ctx;
@@ -747,7 +864,8 @@ REX_XESS_SHIM_API RexXessShimContext* rex_xess_shim_create(const RexXessShimCrea
 
     const int64_t handshake_deadline =
         now_ms() + env_timeout_ms("REX_XESS_CREATE_TIMEOUT_MS", 180000);
-    ctx->socket_fd = accept_with_deadline(listen_fd, ctx->helper_pid, &ctx->helper_reaped, handshake_deadline);
+    ctx->socket_fd =
+        accept_with_deadline(listen_fd, ctx->helper_pid, &ctx->helper_reaped, handshake_deadline, token);
     close(listen_fd);
     if (ctx->socket_fd < 0) {
         mark_dead(ctx);
@@ -795,6 +913,17 @@ REX_XESS_SHIM_API RexXessShimContext* rex_xess_shim_create(const RexXessShimCrea
         delete ctx;
         return nullptr;
     }
+
+    if (!attach_shm(ctx, now_ms() + env_timeout_ms("REX_XESS_CREATE_TIMEOUT_MS", 180000))) {
+        std::fprintf(stderr, "rex_xess_shim: helper could not map /dev/shm objects\n");
+        mark_dead(ctx);
+        delete ctx;
+        return nullptr;
+    }
+    // The helper holds mapped views from here on; leaving names in /dev/shm
+    // would expose the frames to every local process for the lifetime of the
+    // context. Drop both links before any frame is rendered.
+    unlink_shm_names(ctx);
 
     if (!ctx->host_pointers && !create_vulkan_objects(ctx, desc)) {
         std::fprintf(stderr, "rex_xess_shim: Vulkan setup failed\n");

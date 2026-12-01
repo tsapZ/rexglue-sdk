@@ -17,10 +17,12 @@ Three pieces cooperate:
   runs under Wine, `LoadLibraryA`s the user's `libxess.dll`, creates its own Vulkan 1.3
   instance/device with the extensions and feature chain XeSS asks for, records
   `xessVKExecute`, and writes the result back to shared memory.
-- **`/dev/shm` IPC** — pixel buffers. The shim creates two POSIX shared-memory objects:
+- **`/dev/shm` IPC** — pixel buffers. The shim creates two `0600` POSIX shared-memory
+  objects with 128-bit random names:
   - input: `[color][depth][velocity]`, each `in_w * in_h * 4` bytes
   - output: `[color out]`, `out_w * out_h * 4` bytes
 
+  The helper maps both objects, then the shim unlinks both names before the first frame.
   Only object names and small control structs cross the wire. Control traffic is TCP on
   `127.0.0.1`: Wine 11.22's `ws2_32` does not implement `AF_UNIX`, so the shim binds an
   ephemeral loopback port and passes it to the helper on the command line.
@@ -28,13 +30,13 @@ Three pieces cooperate:
 ### Per-frame flow
 
 1. The shim copies the caller's color/depth/velocity images to a host-visible staging
-   buffer and `pwrite`s them into the input shm object.
-2. It sends an `EXECUTE` request (dimensions, formats, jitter, reset, quality) naming the
-   shm objects.
-3. The helper reads the input shm, uploads the planes into its own Vulkan images, calls
-   `xessVKExecute`, and times the submit-to-fence of that command buffer.
-4. The helper copies the upscaled image into the output shm.
-5. The shim `pread`s the output shm and copies it into the caller's output `VkImage`.
+   buffer and writes them into the persistent input mapping.
+2. It sends an `EXECUTE` request (dimensions, formats, jitter, reset, quality).
+3. The helper copies the input mapping into its own staging buffer, uploads the planes into
+   its Vulkan images, calls `xessVKExecute`, and times the submit-to-fence of that command
+   buffer.
+4. The helper copies the upscaled image into the persistent output mapping.
+5. The shim copies the output mapping into the caller's output `VkImage`.
 
 The helper reports upload, execute, readback and total timings; the shim exposes them
 through `RexXessShimExecuteDesc::out_*_us`.
@@ -47,6 +49,43 @@ through `RexXessShimExecuteDesc::out_*_us`.
 - A failed execute is terminal: the context is marked dead, the helper is reaped, the shm
   objects are unlinked, and later calls return `REX_XESS_IPC_ERROR_NO_CONTEXT`.
 - `rex_xess_shim_destroy` is safe on a dead context.
+
+## Security and multi-user isolation
+
+The bridge assumes one trust boundary: processes running as the same Unix user. It is not a
+sandbox between two same-UID processes, but it does keep other local users (and accidental
+same-UID readers) out of the control channel and the frame buffers.
+
+- **Per-session token, delivered through the environment.** On every context the shim draws
+  32 random bytes from `getrandom()` (falling back to `/dev/urandom`, and failing closed if
+  neither can be read) and hex-encodes them into a 64-character token. The token is placed
+  in the helper's environment as `REX_XESS_IPC_TOKEN` only inside the forked child, before
+  `execvp`. It is never passed in argv: `/proc/<pid>/cmdline` is world-readable `0444`,
+  whereas `/proc/<pid>/environ` is `0400` owner-only on Linux. The helper reads the variable
+  with `GetEnvironmentVariableA`, parses exactly 64 hex characters, clears the variable with
+  `SetEnvironmentVariableA(..., nullptr)`, and exits if the value is missing or malformed.
+- **Handshake before any command.** The first message after the TCP connect is `HELLO` with
+  the 32-byte token. The shim compares it in constant time and accepts at most one peer per
+  context. Any peer that presents a wrong token, a bad magic/version, or nothing within the
+  auth timeout is answered with `UNAUTHORIZED` (best effort), has only its own socket closed,
+  and is counted against a cap of 32 rejected peers. The listening socket is closed as soon
+  as the real helper authenticates, so the port is not reachable for the lifetime of the
+  context.
+- **Unlinked `0600` frame buffers.** The two `/dev/shm` objects use 128-bit random names and
+  are created `O_CREAT | O_EXCL | O_RDWR` with mode `0600` (plus `fchmod`). The helper maps
+  them with `CreateFileA`/`CreateFileMappingA`/`MapViewOfFile`, replies `OK`, and only then
+  does the shim `shm_unlink` both names. During rendering there is no `rex-xess-*` entry in
+  `/dev/shm` at all; the pages survive through the helper's open mapping and disappear when
+  both processes close them. Per-frame transfers are plain copies through the persistent
+  mappings, with no file reopened by name.
+- **Same-UID boundary.** A process running as the same user can still read `/proc/<pid>/environ`
+  while it exists, inspect the helper's memory, or attach a debugger. Run the game and the
+  helper under an account that is not shared with untrusted local users, and do not treat
+  this bridge as protection against a hostile same-UID process.
+
+The `test_xess_linux --security-self-test` mode exercises the rogue-peer rejection with a
+mock loopback listener, and — when `libxess.dll` is available — verifies that no
+`rex-xess-*` entries exist in `/dev/shm` while a real context is active or after destroy.
 
 ## Clean-room boundary
 
@@ -92,6 +131,7 @@ Outputs land in `out/xess-linux/` (git-ignored):
 | `REX_XESS_WINE` | Wine executable | `wine` |
 | `REX_XESS_CREATE_TIMEOUT_MS` | Create/handshake deadline | `180000` |
 | `REX_XESS_EXECUTE_TIMEOUT_MS` | Per-frame deadline | `60000` |
+| `REX_XESS_AUTH_TIMEOUT_MS` | Per-peer HELLO deadline after accept | `1000` |
 
 The create descriptor also accepts `dll_path`, `helper_path`, `wine_path`, and
 `shm_prefix` overrides; by default the helper is found next to the `.so`.
@@ -115,7 +155,23 @@ out/xess-linux/test_xess_linux /path/to/libxess.dll
 
 The test allocates 1280x720 color/depth/velocity and a 2560x1440 output, runs five frames
 with reset and varying jitter, and checks that the output is non-zero, high-entropy,
-distinct per frame, and responsive to jitter.
+distinct per frame, and responsive to jitter. It also checks that no `rex-xess-*` entries
+remain in `/dev/shm` while the context is active or after `destroy`.
+
+### Running the security self-test
+
+The security regression test does not need Wine or `libxess.dll` for its rogue-peer checks:
+
+```sh
+out/xess-linux/test_xess_linux --security-self-test
+```
+
+It starts a mock loopback listener that shares the shim's token comparison, then verifies
+that a silent peer (auth timeout), a peer with the wrong token, and a peer with a bad
+protocol version are each answered `UNAUTHORIZED` and disconnected, while a peer with the
+correct token is accepted. When `REX_XESS_LIB` (or an argv path) points at an existing
+`libxess.dll`, it additionally creates a live shim context and asserts that zero
+`rex-xess-*` entries exist in `/dev/shm` both while the context is active and after destroy.
 
 ## Linux staging limitations
 

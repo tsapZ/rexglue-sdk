@@ -84,6 +84,14 @@ struct Helper {
     VkDeviceSize in_bytes = 0;
     VkDeviceSize out_bytes = 0;
 
+    // Persistent mapped views of the shim's unlinked /dev/shm objects.
+    HANDLE in_file = INVALID_HANDLE_VALUE;
+    HANDLE out_file = INVALID_HANDLE_VALUE;
+    HANDLE in_mapping = nullptr;
+    HANDLE out_mapping = nullptr;
+    void* in_view = nullptr;
+    void* out_view = nullptr;
+
     RexXessContextHandle context = nullptr;
     uint32_t in_w = 0, in_h = 0, out_w = 0, out_h = 0;
     VkFormat color_format = VK_FORMAT_UNDEFINED;
@@ -146,6 +154,20 @@ void log(const char* format, ...) {
     std::fflush(stderr);
 }
 
+// Reads the per-session token that the shim placed in the child environment,
+// then removes it immediately so it cannot be inherited or observed later.
+// Fails closed when the variable is absent, the wrong length, or not hex.
+bool read_env_token(uint8_t token[REX_XESS_IPC_TOKEN_BYTES]) {
+    char buffer[128] = {};
+    const DWORD length =
+        GetEnvironmentVariableA("REX_XESS_IPC_TOKEN", buffer, (DWORD)sizeof(buffer));
+    SetEnvironmentVariableA("REX_XESS_IPC_TOKEN", nullptr);
+    const bool ok = length == REX_XESS_IPC_TOKEN_HEX &&
+                    rex_xess_ipc_hex_decode(buffer, (size_t)length, token);
+    SecureZeroMemory(buffer, sizeof(buffer));
+    return ok;
+}
+
 std::string unix_to_win(const std::string& path) {
     if (path.size() >= 2 && path[1] == ':') return path;  // already a drive path
     if (path.empty() || path[0] != '/') return path;
@@ -159,34 +181,80 @@ std::string dirname_of(const std::string& path) {
     return slash == std::string::npos ? std::string() : path.substr(0, slash);
 }
 
-bool read_entire_file(const std::string& win_path, void* dst, size_t bytes) {
-    HANDLE file = CreateFileA(win_path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) {
+// Releases the persistent /dev/shm views. Safe to call repeatedly.
+void release_shm_mappings() {
+    if (g.in_view) {
+        UnmapViewOfFile(g.in_view);
+        g.in_view = nullptr;
+    }
+    if (g.out_view) {
+        UnmapViewOfFile(g.out_view);
+        g.out_view = nullptr;
+    }
+    if (g.in_mapping) {
+        CloseHandle(g.in_mapping);
+        g.in_mapping = nullptr;
+    }
+    if (g.out_mapping) {
+        CloseHandle(g.out_mapping);
+        g.out_mapping = nullptr;
+    }
+    if (g.in_file != INVALID_HANDLE_VALUE) {
+        CloseHandle(g.in_file);
+        g.in_file = INVALID_HANDLE_VALUE;
+    }
+    if (g.out_file != INVALID_HANDLE_VALUE) {
+        CloseHandle(g.out_file);
+        g.out_file = INVALID_HANDLE_VALUE;
+    }
+}
+
+// A shm basename must not escape the shm directory.
+bool valid_shm_name(const char* name, size_t capacity) {
+    size_t length = 0;
+    while (length < capacity && name[length]) {
+        const char c = name[length];
+        if (c == '/' || c == '\\' || c == ':') return false;
+        length++;
+    }
+    return length > 0 && length < capacity;
+}
+
+bool map_shm_file(const std::string& win_path, VkDeviceSize expected, HANDLE* file, HANDLE* mapping,
+                  void** view) {
+    HANDLE handle = CreateFileA(win_path.c_str(), GENERIC_READ | GENERIC_WRITE,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                                FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) {
         log("helper: cannot open %s (error %lu)\n", win_path.c_str(), GetLastError());
         return false;
     }
-    DWORD got = 0;
-    bool ok = ReadFile(file, dst, (DWORD)bytes, &got, nullptr) != 0 && got == bytes;
-    CloseHandle(file);
-    if (!ok) log("helper: short read %s (%lu/%llu)\n", win_path.c_str(), (unsigned long)got,
-                 (unsigned long long)bytes);
-    return ok;
-}
-
-bool write_entire_file(const std::string& win_path, const void* src, size_t bytes) {
-    HANDLE file = CreateFileA(win_path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) {
-        log("helper: cannot create %s (error %lu)\n", win_path.c_str(), GetLastError());
+    LARGE_INTEGER size = {};
+    if (!GetFileSizeEx(handle, &size) || (uint64_t)size.QuadPart != (uint64_t)expected) {
+        log("helper: %s has unexpected size %lld (want %llu)\n", win_path.c_str(),
+            (long long)size.QuadPart, (unsigned long long)expected);
+        CloseHandle(handle);
         return false;
     }
-    DWORD wrote = 0;
-    bool ok = WriteFile(file, src, (DWORD)bytes, &wrote, nullptr) != 0 && wrote == bytes;
-    CloseHandle(file);
-    if (!ok) log("helper: short write %s (%lu/%llu)\n", win_path.c_str(), (unsigned long)wrote,
-                 (unsigned long long)bytes);
-    return ok;
+    const DWORD high = (DWORD)((uint64_t)expected >> 32);
+    const DWORD low = (DWORD)((uint64_t)expected & 0xFFFFFFFFull);
+    HANDLE section = CreateFileMappingA(handle, nullptr, PAGE_READWRITE, high, low, nullptr);
+    if (!section) {
+        log("helper: CreateFileMappingA(%s) failed: %lu\n", win_path.c_str(), GetLastError());
+        CloseHandle(handle);
+        return false;
+    }
+    void* base = MapViewOfFile(section, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, (SIZE_T)expected);
+    if (!base) {
+        log("helper: MapViewOfFile(%s) failed: %lu\n", win_path.c_str(), GetLastError());
+        CloseHandle(section);
+        CloseHandle(handle);
+        return false;
+    }
+    *file = handle;
+    *mapping = section;
+    *view = base;
+    return true;
 }
 
 bool validate_pe(const std::string& win_path, uint32_t* machine, uint32_t* image_size, char* error,
@@ -573,6 +641,7 @@ void destroy_context() {
 }
 
 void destroy_frame_resources() {
+    release_shm_mappings();
     if (g.device == VK_NULL_HANDLE || !pvkDestroyFence || !pvkFreeCommandBuffers) return;
     if (g.fence) pvkDestroyFence(g.device, g.fence, nullptr);
     if (g.upload_cb && g.pool) {
@@ -768,8 +837,41 @@ int32_t handle_create(const RexXessIpcCreateRequest& request, RexXessIpcCreateRe
     return REX_XESS_IPC_OK;
 }
 
-int32_t handle_execute(const RexXessIpcExecuteRequest& request, const std::string& shm_dir,
-                       RexXessIpcExecuteReply* reply) {
+int32_t handle_attach_shm(const RexXessIpcAttachShmRequest& request, const std::string& shm_dir,
+                          RexXessIpcAttachShmReply* reply) {
+    if (request.magic != REX_XESS_IPC_MAGIC) return REX_XESS_IPC_ERROR_BAD_MAGIC;
+    if (request.version != REX_XESS_IPC_VERSION) return REX_XESS_IPC_ERROR_BAD_VERSION;
+    if (!g.context) return REX_XESS_IPC_ERROR_NO_CONTEXT;
+    if (!valid_shm_name(request.in_shm_name, sizeof(request.in_shm_name)) ||
+        !valid_shm_name(request.out_shm_name, sizeof(request.out_shm_name))) {
+        return REX_XESS_IPC_ERROR_INVALID_ARGUMENT;
+    }
+    const uint64_t expected_in = (uint64_t)g.in_bytes * 3;
+    const uint64_t expected_out = (uint64_t)g.out_bytes;
+    if (request.in_bytes != expected_in || request.out_bytes != expected_out) {
+        log("helper: attach size mismatch in=%llu/%llu out=%llu/%llu\n",
+            (unsigned long long)request.in_bytes, (unsigned long long)expected_in,
+            (unsigned long long)request.out_bytes, (unsigned long long)expected_out);
+        return REX_XESS_IPC_ERROR_INVALID_ARGUMENT;
+    }
+
+    release_shm_mappings();
+    const std::string in_path = shm_dir + "\\" + request.in_shm_name;
+    const std::string out_path = shm_dir + "\\" + request.out_shm_name;
+    if (!map_shm_file(in_path, (VkDeviceSize)expected_in, &g.in_file, &g.in_mapping, &g.in_view)) {
+        release_shm_mappings();
+        return REX_XESS_IPC_ERROR_SHM;
+    }
+    if (!map_shm_file(out_path, (VkDeviceSize)expected_out, &g.out_file, &g.out_mapping, &g.out_view)) {
+        release_shm_mappings();
+        return REX_XESS_IPC_ERROR_SHM;
+    }
+    log("helper: attached shm in=%llu out=%llu\n", (unsigned long long)request.in_bytes,
+        (unsigned long long)request.out_bytes);
+    return REX_XESS_IPC_OK;
+}
+
+int32_t handle_execute(const RexXessIpcExecuteRequest& request, RexXessIpcExecuteReply* reply) {
     const auto total_start = std::chrono::steady_clock::now();
     if (request.magic != REX_XESS_IPC_MAGIC) return REX_XESS_IPC_ERROR_BAD_MAGIC;
     if (request.version != REX_XESS_IPC_VERSION) return REX_XESS_IPC_ERROR_BAD_VERSION;
@@ -791,9 +893,8 @@ int32_t handle_execute(const RexXessIpcExecuteRequest& request, const std::strin
         return REX_XESS_IPC_ERROR_INVALID_ARGUMENT;
     }
 
-    const std::string in_path = shm_dir + "\\" + request.in_shm_name;
-    const std::string out_path = shm_dir + "\\" + request.out_shm_name;
-    if (!read_entire_file(in_path, g.in_map, (size_t)g.in_bytes * 3)) return REX_XESS_IPC_ERROR_SHM;
+    if (!g.in_view || !g.out_view) return REX_XESS_IPC_ERROR_SHM;
+    std::memcpy(g.in_map, g.in_view, (size_t)g.in_bytes * 3);
 
     // On first frame, initialize neutral depth (1.0f) and zero velocity if the
     // caller did not provide them (e.g. 2D title/menu screens) so every image
@@ -905,7 +1006,7 @@ int32_t handle_execute(const RexXessIpcExecuteRequest& request, const std::strin
                   VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
     if (!submit_wait(g.readback_cb, &reply->readback_us)) return REX_XESS_IPC_ERROR_VULKAN;
 
-    if (!write_entire_file(out_path, g.out_map, (size_t)g.out_bytes)) return REX_XESS_IPC_ERROR_SHM;
+    std::memcpy(g.out_view, g.out_map, (size_t)g.out_bytes);
 
     const auto total_end = std::chrono::steady_clock::now();
     reply->total_us =
@@ -950,6 +1051,22 @@ SOCKET connect_to_shim(int port) {
     return INVALID_SOCKET;
 }
 
+// First message on every connection: prove we hold the shim's per-session token.
+bool authenticate(SOCKET shim, const uint8_t token[REX_XESS_IPC_TOKEN_BYTES]) {
+    const uint32_t command = REX_XESS_IPC_CMD_HELLO;
+    RexXessIpcHelloRequest request = {};
+    request.magic = REX_XESS_IPC_MAGIC;
+    request.version = REX_XESS_IPC_VERSION;
+    std::memcpy(request.token, token, sizeof(request.token));
+    RexXessIpcHelloReply reply = {};
+    if (!send_all(shim, &command, sizeof(command)) || !send_all(shim, &request, sizeof(request)) ||
+        !recv_all(shim, &reply, sizeof(reply))) {
+        return false;
+    }
+    return reply.magic == REX_XESS_IPC_MAGIC && reply.version == REX_XESS_IPC_VERSION &&
+           reply.status == REX_XESS_IPC_OK;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -968,6 +1085,12 @@ int main(int argc, char** argv) {
     }
     if (!port) {
         log("helper: --port is required\n");
+        return 2;
+    }
+
+    uint8_t token[REX_XESS_IPC_TOKEN_BYTES] = {};
+    if (!read_env_token(token)) {
+        log("helper: missing or invalid REX_XESS_IPC_TOKEN\n");
         return 2;
     }
 
@@ -997,11 +1120,16 @@ int main(int argc, char** argv) {
         return 4;
     }
     log("helper: connected to shim on 127.0.0.1:%d\n", port);
+    if (!authenticate(shim, token)) {
+        log("helper: handshake rejected (wrong or missing token)\n");
+        shutdown_helper();
+        closesocket(shim);
+        WSACleanup();
+        return 4;
+    }
+    SecureZeroMemory(token, sizeof(token));
 
     int exit_code = 0;
-    bool clean_destroy = false;
-    std::string last_in_path;
-    std::string last_out_path;
     for (;;) {
         uint32_t command = 0;
         if (!recv_all(shim, &command, sizeof(command))) break;
@@ -1021,15 +1149,22 @@ int main(int argc, char** argv) {
             reply.status = handle_create(request, &reply);
             if (reply.status != REX_XESS_IPC_OK) log("helper: CREATE failed status=%d\n", reply.status);
             if (!send_all(shim, &reply, sizeof(reply))) break;
+        } else if (command == REX_XESS_IPC_CMD_ATTACH_SHM) {
+            RexXessIpcAttachShmRequest request = {};
+            if (!recv_all(shim, &request, sizeof(request))) break;
+            RexXessIpcAttachShmReply reply = {};
+            reply.magic = REX_XESS_IPC_MAGIC;
+            reply.version = REX_XESS_IPC_VERSION;
+            reply.status = handle_attach_shm(request, shm_dir, &reply);
+            if (reply.status != REX_XESS_IPC_OK) log("helper: ATTACH_SHM failed status=%d\n", reply.status);
+            if (!send_all(shim, &reply, sizeof(reply))) break;
         } else if (command == REX_XESS_IPC_CMD_EXECUTE) {
             RexXessIpcExecuteRequest request = {};
             if (!recv_all(shim, &request, sizeof(request))) break;
-            last_in_path = shm_dir + "\\" + request.in_shm_name;
-            last_out_path = shm_dir + "\\" + request.out_shm_name;
             RexXessIpcExecuteReply reply = {};
             reply.magic = REX_XESS_IPC_MAGIC;
             reply.version = REX_XESS_IPC_VERSION;
-            reply.status = handle_execute(request, shm_dir, &reply);
+            reply.status = handle_execute(request, &reply);
             if (reply.status != REX_XESS_IPC_OK) log("helper: EXECUTE failed status=%d\n", reply.status);
             if (!send_all(shim, &reply, sizeof(reply))) break;
         } else if (command == REX_XESS_IPC_CMD_QUERY) {
@@ -1056,7 +1191,6 @@ int main(int argc, char** argv) {
             uint32_t status = REX_XESS_IPC_OK;
             destroy_context();
             send_all(shim, &status, sizeof(status));
-            clean_destroy = true;
             break;
         } else {
             log("helper: unknown command %u\n", command);
@@ -1065,10 +1199,6 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (!clean_destroy) {
-        if (!last_in_path.empty()) DeleteFileA(last_in_path.c_str());
-        if (!last_out_path.empty()) DeleteFileA(last_out_path.c_str());
-    }
     shutdown_helper();
     closesocket(shim);
     WSACleanup();

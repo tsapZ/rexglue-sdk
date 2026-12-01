@@ -19,12 +19,20 @@
 #include <string>
 #include <vector>
 
+#include <dirent.h>
 #include <dlfcn.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <vulkan/vulkan.h>
 
 #include "rex_xess_shim.h"
+#include "xess_ipc_protocol.h"
 
 namespace {
 
@@ -363,39 +371,384 @@ std::string executable_dir() {
     return slash == std::string::npos ? std::string(".") : full.substr(0, slash);
 }
 
+// ---------------------------------------------------------------------------
+// security self-test helpers
+// ---------------------------------------------------------------------------
+
+int64_t monotonic_ms() {
+    timespec ts = {};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+bool wait_for_fd(int fd, short events, int64_t deadline) {
+    for (;;) {
+        const int64_t remaining = deadline - monotonic_ms();
+        if (remaining <= 0) return false;
+        pollfd descriptor = {fd, events, 0};
+        const int rc = poll(&descriptor, 1, (int)std::min<int64_t>(remaining, 1000));
+        if (rc > 0) return true;
+        if (rc < 0 && errno != EINTR) return false;
+    }
+}
+
+bool socket_send_all(int fd, const void* data, size_t bytes, int64_t deadline) {
+    const char* cursor = (const char*)data;
+    while (bytes) {
+        if (!wait_for_fd(fd, POLLOUT, deadline)) return false;
+        const ssize_t sent = send(fd, cursor, bytes, MSG_NOSIGNAL);
+        if (sent < 0 && errno == EINTR) continue;
+        if (sent <= 0) return false;
+        cursor += sent;
+        bytes -= (size_t)sent;
+    }
+    return true;
+}
+
+bool socket_recv_all(int fd, void* data, size_t bytes, int64_t deadline) {
+    char* cursor = (char*)data;
+    while (bytes) {
+        if (!wait_for_fd(fd, POLLIN, deadline)) return false;
+        const ssize_t got = recv(fd, cursor, bytes, 0);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) return false;
+        cursor += got;
+        bytes -= (size_t)got;
+    }
+    return true;
+}
+
+int count_rex_xess_shm_entries() {
+    DIR* directory = opendir("/dev/shm");
+    if (!directory) return -1;
+    int count = 0;
+    while (const dirent* entry = readdir(directory)) {
+        if (std::strncmp(entry->d_name, "rex-xess-", 9) == 0) count++;
+    }
+    closedir(directory);
+    return count;
+}
+
+int connect_loopback(uint16_t port) {
+    const int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    sockaddr_in address = {};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(port);
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (connect(fd, (sockaddr*)&address, sizeof(address)) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+// Mock shim-side accept loop. It uses the same token comparison the real shim
+// uses, rejects every peer that does not present the token, and exits 0 only
+// after one peer authenticates.
+int run_mock_server(int listen_fd, const uint8_t token[REX_XESS_IPC_TOKEN_BYTES]) {
+    for (;;) {
+        pollfd descriptor = {listen_fd, POLLIN, 0};
+        const int rc = poll(&descriptor, 1, 5000);
+        if (rc <= 0) return 20;
+        const int client = accept(listen_fd, nullptr, nullptr);
+        if (client < 0) return 21;
+
+        uint32_t command = 0;
+        RexXessIpcHelloRequest hello = {};
+        const int64_t deadline = monotonic_ms() + 300;
+        const bool received = socket_recv_all(client, &command, sizeof(command), deadline) &&
+                              command == REX_XESS_IPC_CMD_HELLO &&
+                              socket_recv_all(client, &hello, sizeof(hello), deadline);
+        const bool authenticated = received && hello.magic == REX_XESS_IPC_MAGIC &&
+                                   hello.version == REX_XESS_IPC_VERSION &&
+                                   rex_xess_ipc_token_equal(hello.token, token);
+
+        RexXessIpcHelloReply reply = {};
+        reply.magic = REX_XESS_IPC_MAGIC;
+        reply.version = REX_XESS_IPC_VERSION;
+        reply.status = authenticated ? REX_XESS_IPC_OK : REX_XESS_IPC_ERROR_UNAUTHORIZED;
+        socket_send_all(client, &reply, sizeof(reply), monotonic_ms() + 300);
+
+        if (authenticated) {
+            close(client);
+            close(listen_fd);
+            return 0;
+        }
+        close(client);
+    }
+}
+
+bool expect_rejected(uint16_t port, bool send_hello, const RexXessIpcHelloRequest* hello, const char* label) {
+    const int client = connect_loopback(port);
+    if (client < 0) {
+        std::printf("FAIL: %s: cannot connect\n", label);
+        return false;
+    }
+    const int64_t deadline = monotonic_ms() + 4000;
+    if (send_hello && hello) {
+        const uint32_t command = REX_XESS_IPC_CMD_HELLO;
+        if (!socket_send_all(client, &command, sizeof(command), deadline) ||
+            !socket_send_all(client, hello, sizeof(*hello), deadline)) {
+            std::printf("FAIL: %s: cannot send HELLO\n", label);
+            close(client);
+            return false;
+        }
+    }
+    RexXessIpcHelloReply reply = {};
+    const bool received = socket_recv_all(client, &reply, sizeof(reply), deadline);
+    char trailing = 0;
+    const bool closed = !socket_recv_all(client, &trailing, sizeof(trailing), monotonic_ms() + 1000);
+    close(client);
+    if (!received || reply.magic != REX_XESS_IPC_MAGIC || reply.version != REX_XESS_IPC_VERSION ||
+        reply.status != REX_XESS_IPC_ERROR_UNAUTHORIZED) {
+        std::printf("FAIL: %s: expected UNAUTHORIZED reply\n", label);
+        return false;
+    }
+    if (!closed) {
+        std::printf("FAIL: %s: rogue socket was not closed\n", label);
+        return false;
+    }
+    std::printf("PASS: %s rejected with UNAUTHORIZED\n", label);
+    return true;
+}
+
+bool expect_authenticated(uint16_t port, const uint8_t token[REX_XESS_IPC_TOKEN_BYTES], const char* label) {
+    const int client = connect_loopback(port);
+    if (client < 0) {
+        std::printf("FAIL: %s: cannot connect\n", label);
+        return false;
+    }
+    const int64_t deadline = monotonic_ms() + 4000;
+    const uint32_t command = REX_XESS_IPC_CMD_HELLO;
+    RexXessIpcHelloRequest hello = {};
+    hello.magic = REX_XESS_IPC_MAGIC;
+    hello.version = REX_XESS_IPC_VERSION;
+    std::memcpy(hello.token, token, sizeof(hello.token));
+    RexXessIpcHelloReply reply = {};
+    const bool sent = socket_send_all(client, &command, sizeof(command), deadline) &&
+                      socket_send_all(client, &hello, sizeof(hello), deadline);
+    const bool received = sent && socket_recv_all(client, &reply, sizeof(reply), deadline);
+    close(client);
+    if (!received || reply.magic != REX_XESS_IPC_MAGIC || reply.version != REX_XESS_IPC_VERSION ||
+        reply.status != REX_XESS_IPC_OK) {
+        std::printf("FAIL: %s: authenticated peer was not accepted\n", label);
+        return false;
+    }
+    std::printf("PASS: %s authenticated\n", label);
+    return true;
+}
+
+struct ShimApi {
+    void* library = nullptr;
+    uint32_t (*abi_version)(void) = nullptr;
+    int (*probe)(const char*, RexXessShimProbe*) = nullptr;
+    RexXessShimContext* (*create)(const RexXessShimCreateDesc*, RexXessShimInfo*) = nullptr;
+    int (*execute)(RexXessShimContext*, const RexXessShimExecuteDesc*) = nullptr;
+    void (*destroy)(RexXessShimContext*) = nullptr;
+};
+
+bool load_shim_api(ShimApi* api) {
+    const std::string shim_path = executable_dir() + "/librex_xess_shim.so";
+    api->library = dlopen(shim_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!api->library) {
+        std::printf("FAIL: dlopen %s: %s\n", shim_path.c_str(), dlerror());
+        return false;
+    }
+    api->abi_version = (uint32_t(*)(void))dlsym(api->library, "rex_xess_shim_abi_version");
+    api->probe = (int (*)(const char*, RexXessShimProbe*))dlsym(api->library, "rex_xess_shim_probe");
+    api->create = (RexXessShimContext * (*)(const RexXessShimCreateDesc*, RexXessShimInfo*))
+        dlsym(api->library, "rex_xess_shim_create");
+    api->execute = (int (*)(RexXessShimContext*, const RexXessShimExecuteDesc*))
+        dlsym(api->library, "rex_xess_shim_execute");
+    api->destroy = (void (*)(RexXessShimContext*))dlsym(api->library, "rex_xess_shim_destroy");
+    if (!api->abi_version || !api->probe || !api->create || !api->execute || !api->destroy) {
+        std::printf("FAIL: shim exports missing\n");
+        return false;
+    }
+    return true;
+}
+
+bool check_live_shm(const char* dll_path) {
+    const int before = count_rex_xess_shm_entries();
+    if (before < 0) {
+        std::printf("FAIL: cannot scan /dev/shm\n");
+        return false;
+    }
+    if (before != 0) {
+        std::printf("FAIL: %d stale rex-xess-* entries in /dev/shm before create\n", before);
+        return false;
+    }
+
+    DeviceState state;
+    if (!create_device(&state)) {
+        std::printf("SKIP: live /dev/shm check (no Vulkan device)\n");
+        return true;
+    }
+
+    ShimApi api;
+    if (!load_shim_api(&api)) {
+        vkDestroyDevice(state.device, nullptr);
+        vkDestroyInstance(state.instance, nullptr);
+        return false;
+    }
+
+    RexXessShimCreateDesc desc = {};
+    desc.struct_size = sizeof(desc);
+    desc.instance = state.instance;
+    desc.physical_device = state.physical;
+    desc.device = state.device;
+    desc.get_instance_proc_addr = vkGetInstanceProcAddr;
+    desc.get_device_proc_addr = vkGetDeviceProcAddr;
+    desc.in_w = kInputW;
+    desc.in_h = kInputH;
+    desc.out_w = kOutputW;
+    desc.out_h = kOutputH;
+    desc.color_format = VK_FORMAT_R8G8B8A8_UNORM;
+    desc.depth_format = VK_FORMAT_D32_SFLOAT;
+    desc.mv_format = VK_FORMAT_R16G16_SFLOAT;
+    desc.quality_mode = REX_XESS_QUALITY_BALANCED;
+    desc.init_flags = REX_XESS_INIT_FLAG_LDR_INPUT_COLOR;
+    desc.host_pointers = 1;
+    desc.dll_path = dll_path;
+
+    RexXessShimInfo info = {};
+    RexXessShimContext* context = api.create(&desc, &info);
+    if (!context) {
+        std::printf("FAIL: live /dev/shm check: rex_xess_shim_create failed\n");
+        vkDestroyDevice(state.device, nullptr);
+        vkDestroyInstance(state.instance, nullptr);
+        return false;
+    }
+
+    bool ok = true;
+    const int active = count_rex_xess_shm_entries();
+    if (active != 0) {
+        std::printf("FAIL: %d rex-xess-* entries remain in /dev/shm while the context is active\n", active);
+        ok = false;
+    } else {
+        std::printf("PASS: no rex-xess-* entries in /dev/shm while the context is active\n");
+    }
+
+    api.destroy(context);
+    const int after = count_rex_xess_shm_entries();
+    if (after != 0) {
+        std::printf("FAIL: %d rex-xess-* entries remain in /dev/shm after destroy\n", after);
+        ok = false;
+    } else {
+        std::printf("PASS: no rex-xess-* entries in /dev/shm after destroy\n");
+    }
+
+    vkDestroyDevice(state.device, nullptr);
+    vkDestroyInstance(state.instance, nullptr);
+    return ok;
+}
+
+int run_security_self_test(const char* dll_path) {
+    const int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (listen_fd < 0) {
+        std::printf("FAIL: cannot create mock listener socket\n");
+        return 1;
+    }
+    int one = 1;
+    setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    sockaddr_in address = {};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    address.sin_port = 0;
+    if (bind(listen_fd, (sockaddr*)&address, sizeof(address)) != 0 || listen(listen_fd, 8) != 0) {
+        std::printf("FAIL: cannot bind mock listener\n");
+        close(listen_fd);
+        return 1;
+    }
+    socklen_t length = sizeof(address);
+    if (getsockname(listen_fd, (sockaddr*)&address, &length) != 0) {
+        std::printf("FAIL: cannot read mock listener port\n");
+        close(listen_fd);
+        return 1;
+    }
+    const uint16_t port = ntohs(address.sin_port);
+
+    uint8_t token[REX_XESS_IPC_TOKEN_BYTES] = {};
+    for (int i = 0; i < REX_XESS_IPC_TOKEN_BYTES; i++) token[i] = (uint8_t)(i * 7 + 11);
+
+    const pid_t server = fork();
+    if (server == 0) _exit(run_mock_server(listen_fd, token));
+    if (server < 0) {
+        std::printf("FAIL: cannot fork mock server\n");
+        close(listen_fd);
+        return 1;
+    }
+    close(listen_fd);
+
+    bool ok = true;
+
+    ok = expect_rejected(port, false, nullptr, "silent peer (auth timeout)") && ok;
+
+    RexXessIpcHelloRequest wrong = {};
+    wrong.magic = REX_XESS_IPC_MAGIC;
+    wrong.version = REX_XESS_IPC_VERSION;
+    std::memcpy(wrong.token, token, sizeof(wrong.token));
+    wrong.token[0] ^= 0xFF;
+    ok = expect_rejected(port, true, &wrong, "peer with wrong token") && ok;
+
+    RexXessIpcHelloRequest bad_version = wrong;
+    bad_version.version = REX_XESS_IPC_VERSION + 1;
+    std::memcpy(bad_version.token, token, sizeof(bad_version.token));
+    ok = expect_rejected(port, true, &bad_version, "peer with bad version") && ok;
+
+    ok = expect_authenticated(port, token, "peer with correct token") && ok;
+
+    int status = 0;
+    while (waitpid(server, &status, 0) < 0 && errno == EINTR) {
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        std::printf("FAIL: mock server did not finish cleanly (status %d)\n", status);
+        ok = false;
+    }
+
+    if (dll_path && *dll_path && access(dll_path, R_OK) == 0) {
+        ok = check_live_shm(dll_path) && ok;
+    } else {
+        std::printf("SKIP: live /dev/shm check (no libxess.dll available)\n");
+    }
+
+    if (ok) {
+        std::printf("\nPASS: XeSS IPC security self-test\n");
+        return 0;
+    }
+    std::printf("\nFAIL: XeSS IPC security self-test\n");
+    return 1;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     if (!std::getenv("WINEDEBUG")) setenv("WINEDEBUG", "-all", 1);
 
-    const char* dll_path = argc > 1 ? argv[1] : std::getenv("REX_XESS_LIB");
+    const char* dll_path = nullptr;
+    bool security_self_test = false;
+    for (int i = 1; i < argc; i++) {
+        if (std::strcmp(argv[i], "--security-self-test") == 0) {
+            security_self_test = true;
+        } else if (!dll_path) {
+            dll_path = argv[i];
+        }
+    }
+    if (!dll_path || !*dll_path) dll_path = std::getenv("REX_XESS_LIB");
+    if (security_self_test) return run_security_self_test(dll_path);
     if (!dll_path || !*dll_path) {
         std::printf("FAIL: no libxess.dll path; pass it as argv[1] or set REX_XESS_LIB\n");
         return 1;
     }
 
-    const std::string shim_path = executable_dir() + "/librex_xess_shim.so";
-    void* library = dlopen(shim_path.c_str(), RTLD_NOW | RTLD_LOCAL);
-    if (!library) {
-        std::printf("FAIL: dlopen %s: %s\n", shim_path.c_str(), dlerror());
-        return 1;
-    }
-    auto abi_version = (uint32_t(*)(void))dlsym(library, "rex_xess_shim_abi_version");
-    auto probe = (int (*)(const char*, RexXessShimProbe*))dlsym(library, "rex_xess_shim_probe");
-    auto create = (RexXessShimContext * (*)(const RexXessShimCreateDesc*, RexXessShimInfo*))
-        dlsym(library, "rex_xess_shim_create");
-    auto execute = (int (*)(RexXessShimContext*, const RexXessShimExecuteDesc*))
-        dlsym(library, "rex_xess_shim_execute");
-    auto destroy = (void (*)(RexXessShimContext*))dlsym(library, "rex_xess_shim_destroy");
-    if (!abi_version || !probe || !create || !execute || !destroy) {
-        std::printf("FAIL: shim exports missing\n");
-        return 1;
-    }
-    std::printf("PASS: dlopen librex_xess_shim.so (Linux ELF), ABI %u\n", abi_version());
+    ShimApi api;
+    if (!load_shim_api(&api)) return 1;
+    std::printf("PASS: dlopen librex_xess_shim.so (Linux ELF), ABI %u\n", api.abi_version());
 
     RexXessShimProbe probe_result = {};
     probe_result.struct_size = sizeof(probe_result);
-    if (!probe(dll_path, &probe_result)) {
+    if (!api.probe(dll_path, &probe_result)) {
         std::printf("FAIL: probe %s: %s\n", dll_path, probe_result.message);
         return 1;
     }
@@ -456,7 +809,7 @@ int main(int argc, char** argv) {
     create_desc.dll_path = dll_path;
 
     RexXessShimInfo info = {};
-    RexXessShimContext* context = create(&create_desc, &info);
+    RexXessShimContext* context = api.create(&create_desc, &info);
     if (!context) {
         std::printf("FAIL: rex_xess_shim_create\n");
         return 1;
@@ -468,6 +821,13 @@ int main(int argc, char** argv) {
                 info.output_h);
 
     bool ok = true;
+    const int active_shm = count_rex_xess_shm_entries();
+    if (active_shm != 0) {
+        std::printf("FAIL: %d rex-xess-* entries remain in /dev/shm while the context is active\n", active_shm);
+        ok = false;
+    } else {
+        std::printf("PASS: no rex-xess-* entries in /dev/shm while the context is active\n");
+    }
     if (version != kExpectedXessVersion) {
         std::printf("FAIL: expected xessGetVersion %s, got %s\n", kExpectedXessVersion, version.c_str());
         ok = false;
@@ -519,7 +879,7 @@ int main(int argc, char** argv) {
         exec.out_total_us = &helper_total_us;
 
         const auto started = std::chrono::steady_clock::now();
-        const int rc = execute(context, &exec);
+        const int rc = api.execute(context, &exec);
         const auto finished = std::chrono::steady_clock::now();
         const double elapsed =
             std::chrono::duration_cast<std::chrono::microseconds>(finished - started).count() / 1000.0;
@@ -565,7 +925,14 @@ int main(int argc, char** argv) {
 
     if (hashes.size() != kFrameCount) ok = false;
 
-    destroy(context);
+    api.destroy(context);
+    const int after_shm = count_rex_xess_shm_entries();
+    if (after_shm != 0) {
+        std::printf("FAIL: %d rex-xess-* entries remain in /dev/shm after destroy\n", after_shm);
+        ok = false;
+    } else {
+        std::printf("PASS: no rex-xess-* entries in /dev/shm after destroy\n");
+    }
     vkUnmapMemory(state.device, staging_memory);
     vkDestroyBuffer(state.device, staging_buffer, nullptr);
     vkFreeMemory(state.device, staging_memory, nullptr);
