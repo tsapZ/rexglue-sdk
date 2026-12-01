@@ -26,6 +26,7 @@
 #include "draw_input.h"
 #include "graphics_system.h"
 #include "resolve_guest_memory.h"
+#include "temporal_inputs.h"
 
 REXCVAR_DEFINE_STRING(native_frame_timing_path, "", "GPU/Native",
                       "Optional CSV for native Vulkan guest-output frame timing");
@@ -34,6 +35,9 @@ REXCVAR_DEFINE_INT32(native_pipeline_creation_threads, -1, "GPU/Native",
                      "half the logical processors, at most 8; 0 creates them synchronously)")
     .range(-1, 32)
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_BOOL(native_temporal_jitter, false, "GPU/Native",
+                    "Apply a Halton (2,3) sub-pixel jitter to full-screen 3D scene draws for a "
+                    "temporal upscaler. Off until the upscaler activates it.");
 REXCVAR_DECLARE(bool, present_use_actual_aspect);
 REXCVAR_DECLARE(bool, readback_memexport_fast);
 REXCVAR_DECLARE(std::string, resolution);
@@ -587,6 +591,7 @@ void NativeCommandProcessor::ShutdownContext() {
   pipeline_creation_.reset();
   draw_bindings_.clear();
   presented_.reset();
+  last_scene_depth_.reset();
   target_cache_.reset();
   texture_cache_.reset();
   SavePipelineCache();
@@ -601,6 +606,9 @@ void NativeCommandProcessor::ShutdownContext() {
   color_resolve_.reset();
   depth_resolve_.reset();
   output_gamma_.reset();
+  temporal_pass_.reset();
+  has_temporal_swap_time_ = false;
+  last_temporal_extent_ = {};
   translator_.reset();
   active_vertex_shader_ = active_pixel_shader_ = nullptr;
   // Fold the current window into the lifetime totals so the shutdown line reports the whole run.
@@ -1223,6 +1231,7 @@ void NativeCommandProcessor::ClearCachesKeepingPipelines(bool keep_pipelines) {
   pending_kept_textures_.clear();
   pending_kept_images_.clear();
   presented_.reset();
+  last_scene_depth_.reset();
   InvalidateGpuMemory();
   view_purger_.context = nullptr;
   if (keep_pipelines) {
@@ -2226,6 +2235,29 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
         return false;
       }
       draw.depth = depth_target;
+    }
+    if (draw.depth) {
+      const VkExtent2D scene_extent = draw.depth->extent();
+      const bool depth_test_or_write =
+          depth.depthTestEnable || depth.depthWriteEnable || depth.stencilTestEnable;
+      if (ShouldJitterDraw(true, depth_test_or_write, input.viewport.xy_extent[0],
+                           input.viewport.xy_extent[1], scene_extent.width,
+                           scene_extent.height)) {
+        if (last_scene_depth_.get() != draw.depth) {
+          last_scene_depth_ = FindTarget(
+              depth_tile, dimensions.surface_pitch, dimensions.msaa_samples, input.depth_format,
+              VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, false, used_height,
+              draw_scaled);
+        }
+        if (REXCVAR_GET(native_temporal_jitter)) {
+          const uint32_t output_width =
+              temporal_output_width_ ? temporal_output_width_ : scene_extent.width;
+          const auto jitter = ComputeTemporalJitterPixels(uint32_t(guest_frame_count()),
+                                                          scene_extent.width, output_width);
+          ApplyTemporalJitterToNdcOffset(input.system.ndc_offset, jitter[0], jitter[1],
+                                         scene_extent.width, scene_extent.height);
+        }
+      }
     }
     PreuploadedConstants preuploaded_constants{};
     if (!PreparePreuploadedConstants(input, vs, ps, use_shared_vertices, preuploaded_constants)) {
@@ -4588,6 +4620,8 @@ void NativeCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t width,
   const uint32_t scaled_height = height * sy;
   const VkExtent2D output_extent =
       GetSwapOutputExtent({scaled_width, scaled_height}, resolved_extent);
+  temporal_output_width_ = output_extent.width;
+  temporal_output_height_ = output_extent.height;
   uint32_t display_width = width;
   uint32_t display_height = height;
   if (REXCVAR_GET(present_use_actual_aspect)) {
@@ -4609,13 +4643,41 @@ void NativeCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t width,
   if (time_swap) {
     swap_start = std::chrono::steady_clock::now();
   }
+  ui::Presenter::GuestOutputRefreshContext::TemporalState temporal_state{};
+  const auto now = std::chrono::steady_clock::now();
+  if (has_temporal_swap_time_) {
+    const float delta_ms =
+        std::chrono::duration<float, std::milli>(now - last_temporal_swap_time_).count();
+    temporal_state.frame_time_delta_ms = std::clamp(delta_ms, 1.0f, 100.0f);
+  }
+  const bool resolution_changed = last_temporal_extent_.width != output_extent.width ||
+                                  last_temporal_extent_.height != output_extent.height;
+  temporal_state.reset = !has_temporal_swap_time_ || resolution_changed;
+  last_temporal_swap_time_ = now;
+  has_temporal_swap_time_ = true;
+  last_temporal_extent_ = output_extent;
+  if (last_scene_depth_ && last_scene_depth_->depth_view() != VK_NULL_HANDLE &&
+      last_scene_depth_->extent().width >= output_extent.width &&
+      last_scene_depth_->extent().height >= output_extent.height) {
+    temporal_state.depth_valid = true;
+    temporal_state.inverted_depth = false;
+    temporal_state.depth_is_linear = false;
+    if (REXCVAR_GET(native_temporal_jitter)) {
+      const auto jitter = ComputeTemporalJitterPixels(
+          uint32_t(guest_frame_count()), last_scene_depth_->extent().width, output_extent.width);
+      temporal_state.jitter_x = jitter[0];
+      temporal_state.jitter_y = jitter[1];
+    }
+  }
   const bool ready = presenter && output_extent.width && output_extent.height &&
                      presenter->RefreshGuestOutput(
                          output_extent.width, output_extent.height, display_width, display_height,
                          [this, output_extent,
                           frontbuffer_ptr](ui::Presenter::GuestOutputRefreshContext& context) {
                            return RenderGuestOutput(context, output_extent, frontbuffer_ptr);
-                         });
+                         },
+                         temporal_state);
+  last_scene_depth_.reset();
   if (time_swap) {
     stats_.swap_us += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
                                    std::chrono::steady_clock::now() - swap_start)
@@ -5093,6 +5155,46 @@ bool NativeCommandProcessor::RenderGuestOutput(ui::Presenter::GuestOutputRefresh
   barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
   vk.vkCmdPipelineBarrier(command_buffer_, output_stage, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0,
                           0, nullptr, 0, nullptr, 1, &barrier);
+  if (output.depth_image() != VK_NULL_HANDLE && output.depth_image_view() != VK_NULL_HANDLE &&
+      output.temporal_state().depth_valid && last_scene_depth_ &&
+      last_scene_depth_->initialized() && last_scene_depth_->depth_view() != VK_NULL_HANDLE) {
+    if (!temporal_pass_) {
+      auto pass = std::make_unique<TemporalInputPass>(*vulkan_device_);
+      if (pass->Initialize()) {
+        temporal_pass_ = std::move(pass);
+      }
+    }
+    if (temporal_pass_) {
+      KeepAliveImage(last_scene_depth_);
+      last_scene_depth_->Transition(command_buffer_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                    VK_ACCESS_SHADER_READ_BIT);
+      VkImageMemoryBarrier depth_barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+      depth_barrier.srcQueueFamilyIndex = depth_barrier.dstQueueFamilyIndex =
+          VK_QUEUE_FAMILY_IGNORED;
+      depth_barrier.image = output.depth_image();
+      depth_barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+      depth_barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+      depth_barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+      depth_barrier.srcAccessMask = 0;
+      depth_barrier.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+      vk.vkCmdPipelineBarrier(command_buffer_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1,
+                              &depth_barrier);
+      const bool msaa = last_scene_depth_->samples() != VK_SAMPLE_COUNT_1_BIT;
+      temporal_pass_->RecordDepthToR32F(command_buffer_, last_scene_depth_->depth_view(),
+                                        output.depth_image_view(), extent, msaa,
+                                        output.temporal_state().inverted_depth, current_frame_);
+      depth_barrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+      depth_barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+      depth_barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+      depth_barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+      vk.vkCmdPipelineBarrier(
+          command_buffer_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0,
+          nullptr, 0, nullptr, 1, &depth_barrier);
+    }
+  }
   if (!SubmitCommands()) {
     return false;
   }

@@ -84,6 +84,22 @@ SHADERS = (
         (Variant("kDepthResolve"), Variant("kDepthResolveMsaa", ("MULTISAMPLE",))),
     ),
     Shader(
+        "depth_to_r32f.comp",
+        "depth_to_r32f_spirv.h",
+        "glslangValidator",
+        "comp",
+        ("-g0",),
+        (Variant("kDepthToR32f"), Variant("kDepthToR32fMsaa", ("MULTISAMPLE",))),
+    ),
+    Shader(
+        "camera_motion.comp",
+        "camera_motion_spirv.h",
+        "glslangValidator",
+        "comp",
+        ("-g0",),
+        (Variant("kCameraMotion"),),
+    ),
+    Shader(
         "edram_depth_clear.frag",
         "edram_depth_clear_spirv.h",
         "glslangValidator",

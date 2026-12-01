@@ -1,0 +1,62 @@
+#version 450
+
+// Camera-only motion vectors for a temporal upscaler. Reconstructs each pixel's
+// view-space position from the R32_SFLOAT depth with the current inverse
+// view-projection matrix, reprojects it through the previous frame's
+// view-projection, and writes the offset in render pixels. Sky/far-plane
+// samples and non-finite matrices produce zero motion.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D depth_r32f;
+layout(rg16f, set = 0, binding = 1) uniform writeonly image2D motion;
+layout(push_constant) uniform Params {
+  mat4 inv_curr_vp;
+  mat4 prev_vp;
+} params;
+
+bool finite(float value) { return !isnan(value) && !isinf(value); }
+
+bool valid_matrix(mat4 matrix) {
+  for (int column = 0; column < 4; ++column) {
+    for (int row = 0; row < 4; ++row) {
+      if (!finite(matrix[column][row])) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+void store_zero(ivec2 pixel) { imageStore(motion, pixel, vec4(0.0)); }
+
+void main() {
+  ivec2 size = imageSize(motion);
+  ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+  if (pixel.x >= size.x || pixel.y >= size.y) {
+    return;
+  }
+  if (!valid_matrix(params.inv_curr_vp) || !valid_matrix(params.prev_vp)) {
+    store_zero(pixel);
+    return;
+  }
+  vec2 uv = (vec2(pixel) + 0.5) / vec2(size);
+  float depth = texelFetch(depth_r32f, pixel, 0).r;
+  // Also catches NaN depth, which must not generate a motion vector.
+  if (!(depth < 0.9999)) {
+    store_zero(pixel);
+    return;
+  }
+  vec2 ndc = uv * 2.0 - 1.0;
+  vec4 world = params.inv_curr_vp * vec4(ndc, depth, 1.0);
+  if (abs(world.w) < 1e-9) {
+    store_zero(pixel);
+    return;
+  }
+  vec3 world_position = world.xyz / world.w;
+  vec4 prev_clip = params.prev_vp * vec4(world_position, 1.0);
+  if (prev_clip.w <= 0.0) {
+    store_zero(pixel);
+    return;
+  }
+  vec2 prev_uv = (prev_clip.xy / prev_clip.w) * 0.5 + 0.5;
+  imageStore(motion, pixel, vec4((prev_uv - uv) * vec2(size), 0.0, 0.0));
+}

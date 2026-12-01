@@ -187,6 +187,7 @@ if(REXGLUE_BUILD_NATIVE_GPU)
         native/image_readback.cpp
         native/shared_vertex_memory.cpp
         native/target_cache.cpp
+        native/temporal_pass.cpp
         native/texture_cache.cpp
         ${REXGPU_NATIVE_BASE_SOURCES}
         ${REXGPU_XENOS_SPIRV_SOURCES}

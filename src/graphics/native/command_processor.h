@@ -2,6 +2,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <future>
 #include <fstream>
@@ -32,6 +33,7 @@
 #include "pipeline_creation.h"
 #include "shared_vertex_memory.h"
 #include "target_cache.h"
+#include "temporal_pass.h"
 #include "texture_cache.h"
 
 namespace rex::graphics::native {
@@ -555,6 +557,15 @@ class NativeCommandProcessor : public CommandProcessor {
   std::vector<uint32_t> current_run_vertex_read_dirty_words_;
   std::array<ColorImage*, xenos::kMaxColorRenderTargets> last_run_colors_{};
   ColorImage* last_run_depth_ = nullptr;
+  // The depth attachment of the last full-screen 3D scene draw, for the temporal upscaler. Kept as
+  // a shared_ptr so target eviction before IssueSwap cannot dangle; cleared at the end of each
+  // swap and whenever the target cache is cleared.
+  std::shared_ptr<ColorImage> last_scene_depth_;
+  uint32_t temporal_output_width_ = 0;
+  uint32_t temporal_output_height_ = 0;
+  VkExtent2D last_temporal_extent_{};
+  std::chrono::steady_clock::time_point last_temporal_swap_time_{};
+  bool has_temporal_swap_time_ = false;
 
   std::vector<FrameCommand> pending_;
   std::vector<DrawPass> pending_passes_;
@@ -577,6 +588,7 @@ class NativeCommandProcessor : public CommandProcessor {
   std::unique_ptr<OutputGamma> output_gamma_;
   std::unique_ptr<DepthResolve> depth_resolve_;
   std::unique_ptr<ColorResolve> color_resolve_;
+  std::unique_ptr<TemporalInputPass> temporal_pass_;
   std::ofstream frame_timing_;
   void LogFrameTiming(const FrameTiming& frame, const char* result);
   bool reported_frame_ = false;

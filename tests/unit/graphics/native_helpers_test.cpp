@@ -12,6 +12,7 @@
 #include "../../../src/graphics/native/host_helpers.h"
 #include "../../../src/graphics/native/memexport_tracker.h"
 #include "../../../src/graphics/native/resolve_guest_memory.h"
+#include "../../../src/graphics/native/temporal_inputs.h"
 
 using namespace rex::graphics;
 
@@ -1069,4 +1070,72 @@ TEST_CASE("Native memexport tracker spans segments when adding erasing and shado
     CHECK(segments[0].shadow[3] == 3);
     CHECK(segments[1].shadow[1] == 5);
   }
+}
+
+TEST_CASE("Native Halton jitter spans a bounded non-repeating phase window", "[gpu][native]") {
+  using namespace rex::graphics::native;
+  CHECK(HaltonSequence(0, 2) == 0.0);
+  CHECK(HaltonSequence(1, 2) == Catch::Approx(0.5));
+  CHECK(HaltonSequence(1, 3) == Catch::Approx(1.0 / 3.0));
+  CHECK(HaltonSequence(2, 2) == Catch::Approx(0.25));
+  CHECK(HaltonSequence(2, 3) == Catch::Approx(2.0 / 3.0));
+  CHECK(HaltonSequence(3, 2) == Catch::Approx(0.75));
+  CHECK(HaltonSequence(3, 3) == Catch::Approx(1.0 / 9.0));
+
+  // A 1:1 render/output ratio uses the minimum eight-phase window.
+  std::array<std::array<float, 2>, 8> jitters{};
+  for (uint32_t frame = 0; frame < jitters.size(); ++frame) {
+    jitters[frame] = ComputeTemporalJitterPixels(frame, 1920, 1920);
+    CHECK(jitters[frame][0] >= -0.5f);
+    CHECK(jitters[frame][0] <= 0.5f);
+    CHECK(jitters[frame][1] >= -0.5f);
+    CHECK(jitters[frame][1] <= 0.5f);
+    for (uint32_t earlier = 0; earlier < frame; ++earlier) {
+      CHECK_FALSE((jitters[frame][0] == jitters[earlier][0] &&
+                   jitters[frame][1] == jitters[earlier][1]));
+    }
+  }
+  CHECK(ComputeTemporalJitterPixels(8, 1920, 1920) == jitters[0]);
+
+  // ceil(8 * (output/render)^2) grows the window before it clamps at 64.
+  CHECK(ComputeTemporalJitterPixels(32, 1280, 2560) ==
+        ComputeTemporalJitterPixels(0, 1280, 2560));
+  CHECK(ComputeTemporalJitterPixels(64, 640, 2560) ==
+        ComputeTemporalJitterPixels(0, 640, 2560));
+  CHECK(ComputeTemporalJitterPixels(0, 0, 1920) == std::array<float, 2>{0.0f, 0.0f});
+}
+
+TEST_CASE("Native temporal jitter composes into the guest NDC offset", "[gpu][native]") {
+  using namespace rex::graphics::native;
+  float offset[2] = {0.25f, -0.5f};
+  ApplyTemporalJitterToNdcOffset(offset, 0.5f, -0.25f, 1920, 1080);
+  CHECK(offset[0] == Catch::Approx(0.25f + 2.0f * 0.5f / 1920.0f));
+  CHECK(offset[1] == Catch::Approx(-0.5f + 2.0f * -0.25f / 1080.0f));
+
+  // Missing reference dimensions leave the offset untouched instead of dividing by zero.
+  float unchanged[2] = {1.0f, 2.0f};
+  ApplyTemporalJitterToNdcOffset(unchanged, 0.5f, 0.5f, 0, 0);
+  CHECK(unchanged[0] == 1.0f);
+  CHECK(unchanged[1] == 2.0f);
+}
+
+TEST_CASE("Native temporal jitter only classifies full-screen 3D draws", "[gpu][native]") {
+  using namespace rex::graphics::native;
+  CHECK_FALSE(ShouldJitterDraw(false, true, 1920, 1080, 1920, 1080));
+  CHECK_FALSE(ShouldJitterDraw(true, false, 1920, 1080, 1920, 1080));
+  CHECK_FALSE(ShouldJitterDraw(true, true, 0, 1080, 1920, 1080));
+  CHECK_FALSE(ShouldJitterDraw(true, true, 1920, 0, 1920, 1080));
+  CHECK_FALSE(ShouldJitterDraw(true, true, 1280, 720, 1920, 1080));
+  CHECK(ShouldJitterDraw(true, true, 1920, 1080, 1920, 1080));
+}
+
+TEST_CASE("Native temporal history resets on first frame, resize, depth or stall",
+          "[gpu][native]") {
+  using namespace rex::graphics::native;
+  CHECK(ShouldResetTemporalHistory(0, 0, 1920, 1080, false, 16.0f));
+  CHECK(ShouldResetTemporalHistory(1920, 1080, 1280, 720, false, 16.0f));
+  CHECK(ShouldResetTemporalHistory(1920, 1080, 1920, 1080, true, 16.0f));
+  CHECK_FALSE(ShouldResetTemporalHistory(1920, 1080, 1920, 1080, false, 16.0f));
+  CHECK_FALSE(ShouldResetTemporalHistory(1920, 1080, 1920, 1080, false, 500.0f));
+  CHECK(ShouldResetTemporalHistory(1920, 1080, 1920, 1080, false, 500.5f));
 }
