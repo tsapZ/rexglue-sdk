@@ -1087,6 +1087,13 @@ void NativeCommandProcessor::DrainMemoryInvalidations() {
 }
 
 void NativeCommandProcessor::InvalidateGpuMemory() {
+  // The caches are dropped only once nothing on the GPU still reads what they own: the fallback
+  // textures are cleared again by the next commands from an undefined layout, and the textures
+  // evicted here may be sampled by frames that are still in flight. ClearCachesKeepingPipelines
+  // already waited, so this is a no-op there.
+  if (vulkan_device_) {
+    WaitForAllSubmissions();
+  }
   if (texture_cache_) {
     texture_cache_->InvalidateAll();
   }

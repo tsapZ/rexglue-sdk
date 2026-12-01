@@ -93,7 +93,8 @@ class NativeTextureCache {
   // the resolves they overlap that were armed before them.
   void InvalidateWrittenRanges(std::span<const PhysicalRange> ranges,
                                std::span<const SequencedRange> writes);
-  // Drops every texture and resolve, keeping samplers.
+  // Drops every texture and resolve, keeping samplers. The caller has waited for the submissions
+  // that may still read them.
   void InvalidateAll();
   void ClearSamplers();
   void PruneResolvedDependents();
