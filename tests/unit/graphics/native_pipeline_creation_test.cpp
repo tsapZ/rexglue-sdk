@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <stdexcept>
 #include <thread>
 #include <vector>
 
@@ -248,4 +249,69 @@ TEST_CASE("Native pipeline queue drains on shutdown", "[gpu][native]") {
   }
   // The destructor waits for the jobs it accepted, so none may still touch the cache.
   CHECK(created.load() == kJobCount);
+}
+
+TEST_CASE("Native pipeline queue fails a job whose creator throws", "[gpu][native]") {
+  native::PipelineCreationQueue queue(1, [](native::PendingPipeline& job) {
+    job.Begin();
+    throw std::runtime_error("creator failed");
+  });
+  REQUIRE(queue.thread_count() >= 1);
+  auto job = std::make_shared<native::PendingPipeline>(MakeKey(0xA000));
+  std::atomic<uint32_t> waiting{0};
+  std::atomic<uint32_t> failed{0};
+  std::atomic<uint32_t> wrong_pipeline{0};
+  auto wait = [&]() {
+    ++waiting;
+    VkPipeline pipeline = FakePipeline(0x1);
+    uint64_t wait_ns = 0;
+    if (!job->Wait(pipeline, wait_ns)) {
+      ++failed;
+    }
+    if (pipeline != VK_NULL_HANDLE) {
+      ++wrong_pipeline;
+    }
+  };
+  std::thread first(wait);
+  std::thread second(wait);
+  while (waiting.load() < 2) {
+    std::this_thread::yield();
+  }
+  queue.Push(job);
+  queue.WaitAll();
+  first.join();
+  second.join();
+  // The exception is reported as a failed pipeline and wakes every waiter.
+  CHECK(failed.load() == 2);
+  CHECK(wrong_pipeline.load() == 0);
+  CHECK(job->pipeline_handle() == VK_NULL_HANDLE);
+  uint64_t creation_ns = 0;
+  bool created = true;
+  REQUIRE(job->TakeStats(creation_ns, created));
+  CHECK_FALSE(created);
+  CHECK(creation_ns == 0);
+}
+
+TEST_CASE("Native pipeline queue keeps a job result completed before the creator throws",
+          "[gpu][native]") {
+  native::PipelineCreationQueue queue(1, [](native::PendingPipeline& job) {
+    job.Begin();
+    job.Complete(FakePipeline(0xABCD), false, 7);
+    throw std::runtime_error("after complete");
+  });
+  REQUIRE(queue.thread_count() >= 1);
+  auto job = std::make_shared<native::PendingPipeline>(MakeKey(0xB000));
+  queue.Push(job);
+  queue.WaitAll();
+  // The exception handler's failed Complete must not overwrite the published result.
+  VkPipeline pipeline = VK_NULL_HANDLE;
+  uint64_t wait_ns = 0;
+  CHECK(job->Wait(pipeline, wait_ns));
+  CHECK(pipeline == FakePipeline(0xABCD));
+  CHECK(job->pipeline_handle() == FakePipeline(0xABCD));
+  uint64_t creation_ns = 0;
+  bool created = false;
+  REQUIRE(job->TakeStats(creation_ns, created));
+  CHECK(created);
+  CHECK(creation_ns == 7);
 }

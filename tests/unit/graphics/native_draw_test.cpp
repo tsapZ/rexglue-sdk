@@ -2450,3 +2450,440 @@ TEST_CASE("Native index cache recycles the chunk with the least live data", "[gp
   CHECK(native::PickIndexChunkToDrain(mixed) == size_t(2));
   CHECK_FALSE(native::PickIndexChunkToDrain(std::vector<IndexChunkUse>{}).has_value());
 }
+
+TEST_CASE("Native bitmap range walk masks exactly the requested entries", "[gpu][native]") {
+  // A fixed-size bitmap of four 64-entry words holds 256 entries.
+  using Bitmap = std::array<uint64_t, 4>;
+  constexpr uint32_t kBitCount = 256;
+
+  struct VisitedWord {
+    uint32_t word;
+    uint64_t mask;
+  };
+  struct MaskMismatch {
+    uint32_t first = 0;
+    uint32_t count = 0;
+    uint32_t word = 0;
+    uint64_t got = 0;
+    uint64_t want = 0;
+  };
+
+  // The bits of [first, first + count) clamped to the bitmap, built one bit at a time.
+  const auto reference_mask = [](uint32_t first, uint32_t count, uint32_t word) {
+    uint64_t mask = 0;
+    const uint64_t end = std::min<uint64_t>(uint64_t(first) + count, kBitCount);
+    for (uint64_t entry = first; entry < end; ++entry) {
+      if ((entry >> 6) == word) {
+        mask |= UINT64_C(1) << (entry & 63);
+      }
+    }
+    return mask;
+  };
+
+  // Every mask is compared, but the failures are aggregated so the known first-word
+  // over-masking does not print thousands of individual assertions.
+  size_t mismatch_count = 0;
+  MaskMismatch first_mismatch;
+
+  for (uint32_t first = 0; first <= 130; ++first) {
+    for (uint32_t count = 0; count <= 130; ++count) {
+      const Bitmap words{};
+      std::vector<VisitedWord> visited;
+      native::ForEachBitmapRangeWord(words, first, count, [&](uint32_t word, uint64_t mask) {
+        visited.push_back({word, mask});
+      });
+
+      const uint64_t end = std::min<uint64_t>(uint64_t(first) + count, kBitCount);
+      std::vector<uint32_t> expected_words;
+      if (end > first) {
+        for (uint32_t word = 0; word < words.size(); ++word) {
+          const uint64_t word_first = uint64_t(word) << 6;
+          if (first < word_first + 64 && end > word_first) {
+            expected_words.push_back(word);
+          }
+        }
+      }
+      std::vector<uint32_t> visited_words;
+      for (const VisitedWord& entry : visited) {
+        visited_words.push_back(entry.word);
+        const uint64_t want = reference_mask(first, count, entry.word);
+        if (entry.mask != want) {
+          ++mismatch_count;
+          if (mismatch_count == 1) {
+            first_mismatch = {first, count, entry.word, entry.mask, want};
+          }
+        }
+      }
+      INFO("first=" << first << " count=" << count);
+      CHECK(visited_words == expected_words);
+    }
+  }
+
+  // Bits 32-63 must be reachable: a range inside the upper half of word 0 produces a
+  // 64-bit mask, not a truncated 32-bit one.
+  {
+    const Bitmap words{};
+    std::vector<VisitedWord> visited;
+    native::ForEachBitmapRangeWord(words, 32, 32, [&](uint32_t word, uint64_t mask) {
+      visited.push_back({word, mask});
+    });
+    REQUIRE(visited.size() == 1);
+    CHECK(visited[0].word == 0);
+    CHECK(visited[0].mask == (UINT64_C(0xFFFFFFFF) << 32));
+  }
+
+  CAPTURE(first_mismatch.first, first_mismatch.count, first_mismatch.word, first_mismatch.got,
+          first_mismatch.want);
+  CHECK(mismatch_count == 0);
+}
+
+TEST_CASE("Native page bitmap predicates match a bit-by-bit oracle", "[gpu][native]") {
+  const auto bit_is_set = [](const std::vector<uint64_t>& words, uint32_t bit) {
+    return ((words[bit >> 6] >> (bit & 63)) & 1u) != 0;
+  };
+  const auto reference_any = [&](const std::vector<uint64_t>& words, uint32_t first,
+                                 uint32_t count) {
+    if (!count || words.empty()) {
+      return false;
+    }
+    const uint64_t limit = uint64_t(words.size()) * 64;
+    const uint64_t end = std::min<uint64_t>(uint64_t(first) + count, limit);
+    for (uint64_t bit = first; bit < end; ++bit) {
+      if (bit_is_set(words, uint32_t(bit))) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const auto reference_all = [&](const std::vector<uint64_t>& words, uint32_t first,
+                                 uint32_t count) {
+    if (!count) {
+      return true;
+    }
+    const uint32_t limit = uint32_t(words.size() * 64);
+    if (first >= limit || count > limit - first) {
+      return false;
+    }
+    for (uint32_t bit = first; bit < first + count; ++bit) {
+      if (!bit_is_set(words, bit)) {
+        return false;
+      }
+    }
+    return true;
+  };
+  const auto check_range = [&](const std::vector<uint64_t>& words, uint32_t first,
+                               uint32_t count) {
+    INFO("first=" << first << " count=" << count);
+    CHECK(native::HasAnyPageBitSet(words, first, count) == reference_any(words, first, count));
+    CHECK(native::AtomicHasAnyPageBitSet(words, first, count) ==
+          reference_any(words, first, count));
+    CHECK(native::AreAllPageBitsSet(words, first, count) == reference_all(words, first, count));
+  };
+
+  const std::array<uint32_t, 19> first_pages{0,   1,   2,   31,  32,  61,  62,  63,  64,  65,
+                                             66,  127, 128, 190, 250, 254, 255, 256, 300};
+  const std::array<uint32_t, 13> counts{0, 1, 2, 3, 7, 32, 63, 64, 65, 100, 130, 256, 300};
+
+  std::vector<uint64_t> words(4, 0);
+  native::SetPageRangeBits(words, 1, 3);    // 1..3
+  native::SetPageRangeBits(words, 62, 8);   // 62..69, crossing the word 0->1 boundary
+  native::SetPageRangeBits(words, 130, 5);  // a partial word 2
+  native::SetPageRangeBits(words, 250, 6);  // a partial last word, clamped at the end
+
+  for (uint32_t first : first_pages) {
+    for (uint32_t count : counts) {
+      check_range(words, first, count);
+    }
+  }
+
+  // Explicit corners for the predicates.
+  CHECK(native::HasAnyPageBitSet(words, 1, 1));
+  CHECK(native::HasAnyPageBitSet(words, 63, 1));
+  CHECK(native::HasAnyPageBitSet(words, 130, 5));
+  CHECK_FALSE(native::HasAnyPageBitSet(words, 5, 1));
+  CHECK(native::AreAllPageBitsSet(words, 1, 3));
+  CHECK_FALSE(native::AreAllPageBitsSet(words, 1, 4));
+  CHECK(native::AreAllPageBitsSet(words, 62, 8));
+  CHECK_FALSE(native::AreAllPageBitsSet(words, 62, 9));
+  CHECK(native::AreAllPageBitsSet(words, 1, 0));
+  CHECK(native::AreAllPageBitsSet(words, 256, 0));
+  CHECK_FALSE(native::AreAllPageBitsSet(words, 250, 7));
+  CHECK_FALSE(native::AreAllPageBitsSet(words, 256, 1));
+  CHECK_FALSE(native::HasAnyPageBitSet(words, 256, 1));
+  CHECK_FALSE(native::AtomicHasAnyPageBitSet(words, 300, 5));
+
+  // Clearing the same ranges leaves the predicates matching the oracle.
+  native::ClearPageRangeBits(words, 63, 4);
+  native::ClearPageRangeBits(words, 131, 2);
+  native::ClearPageRangeBits(words, 253, 3);
+  native::SetPageRangeBits(words, 0, 1);
+  for (uint32_t first : first_pages) {
+    for (uint32_t count : counts) {
+      check_range(words, first, count);
+    }
+  }
+
+  // An empty bitmap has no set bits and cannot hold any requested range.
+  const std::vector<uint64_t> empty;
+  CHECK(native::AreAllPageBitsSet(empty, 0, 0));
+  CHECK_FALSE(native::AreAllPageBitsSet(empty, 0, 1));
+  CHECK_FALSE(native::HasAnyPageBitSet(empty, 0, 1));
+  CHECK_FALSE(native::AtomicHasAnyPageBitSet(empty, 5, 10));
+
+  // A fully set bitmap accepts whole ranges and still rejects past-the-end ones.
+  const std::vector<uint64_t> full(4, ~uint64_t(0));
+  CHECK(native::AreAllPageBitsSet(full, 0, 256));
+  CHECK_FALSE(native::AreAllPageBitsSet(full, 0, 257));
+  CHECK(native::AreAllPageBitsSet(full, 255, 1));
+  CHECK_FALSE(native::AreAllPageBitsSet(full, 255, 2));
+  CHECK(native::HasAnyPageBitSet(full, 200, 100));
+}
+
+TEST_CASE("Native tiled decode fills slices and zero-fills a truncated source", "[gpu][native]") {
+  constexpr uint32_t kPitch = 64;
+  constexpr uint32_t kBlocksX = 5;
+  constexpr uint32_t kBlocksY = 3;
+  constexpr uint32_t kStartX = 3;
+  constexpr uint32_t kStartY = 2;
+  constexpr uint32_t kSlices = 3;
+  constexpr uint32_t kBlockSize = 4;
+  constexpr uint32_t kBpbLog2 = 2;
+  const size_t dst_slice_bytes = size_t(kBlocksX) * kBlocksY * kBlockSize;
+  const uint32_t max_slice_end = texture_util::GetTiledAddressUpperBound2D(
+      kStartX + kBlocksX, kStartY + kBlocksY, kPitch, kBpbLog2);
+  REQUIRE(max_slice_end > 0);
+  const size_t slice_stride = size_t(max_slice_end) + 0x40;
+
+  // The single-slice reference from the chunked tiled decode test, extended to place
+  // each slice at its own source stride and to zero blocks past the end.
+  const auto reference = [&](const std::vector<uint8_t>& source, size_t source_size,
+                             std::vector<uint8_t>& dst) {
+    std::fill(dst.begin(), dst.end(), 0);
+    for (uint32_t slice = 0; slice < kSlices; ++slice) {
+      for (uint32_t y = 0; y < kBlocksY; ++y) {
+        for (uint32_t x = 0; x < kBlocksX; ++x) {
+          const size_t offset =
+              size_t(slice) * slice_stride +
+              size_t(texture_util::GetTiledOffset2D(int32_t(x + kStartX), int32_t(y + kStartY),
+                                                    kPitch, kBpbLog2));
+          uint8_t* out = dst.data() + size_t(slice) * dst_slice_bytes +
+                         (size_t(y) * kBlocksX + x) * kBlockSize;
+          if (offset + kBlockSize <= source_size) {
+            native::CopySwapBlock<kBlockSize, 0>(source.data(), offset, out);
+          }
+        }
+      }
+    }
+  };
+
+  // Every slice is present: each slice's blocks land at that slice's stride.
+  {
+    const size_t source_size = size_t(kSlices - 1) * slice_stride + max_slice_end;
+    std::vector<uint8_t> source(source_size + 64);
+    for (size_t i = 0; i < source.size(); ++i) {
+      source[i] = uint8_t((i * 37 + 11) & 0xFF);
+    }
+    std::vector<uint8_t> got(size_t(kSlices) * dst_slice_bytes, 0xCD);
+    native::DecodeTiled2DCopyLevel<kBlockSize, 0>(
+        source.data(), source_size, got.data(), kSlices, kBlocksX, kBlocksY, kStartX, kStartY,
+        kPitch, kBpbLog2, slice_stride, dst_slice_bytes);
+    std::vector<uint8_t> expected(size_t(kSlices) * dst_slice_bytes, 0xCD);
+    reference(source, source_size, expected);
+    CHECK(got == expected);
+  }
+
+  // The source ends just before the last slice: only what fits decodes, the rest is zero.
+  {
+    const size_t source_size = 2 * slice_stride - 8;
+    REQUIRE(source_size >= slice_stride + max_slice_end);
+    std::vector<uint8_t> source(source_size + 64);
+    for (size_t i = 0; i < source.size(); ++i) {
+      source[i] = uint8_t((i * 37 + 11) & 0xFF);
+    }
+    std::vector<uint8_t> got(size_t(kSlices) * dst_slice_bytes, 0xCD);
+    native::DecodeTiled2DCopyLevel<kBlockSize, 0>(
+        source.data(), source_size, got.data(), kSlices, kBlocksX, kBlocksY, kStartX, kStartY,
+        kPitch, kBpbLog2, slice_stride, dst_slice_bytes);
+    std::vector<uint8_t> expected(size_t(kSlices) * dst_slice_bytes, 0xCD);
+    reference(source, source_size, expected);
+    CHECK(got == expected);
+    bool last_slice_zero = true;
+    for (size_t i = 2 * dst_slice_bytes; i < got.size(); ++i) {
+      last_slice_zero = last_slice_zero && got[i] == 0;
+    }
+    CHECK(last_slice_zero);
+    // The slices that do fit still decoded real bytes.
+    bool first_slice_nonzero = false;
+    for (size_t i = 0; i < dst_slice_bytes; ++i) {
+      first_slice_nonzero = first_slice_nonzero || got[i] != 0;
+    }
+    CHECK(first_slice_nonzero);
+  }
+}
+
+TEST_CASE("Native resolve rectangles scale depth and 64bpp color targets", "[gpu][native]") {
+  // Depth: one 80x16 tile row starting at tile 5 of a 4-tile pitch.
+  {
+    draw_util::ResolveInfo copy{};
+    copy.depth_edram_info.pitch_tiles = 4;
+    copy.depth_edram_info.base_tiles = 6;
+    copy.depth_edram_info.msaa_samples = xenos::MsaaSamples::k1X;
+    copy.depth_original_base = 1;
+    copy.coordinate_info.edram_offset_x_div_8 = 0;
+    copy.coordinate_info.edram_offset_y_div_8 = 1;
+    copy.coordinate_info.width_div_8 = 2;
+    copy.height_div_8 = 3;
+
+    const auto rect = native::GetResolveRectangle(copy, EdramLayout{}, 1000, 1000, true, 2, 3);
+    REQUIRE(rect);
+    CHECK(rect->x == 160u);
+    CHECK(rect->y == 72u);
+    CHECK(rect->width == 32u);
+    CHECK(rect->height == 72u);
+
+    // Exactly x + width by y + height fits; one pixel less on either axis is past it.
+    CHECK(native::GetResolveRectangle(copy, EdramLayout{}, 192, 144, true, 2, 3));
+    CHECK_FALSE(native::GetResolveRectangle(copy, EdramLayout{}, 191, 144, true, 2, 3));
+    CHECK_FALSE(native::GetResolveRectangle(copy, EdramLayout{}, 192, 143, true, 2, 3));
+    CHECK_FALSE(native::GetResolveRectangle(copy, EdramLayout{}, 159, 144, true, 2, 3));
+  }
+
+  // 64bpp color halves the EDRAM tile width: tile 5 of an 8-tile pitch, one row down.
+  for (const uint32_t scale : {2u, 3u}) {
+    draw_util::ResolveInfo copy{};
+    copy.color_edram_info.format =
+        uint32_t(xenos::ColorRenderTargetFormat::k_16_16_16_16_FLOAT);
+    copy.color_edram_info.pitch_tiles = 8;
+    copy.color_edram_info.base_tiles = 13;
+    copy.color_edram_info.msaa_samples = xenos::MsaaSamples::k1X;
+    copy.color_original_base = 0;
+    copy.coordinate_info.edram_offset_x_div_8 = 1;
+    copy.coordinate_info.edram_offset_y_div_8 = 0;
+    copy.coordinate_info.width_div_8 = 2;
+    copy.height_div_8 = 1;
+
+    const auto rect =
+        native::GetResolveRectangle(copy, EdramLayout{}, 2000, 2000, false, scale, scale);
+    REQUIRE(rect);
+    const uint32_t base_x = 208u * scale;
+    const uint32_t base_y = 16u * scale;
+    const uint32_t base_width = 16u * scale;
+    const uint32_t base_height = 8u * scale;
+    CHECK(rect->x == base_x);
+    CHECK(rect->y == base_y);
+    CHECK(rect->width == base_width);
+    CHECK(rect->height == base_height);
+
+    CHECK(native::GetResolveRectangle(copy, EdramLayout{}, base_x + base_width,
+                                      base_y + base_height, false, scale, scale));
+    CHECK_FALSE(native::GetResolveRectangle(copy, EdramLayout{}, base_x + base_width - 1,
+                                            base_y + base_height, false, scale, scale));
+    CHECK_FALSE(native::GetResolveRectangle(copy, EdramLayout{}, base_x + base_width,
+                                            base_y + base_height - 1, false, scale, scale));
+  }
+}
+
+TEST_CASE("Native memexport tracker spans segments when adding erasing and shadowing",
+          "[gpu][native]") {
+  using Tracker = native::MemexportTracker;
+
+  // Add over two existing segments replaces both with one covering segment.
+  {
+    Tracker tracker;
+    const std::vector<uint8_t> head(0x10, 0x11);
+    const std::vector<uint8_t> tail(0x10, 0x22);
+    tracker.Add(0x100, 0x10, {1, 2, 0x10}, head);
+    tracker.Add(0x120, 0x10, {1, 3, 0x30}, tail);
+    CHECK(tracker.size() == 2);
+    CHECK_FALSE(tracker.Overlaps(0x110, 0x10));  // the gap between them
+    std::vector<uint8_t> covering(0x40);
+    for (size_t i = 0; i < covering.size(); ++i) {
+      covering[i] = uint8_t(0xA0 + i);
+    }
+    tracker.Add(0x100, 0x40, {9, 4, 0x400}, covering);
+    CHECK(tracker.size() == 1);
+    std::vector<Tracker::Segment> segments;
+    tracker.ForEach([&](const Tracker::Segment& segment) { segments.push_back(segment); });
+    REQUIRE(segments.size() == 1);
+    CHECK(segments[0].start == 0x100);
+    CHECK(segments[0].length == 0x40);
+    CHECK(segments[0].source == Tracker::Source{9, 4, 0x400});
+    CHECK(std::vector<uint8_t>(segments[0].shadow, segments[0].shadow + 0x40) == covering);
+  }
+
+  // Erasing across the boundary of two segments keeps their tails and advances the
+  // surviving tail's source offset by the bytes removed before it.
+  {
+    Tracker tracker;
+    std::vector<uint8_t> head(0x10);
+    std::vector<uint8_t> tail(0x20);
+    for (size_t i = 0; i < head.size(); ++i) head[i] = uint8_t(0x10 + i);
+    for (size_t i = 0; i < tail.size(); ++i) tail[i] = uint8_t(0x40 + i);
+    tracker.Add(0x100, 0x10, {2, 0, 0x10}, head);
+    tracker.Add(0x120, 0x20, {2, 0, 0x40}, tail);
+    tracker.Erase(0x108, 0x20);  // [0x108, 0x128)
+    std::vector<Tracker::Segment> segments;
+    tracker.ForEach([&](const Tracker::Segment& segment) { segments.push_back(segment); });
+    REQUIRE(segments.size() == 2);
+    CHECK(segments[0].start == 0x100);
+    CHECK(segments[0].length == 0x08);
+    CHECK(segments[0].source == Tracker::Source{2, 0, 0x10});
+    CHECK(segments[0].shadow[0] == head[0]);
+    CHECK(segments[1].start == 0x128);
+    CHECK(segments[1].length == 0x18);
+    CHECK(segments[1].source == Tracker::Source{2, 0, 0x48});
+    CHECK(segments[1].shadow[0] == tail[0x08]);
+    CHECK(segments[1].shadow[0x17] == tail[0x1F]);
+  }
+
+  // UpdateShadow covering both segments writes each segment's overlapping bytes only.
+  {
+    Tracker tracker;
+    std::array<uint8_t, 0x10> head{};
+    std::array<uint8_t, 0x20> tail{};
+    for (size_t i = 0; i < head.size(); ++i) head[i] = uint8_t(0x60 + i);
+    for (size_t i = 0; i < tail.size(); ++i) tail[i] = uint8_t(0x80 + i);
+    tracker.Add(0x100, 0x10, {3, 1, 0}, head);
+    tracker.Add(0x120, 0x20, {4, 2, 0x80}, tail);
+    std::array<uint8_t, 0x20> written{};
+    for (size_t i = 0; i < written.size(); ++i) written[i] = uint8_t(0xC0 + i);
+    tracker.UpdateShadow(0x108, uint32_t(written.size()), written.data());  // [0x108, 0x128)
+
+    const auto head_copy = tracker.CopyOverlaps(0x100, 0x10);
+    REQUIRE(head_copy.size() == 1);
+    CHECK(head_copy[0].source == Tracker::Source{3, 1, 0});
+    for (size_t i = 0; i < 8; ++i) {
+      CHECK(head_copy[0].shadow[i] == head[i]);
+      CHECK(head_copy[0].shadow[8 + i] == written[i]);
+    }
+    const auto tail_copy = tracker.CopyOverlaps(0x120, 0x20);
+    REQUIRE(tail_copy.size() == 1);
+    CHECK(tail_copy[0].source == Tracker::Source{4, 2, 0x80});
+    for (size_t i = 0; i < 8; ++i) {
+      CHECK(tail_copy[0].shadow[i] == written[0x18 + i]);
+    }
+    for (size_t i = 8; i < 0x20; ++i) {
+      CHECK(tail_copy[0].shadow[i] == tail[i]);
+    }
+  }
+
+  // ForEach walks the tracked segments in address order.
+  {
+    Tracker tracker;
+    const std::array<uint8_t, 4> low{0, 1, 2, 3};
+    const std::array<uint8_t, 2> high{4, 5};
+    tracker.Add(0x40, 2, {5, 0, 0x20}, high);
+    tracker.Add(0x10, 4, {5, 1, 0}, low);
+    std::vector<Tracker::Segment> segments;
+    tracker.ForEach([&](const Tracker::Segment& segment) { segments.push_back(segment); });
+    REQUIRE(segments.size() == 2);
+    CHECK(segments[0].start == 0x10);
+    CHECK(segments[0].length == 4);
+    CHECK(segments[0].source == Tracker::Source{5, 1, 0});
+    CHECK(segments[1].start == 0x40);
+    CHECK(segments[1].length == 2);
+    CHECK(segments[1].source == Tracker::Source{5, 0, 0x20});
+    CHECK(segments[0].shadow[3] == 3);
+    CHECK(segments[1].shadow[1] == 5);
+  }
+}
