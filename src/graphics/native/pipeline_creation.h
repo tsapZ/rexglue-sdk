@@ -69,8 +69,8 @@ struct PendingPipeline {
   VkPipelineRenderingCreateInfo rendering{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
   std::array<VkFormat, xenos::kMaxColorRenderTargets> color_formats{};
   VkGraphicsPipelineCreateInfo pipeline{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
-  // A shader that must be used has no valid SPIR-V (the draw is dropped when it is recorded).
-  bool invalid = false;
+  // How many earlier jobs for this key failed (see kMaxPipelineAttempts).
+  uint32_t attempt = 0;
 
   // Creation. Begin is called by the creation thread (or by the recording thread in synchronous
   // mode); Complete publishes the result and wakes every waiter.
@@ -78,6 +78,8 @@ struct PendingPipeline {
   void Complete(VkPipeline pipeline, bool failed, uint64_t creation_ns);
   // Blocks until Complete; false if the pipeline could not be created.
   bool Wait(VkPipeline& pipeline, uint64_t& wait_ns);
+  // Whether creation finished and failed; false while it is queued or running.
+  bool Failed() const;
   // The pipeline handle, valid after Wait or after the creation queue's WaitAll.
   VkPipeline pipeline_handle() const { return pipeline_handle_; }
   // Takes this job's creation time once, after it finished.
@@ -95,6 +97,11 @@ struct PendingPipeline {
   std::atomic<bool> stats_pending_{false};
 };
 
+// Creations of one pipeline key tried before its failure is kept for the rest of the cache's life:
+// a failure can be transient (memory pressure), but a pipeline the driver rejects must not be
+// created again for every draw.
+constexpr uint32_t kMaxPipelineAttempts = 3;
+
 // The pipeline cache: keyed by everything that makes a distinct VkPipeline. Entries are never
 // removed before a clear (a creation thread, or a recorded draw, may still need one); a failed
 // entry keeps its key. The queue owns the job while it is being created, and a DrawPass points
@@ -110,6 +117,9 @@ struct DrawPipelines {
   using Map =
       std::unordered_map<DrawPipelineKey, std::shared_ptr<PendingPipeline>, DrawPipelineKeyHash>;
   Map map;
+  // Failed jobs replaced by a new attempt. Passes queued before the replacement may still point
+  // at them, so they live until the cache is cleared.
+  std::vector<std::shared_ptr<PendingPipeline>> retired;
   // Pipelines inserted whose stats were not taken yet; the stats walk is skipped at zero.
   size_t stats_outstanding = 0;
   uint64_t fast_epoch_ = 1;
@@ -134,9 +144,22 @@ struct DrawPipelines {
     fast_cache_[DrawPipelineKeyHash{}(key) & (kFastCacheSize - 1)] = {fast_epoch_, key, inserted};
     return inserted;
   }
+  // Replaces a failed entry with a new attempt; the failed job moves to `retired`.
+  PendingPipeline* Replace(const DrawPipelineKey& key, std::shared_ptr<PendingPipeline> pipeline) {
+    auto& entry = map[key];
+    if (entry) {
+      retired.push_back(std::move(entry));
+    }
+    entry = std::move(pipeline);
+    ++stats_outstanding;
+    PendingPipeline* const inserted = entry.get();
+    fast_cache_[DrawPipelineKeyHash{}(key) & (kFastCacheSize - 1)] = {fast_epoch_, key, inserted};
+    return inserted;
+  }
   size_t size() const { return map.size(); }
   void clear() {
     map.clear();
+    retired.clear();
     stats_outstanding = 0;
     ++fast_epoch_;
   }

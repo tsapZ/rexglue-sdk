@@ -100,6 +100,11 @@ bool PendingPipeline::Wait(VkPipeline& pipeline, uint64_t& wait_ns) {
   return created;
 }
 
+bool PendingPipeline::Failed() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return state_ == State::kFailed;
+}
+
 bool PendingPipeline::TakeStats(uint64_t& creation_ns, bool& created) {
   if (!stats_pending_.load(std::memory_order_acquire)) {
     return false;
@@ -123,8 +128,8 @@ void CreatePendingPipelineJob(const ui::vulkan::VulkanDevice& vulkan_device, Pen
   const auto& vk = vulkan_device.functions();
   VkShaderModule vs = VK_NULL_HANDLE;
   VkShaderModule ps = VK_NULL_HANDLE;
-  bool failed = job.invalid;
-  if (!failed) {
+  bool failed = false;
+  {
     vs = CreateShaderModule(vulkan_device, job.vs_code);
     if (!vs) {
       failed = true;

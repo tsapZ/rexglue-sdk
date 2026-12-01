@@ -435,11 +435,11 @@ void NativeCommandProcessor::TakePipelineStats() {
   if (!pipelines_.stats_outstanding) {
     return;
   }
-  for (const auto& entry : pipelines_) {
+  const auto take = [this](PendingPipeline& pipeline) {
     uint64_t creation_ns = 0;
     bool created = false;
-    if (!entry.second->TakeStats(creation_ns, created)) {
-      continue;
+    if (!pipeline.TakeStats(creation_ns, created)) {
+      return;
     }
     if (pipelines_.stats_outstanding) {
       --pipelines_.stats_outstanding;
@@ -450,6 +450,12 @@ void NativeCommandProcessor::TakePipelineStats() {
       last_pipeline_created_swap_ = guest_frame_count();
       pipeline_count_.fetch_add(1, std::memory_order_release);
     }
+  };
+  for (const auto& entry : pipelines_) {
+    take(*entry.second);
+  }
+  for (const auto& pipeline : pipelines_.retired) {
+    take(*pipeline);
   }
 }
 
@@ -459,6 +465,8 @@ void NativeCommandProcessor::DestroyCachedPipelines() {
   // (this is not a shutdown), so pipelines can be created again for the next title or after a
   // cache clear.
   WaitForPipelineJobs();
+  // Count what finished since the last swap before the entries go.
+  TakePipelineStats();
   if (vulkan_device_) {
     const auto& vk = vulkan_device_->functions();
     const VkDevice device = vulkan_device_->device();

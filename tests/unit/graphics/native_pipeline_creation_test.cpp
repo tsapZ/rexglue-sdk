@@ -106,6 +106,32 @@ TEST_CASE("Native pipeline cache reuses an entry for the same key", "[gpu][nativ
   CHECK(FindOrInsert(pipelines, first) == after_clear);
 }
 
+TEST_CASE("Native pipeline cache replaces a failed entry and keeps the old job alive",
+          "[gpu][native]") {
+  native::DrawPipelines pipelines;
+  const native::DrawPipelineKey key = MakeKey(0x1000, 0, 1, 2);
+  native::PendingPipeline* const first = FindOrInsert(pipelines, key);
+  REQUIRE(first != nullptr);
+  CHECK_FALSE(first->Failed());  // Queued: not failed yet.
+  first->Complete(VK_NULL_HANDLE, true, 1);
+  CHECK(first->Failed());
+  auto retry = std::make_shared<native::PendingPipeline>(key);
+  retry->attempt = first->attempt + 1;
+  native::PendingPipeline* const second = pipelines.Replace(key, retry);
+  CHECK(second == retry.get());
+  CHECK(pipelines.FindOrNull(key) == second);
+  CHECK(pipelines.size() == 1);
+  // A pass queued before the retry still points at the failed job, which stays valid.
+  REQUIRE(pipelines.retired.size() == 1);
+  CHECK(pipelines.retired.front().get() == first);
+  CHECK(first->Failed());
+  CHECK(second->attempt == 1);
+  CHECK(second->attempt + 1 < native::kMaxPipelineAttempts);
+  pipelines.clear();
+  CHECK(pipelines.retired.empty());
+  CHECK(pipelines.FindOrNull(key) == nullptr);
+}
+
 TEST_CASE("Native pipeline wait blocks until the creation finishes", "[gpu][native]") {
   native::PendingPipeline job(MakeKey(0x3000));
   std::atomic<bool> start{false};

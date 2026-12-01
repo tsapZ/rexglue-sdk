@@ -1213,9 +1213,11 @@ bool DrawPass::Initialize(const DrawInput& input, const IndexBinding& index_bind
                     ((uint64_t(color.alphaBlendOp) & 0x7u) << 40) |
                     ((uint64_t(color.colorWriteMask) & 0xFu) << 43);
   }
-  if (PendingPipeline* const cached = pipelines.FindOrNull(key)) {
-    // Ready, or still being created (or failed) for an earlier draw with the same key: reused
-    // rather than created again, and waited for when this draw is recorded.
+  PendingPipeline* const cached = pipelines.FindOrNull(key);
+  if (cached && !(cached->Failed() && cached->attempt + 1 < kMaxPipelineAttempts)) {
+    // Ready, or still being created for an earlier draw with the same key: reused rather than
+    // created again, and waited for when this draw is recorded. A failed entry is created again
+    // a few times before its failure is kept.
     pending_pipeline_ = cached;
     ops_guard.committed = true;
     return true;
@@ -1268,7 +1270,8 @@ bool DrawPass::Initialize(const DrawInput& input, const IndexBinding& index_bind
   job->rendering.stencilAttachmentFormat = input.depth_format;
   // The pointers in the create-info point into the job, which the cache keeps alive until the
   // pipeline cache is cleared, so the job can be handed to a creation thread.
-  pending_pipeline_ = pipelines.Insert(key, job);
+  job->attempt = cached ? cached->attempt + 1 : 0;
+  pending_pipeline_ = cached ? pipelines.Replace(key, job) : pipelines.Insert(key, job);
   if (pipeline_creation) {
     pipeline_creation->Push(std::move(job));
   } else {
@@ -1434,7 +1437,7 @@ bool DrawPass::Record(VkCommandBuffer commands, VkExtent2D extent, DrawRenderSta
   // Initialize returned before making it.
   const bool culled = !viewport_.xy_extent[0] || !viewport_.xy_extent[1] ||
                       scissor_.offset[0] >= extent.width || scissor_.offset[1] >= extent.height;
-  if (!pending_pipeline_ || pending_pipeline_->invalid) {
+  if (!pending_pipeline_) {
     return false;
   }
   if (culled && !rasterizer_discard_ && !memexport_) {
