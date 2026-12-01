@@ -64,6 +64,7 @@ class NativeCommandProcessor : public CommandProcessor {
                              bool scaled, uint32_t clip_start, uint32_t clip_end) override;
 
  private:
+  struct FrameStats;
   std::span<const uint8_t> ReadPhysical(uint32_t address, size_t size);
   struct QueuedDraw {
     std::array<ColorImage*, xenos::kMaxColorRenderTargets> colors{};
@@ -260,6 +261,10 @@ class NativeCommandProcessor : public CommandProcessor {
   // Adds the creation time of the jobs that finished since the previous call, and advances the
   // counts read when deciding whether to save the pipeline cache.
   void TakePipelineStats();
+  // Folds the current window counters into total_stats_; called before each statistics report.
+  void AddWindowStatsToTotal();
+  // Writes one REXGPU_DEBUG statistics line for a window or for the lifetime totals.
+  void LogFrameStats(const FrameStats& stats, uint64_t frame) const;
 
   ui::vulkan::VulkanDevice* vulkan_device_ = nullptr;
   VmaAllocator vma_allocator_ = VK_NULL_HANDLE;
@@ -328,42 +333,58 @@ class NativeCommandProcessor : public CommandProcessor {
   uint64_t dead_track_epoch_ = 0;
   std::vector<std::vector<PendingImageEvent>> dead_tracked_events_;
   uint32_t dead_tracked_count_ = 0;
-  uint64_t stat_render_passes_ = 0;
-  uint64_t stat_recorded_draws_ = 0;
-  uint64_t stat_inline_resolves_ = 0;
-  uint64_t stat_separate_resolves_ = 0;
-  uint64_t stat_compute_color_resolves_ = 0;
-  uint64_t stat_depth_resolves_ = 0;
-  uint64_t stat_dont_care_color_ = 0;
-  uint64_t stat_dont_care_depth_ = 0;
-  uint64_t stat_load_clear_folded_ = 0;
-  uint64_t stat_hoist_blocked_ = 0;
-  uint64_t stat_memexport_fast_ = 0;
-  uint64_t stat_memexport_full_ = 0;
-  // Fence waits that blocked the command processor thread, their total time, and synchronous
-  // resolve captures (guest CPU reads of GPU-resolved memory).
-  uint64_t stat_fence_blocks_ = 0;
-  uint64_t stat_fence_wait_us_ = 0;
-  uint64_t stat_resolve_captures_ = 0;
+  // Per-window performance counters. stats_ is reported and reset every kStatsReportFrames
+  // frames; total_stats_ keeps the sum since the context was created for the shutdown report.
+  struct FrameStats {
+    uint64_t render_passes = 0;
+    uint64_t recorded_draws = 0;
+    uint64_t inline_resolves = 0;
+    uint64_t separate_resolves = 0;
+    uint64_t compute_color_resolves = 0;
+    uint64_t depth_resolves = 0;
+    uint64_t dont_care_color = 0;
+    uint64_t dont_care_depth = 0;
+    uint64_t load_clear_folded = 0;
+    uint64_t hoist_blocked = 0;
+    uint64_t memexport_fast = 0;
+    uint64_t memexport_full = 0;
+    // Fence waits that blocked the command processor thread, their total time, the swapchain
+    // acquire wait, and synchronous resolve captures (guest CPU reads of GPU-resolved memory).
+    uint64_t fence_blocks = 0;
+    uint64_t fence_wait_us = 0;
+    uint64_t resolve_captures = 0;
+    // Command processor thread wall time in IssueDraw, RecordPending and the presenter's guest
+    // output refresh.
+    uint64_t draw_us = 0;
+    uint64_t record_us = 0;
+    uint64_t swap_us = 0;
+    // Write watches: guest writes that hit a watched page (each one a fault on a guest thread
+    // under the global lock) and the pages they invalidated, and watch arming calls and pages.
+    uint64_t watch_faults = 0;
+    uint64_t watch_fault_pages = 0;
+    uint64_t watch_arms = 0;
+    uint64_t watch_arm_pages = 0;
+    // Pipelines created: how many, how long the command processor was blocked on them, the
+    // longest single block, and the creation time summed over the creation threads.
+    uint64_t pipelines_created = 0;
+    uint64_t pipeline_us = 0;
+    uint64_t pipeline_max_us = 0;
+    uint64_t pipeline_job_us = 0;
+    // Draws dropped because their pipeline could not be created.
+    uint64_t draws_dropped = 0;
+
+    void Add(const FrameStats& other);
+  };
+  static constexpr uint64_t kStatsReportFrames = 300;
+  FrameStats stats_;
+  FrameStats total_stats_;
+  bool debug_stats_enabled_ = false;
+  void RefreshDebugStatsEnabled();
   // Vertex/pixel shader hash pairs whose memexport draws were logged once.
   std::unordered_set<uint64_t> logged_memexport_shaders_;
-  // Command processor thread wall time in IssueDraw and in the presenter's guest output refresh.
-  uint64_t stat_draw_us_ = 0;
-  uint64_t stat_swap_us_ = 0;
-  // Write watches: guest writes that hit a watched page (each one a fault on a guest thread under
-  // the global lock) and the pages they invalidated, and watch arming calls and pages.
+  // Written by the physical memory invalidation callbacks on guest threads.
   std::atomic<uint64_t> stat_watch_faults_{0};
   std::atomic<uint64_t> stat_watch_fault_pages_{0};
-  uint64_t stat_watch_arms_ = 0;
-  uint64_t stat_watch_arm_pages_ = 0;
-  // Pipelines created: how many, how long the command processor was blocked on them, the
-  // longest single block, and the creation time summed over the creation threads.
-  uint64_t stat_pipelines_created_ = 0;
-  uint64_t stat_pipeline_us_ = 0;
-  uint64_t stat_pipeline_max_us_ = 0;
-  uint64_t stat_pipeline_job_us_ = 0;
-  // Draws dropped because their pipeline could not be created.
-  uint64_t stat_draws_dropped_ = 0;
   std::vector<uint64_t> shader_pages_;
   // Pages whose address-cached shaders were invalidated by guest writes (microcode next to data the
   // game rewrites, such as command buffers). Shaders there are looked up by microcode hash and not

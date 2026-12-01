@@ -237,6 +237,7 @@ bool NativeCommandProcessor::SetupContext() {
                           limits.sampledImageColorSampleCounts &
                           limits.sampledImageDepthSampleCounts & VK_SAMPLE_COUNT_2_BIT) != 0;
   }
+  RefreshDebugStatsEnabled();
   color_format_blendable_ = {
       QueryColorFormatBlendable(VK_FORMAT_R8G8B8A8_UNORM),
       QueryColorFormatBlendable(VK_FORMAT_A2B10G10R10_UNORM_PACK32),
@@ -443,14 +444,74 @@ void NativeCommandProcessor::TakePipelineStats() {
     if (!pipeline->TakeStats(creation_ns, created)) {
       return false;  // Still queued or running.
     }
-    stat_pipeline_job_us_ += creation_ns / 1000;
+    stats_.pipeline_job_us += creation_ns / 1000;
     if (created) {
-      ++stat_pipelines_created_;
+      ++stats_.pipelines_created;
       last_pipeline_created_swap_ = guest_frame_count();
       pipeline_count_.fetch_add(1, std::memory_order_release);
     }
     return true;
   });
+}
+
+void NativeCommandProcessor::FrameStats::Add(const FrameStats& other) {
+  render_passes += other.render_passes;
+  recorded_draws += other.recorded_draws;
+  inline_resolves += other.inline_resolves;
+  separate_resolves += other.separate_resolves;
+  compute_color_resolves += other.compute_color_resolves;
+  depth_resolves += other.depth_resolves;
+  dont_care_color += other.dont_care_color;
+  dont_care_depth += other.dont_care_depth;
+  load_clear_folded += other.load_clear_folded;
+  hoist_blocked += other.hoist_blocked;
+  memexport_fast += other.memexport_fast;
+  memexport_full += other.memexport_full;
+  fence_blocks += other.fence_blocks;
+  fence_wait_us += other.fence_wait_us;
+  resolve_captures += other.resolve_captures;
+  draw_us += other.draw_us;
+  record_us += other.record_us;
+  swap_us += other.swap_us;
+  watch_faults += other.watch_faults;
+  watch_fault_pages += other.watch_fault_pages;
+  watch_arms += other.watch_arms;
+  watch_arm_pages += other.watch_arm_pages;
+  pipelines_created += other.pipelines_created;
+  pipeline_us += other.pipeline_us;
+  pipeline_max_us = std::max(pipeline_max_us, other.pipeline_max_us);
+  pipeline_job_us += other.pipeline_job_us;
+  draws_dropped += other.draws_dropped;
+}
+
+void NativeCommandProcessor::RefreshDebugStatsEnabled() {
+  auto* gpu_log = ::rex::GetLoggerRaw(::rex::log::gpu());
+  debug_stats_enabled_ = gpu_log && gpu_log->should_log(spdlog::level::debug);
+}
+
+void NativeCommandProcessor::AddWindowStatsToTotal() {
+  stats_.watch_faults = stat_watch_faults_.exchange(0, std::memory_order_relaxed);
+  stats_.watch_fault_pages = stat_watch_fault_pages_.exchange(0, std::memory_order_relaxed);
+  total_stats_.Add(stats_);
+}
+
+void NativeCommandProcessor::LogFrameStats(const FrameStats& stats, uint64_t frame) const {
+  REXGPU_DEBUG(
+      "Native Vulkan stats (frame {}): passes={} draws={} inline_res={} sep_res={} "
+      "compute_color_res={} depth_res={} dont_care_color={} dont_care_depth={} "
+      "load_clear_fold={} hoist_blocked={} memexport_fast={} memexport_full={} "
+      "fence_blocks={} fence_wait_ms={} record_ms={} resolve_captures={} "
+      "draw_ms={} swap_ms={} watch_faults={} watch_fault_pages={} watch_arms={} "
+      "watch_arm_pages={} pipelines_new={} pipeline_ms={} pipeline_max_ms={} "
+      "pipeline_jobs_ms={} draws_dropped={}",
+      frame, stats.render_passes, stats.recorded_draws, stats.inline_resolves,
+      stats.separate_resolves, stats.compute_color_resolves, stats.depth_resolves,
+      stats.dont_care_color, stats.dont_care_depth, stats.load_clear_folded, stats.hoist_blocked,
+      stats.memexport_fast, stats.memexport_full, stats.fence_blocks, stats.fence_wait_us / 1000,
+      stats.record_us / 1000, stats.resolve_captures,
+      stats.draw_us / 1000, stats.swap_us / 1000, stats.watch_faults, stats.watch_fault_pages,
+      stats.watch_arms, stats.watch_arm_pages, stats.pipelines_created, stats.pipeline_us / 1000,
+      stats.pipeline_max_us / 1000, stats.pipeline_job_us / 1000, stats.draws_dropped);
 }
 
 void NativeCommandProcessor::DestroyCachedPipelines() {
@@ -542,22 +603,11 @@ void NativeCommandProcessor::ShutdownContext() {
   output_gamma_.reset();
   translator_.reset();
   active_vertex_shader_ = active_pixel_shader_ = nullptr;
-  REXGPU_DEBUG(
-      "Native Vulkan stats: passes={} draws={} inline_res={} sep_res={} compute_color_res={} "
-      "depth_res={} dont_care_color={} dont_care_depth={} load_clear_fold={} hoist_blocked={} "
-      "memexport_fast={} memexport_full={} fence_blocks={} fence_wait_ms={} resolve_captures={} "
-      "draw_ms={} swap_ms={}",
-      stat_render_passes_, stat_recorded_draws_, stat_inline_resolves_, stat_separate_resolves_,
-      stat_compute_color_resolves_, stat_depth_resolves_, stat_dont_care_color_,
-      stat_dont_care_depth_, stat_load_clear_folded_, stat_hoist_blocked_, stat_memexport_fast_,
-      stat_memexport_full_, stat_fence_blocks_, stat_fence_wait_us_ / 1000,
-      stat_resolve_captures_, stat_draw_us_ / 1000, stat_swap_us_ / 1000);
-  stat_render_passes_ = stat_recorded_draws_ = stat_inline_resolves_ = stat_separate_resolves_ = 0;
-  stat_compute_color_resolves_ = stat_depth_resolves_ = stat_dont_care_color_ =
-      stat_dont_care_depth_ = 0;
-  stat_load_clear_folded_ = stat_hoist_blocked_ = stat_memexport_fast_ = stat_memexport_full_ = 0;
-  stat_fence_blocks_ = stat_fence_wait_us_ = stat_resolve_captures_ = 0;
-  stat_draw_us_ = stat_swap_us_ = 0;
+  // Fold the current window into the lifetime totals so the shutdown line reports the whole run.
+  AddWindowStatsToTotal();
+  LogFrameStats(total_stats_, guest_frame_count());
+  total_stats_ = {};
+  stats_ = {};
   last_shader_.fill(nullptr);
   last_shader_addr_key_.fill(0);
   ++fast_shader_epoch_;
@@ -1142,8 +1192,8 @@ void NativeCommandProcessor::WatchPhysicalRange(uint32_t address, uint32_t lengt
     // Set bits before arming PhysicalHeap so a concurrent invalidation clearing a
     // bit between arm and return is never overwritten.
     AtomicSetPageRangeBits(watched_pages_, run_first, run_count);
-    ++stat_watch_arms_;
-    stat_watch_arm_pages_ += run_count;
+    ++stats_.watch_arms;
+    stats_.watch_arm_pages += run_count;
     const uint32_t run_addr = run_first << kSharedVertexPageShift;
     const uint32_t run_len =
         std::min(run_count << kSharedVertexPageShift, kPhysicalMemorySize - run_addr);
@@ -1223,7 +1273,7 @@ bool NativeCommandProcessor::EnsureSharedVertexRange(uint32_t address, uint32_t 
         const bool hoist_safe =
             !OverlapsCurrentRunVertexReads(chunk_addr, chunk_size) && !memexport_newer;
         if (!hoist_safe) {
-          ++stat_hoist_blocked_;
+          ++stats_.hoist_blocked;
         }
         pending_.emplace_back(
             QueuedBufferUpload{src_buffer, src_offset, chunk_addr, chunk_size, hoist_safe});
@@ -1488,14 +1538,21 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
                                        IndexBufferInfo* index_buffer_info,
                                        bool /*major_mode_explicit*/) {
   struct DrawTimer {
-    uint64_t& total_us;
-    std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
-    ~DrawTimer() {
-      total_us += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
-                               std::chrono::steady_clock::now() - start)
-                               .count());
+    uint64_t* total_us;
+    std::chrono::steady_clock::time_point start{};
+    DrawTimer(uint64_t& total, bool enabled) : total_us(enabled ? &total : nullptr) {
+      if (enabled) {
+        start = std::chrono::steady_clock::now();
+      }
     }
-  } draw_timer{stat_draw_us_};
+    ~DrawTimer() {
+      if (total_us) {
+        *total_us += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                                  std::chrono::steady_clock::now() - start)
+                                  .count());
+      }
+    }
+  } draw_timer{stats_.draw_us, debug_stats_enabled_};
   const RegisterFile& regs = *register_file_;
   const auto mode = regs.Get<reg::RB_MODECONTROL>().edram_mode;
   if (mode == xenos::EdramMode::kCopy) {
@@ -2975,7 +3032,7 @@ bool NativeCommandProcessor::CaptureResolveImage(ColorImage& image, VkOffset2D s
                                                  VkExtent2D src_extent, uint32_t scale_x,
                                                  uint32_t scale_y,
                                                  std::vector<uint8_t>& pixels_out) {
-  ++stat_resolve_captures_;
+  ++stats_.resolve_captures;
   const bool scaled = scale_x > 1 || scale_y > 1;
   const VkExtent2D guest_extent{src_extent.width / scale_x, src_extent.height / scale_y};
   if (scaled && (!cmd_blit_image_ || !guest_extent.width || !guest_extent.height)) {
@@ -3454,13 +3511,13 @@ bool NativeCommandProcessor::ReadBackMemexportFast(
   memexport_gpu_newer_.EraseIf([key, best_read](const MemexportTracker::Source& source) {
     return source.key == key && source.slot == best_read;
   });
-  ++stat_memexport_fast_;
+  ++stats_.memexport_fast;
   return true;
 }
 
 bool NativeCommandProcessor::ReadBackMemexport(
     std::span<const draw_util::MemExportRange> ranges) {
-  ++stat_memexport_full_;
+  ++stats_.memexport_full;
   uint64_t total_size = 0;
   for (const auto& range : ranges) {
     total_size += range.size_bytes;
@@ -4011,7 +4068,7 @@ bool NativeCommandProcessor::RecordDraws(std::span<const FrameCommand> commands,
       CanFoldDeferredClears(std::span<const VkRect2D>(clear_areas.data(), deferred_count),
                             covered, attachment_extent, has_uninitialized_sibling);
   if (fold_deferred) {
-    ++stat_load_clear_folded_;
+    ++stats_.load_clear_folded;
   }
   if (deferred_count > 0 && !fold_deferred) {
     for (uint32_t i = 0; i < draw.color_count; ++i) {
@@ -4133,11 +4190,11 @@ bool NativeCommandProcessor::RecordDraws(std::span<const FrameCommand> commands,
       colors[i].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
     }
     if (colors[i].storeOp == VK_ATTACHMENT_STORE_OP_DONT_CARE) {
-      ++stat_dont_care_color_;
+      ++stats_.dont_care_color;
     }
   }
   if (fold_inline) {
-    ++stat_inline_resolves_;
+    ++stats_.inline_resolves;
     deferred_clears_.erase(inline_resolve->destination.get());
     VkPipelineStageFlags src_s = 0;
     constexpr VkPipelineStageFlags kColorStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
@@ -4168,7 +4225,7 @@ bool NativeCommandProcessor::RecordDraws(std::span<const FrameCommand> commands,
             ? VK_ATTACHMENT_STORE_OP_DONT_CARE
             : VK_ATTACHMENT_STORE_OP_STORE;
     if (depth.storeOp == VK_ATTACHMENT_STORE_OP_DONT_CARE) {
-      ++stat_dont_care_depth_;
+      ++stats_.dont_care_depth;
     }
     depth.imageView = draw.depth->view();
     depth.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
@@ -4200,7 +4257,7 @@ bool NativeCommandProcessor::RecordDraws(std::span<const FrameCommand> commands,
     vk.vkCmdPipelineBarrier(command_buffer_, kSharedMemoryShaderStages, kSharedMemoryShaderStages,
                             0, 0, nullptr, 1, &barrier, 0, nullptr);
   }
-  ++stat_render_passes_;
+  ++stats_.render_passes;
   vk.vkCmdBeginRendering(command_buffer_, &rendering);
   DrawRenderState state;
   uint32_t recorded_draws = 0;
@@ -4210,17 +4267,17 @@ bool NativeCommandProcessor::RecordDraws(std::span<const FrameCommand> commands,
     // Record waits for the pipeline if a creation thread is still making it; that block is what
     // pipeline_ms measures, whether or not the draw could be recorded.
     const uint64_t wait_us = pass.TakePipelineWaitNs() / 1000;
-    stat_pipeline_us_ += wait_us;
-    stat_pipeline_max_us_ = std::max(stat_pipeline_max_us_, wait_us);
+    stats_.pipeline_us += wait_us;
+    stats_.pipeline_max_us = std::max(stats_.pipeline_max_us, wait_us);
     if (!recorded) {
       // Its pipeline could not be created, so the draw is dropped as when the pipeline failed
       // while the draw was queued.
-      ++stat_draws_dropped_;
+      ++stats_.draws_dropped;
       continue;
     }
     ++recorded_draws;
   }
-  stat_recorded_draws_ += recorded_draws;
+  stats_.recorded_draws += recorded_draws;
   vk.vkCmdEndRendering(command_buffer_);
   if (fold_inline) {
     inline_resolve->destination->Transition(command_buffer_,
@@ -4338,11 +4395,11 @@ void NativeCommandProcessor::RecordTileTransfer(const QueuedTileTransfer& transf
 }
 
 void NativeCommandProcessor::RecordResolve(const QueuedResolve& resolve) {
-  ++stat_separate_resolves_;
+  ++stats_.separate_resolves;
   FlushDeferredClear(resolve.source.get());
   FlushDeferredClear(resolve.destination.get());
   if (resolve.depth_descriptor != SIZE_MAX) {
-    ++stat_depth_resolves_;
+    ++stats_.depth_resolves;
     if (!resolve.source->initialized()) {
       ExecuteDepthClear(resolve.source.get(), {{0, 0}, resolve.source->extent()}, {0.0f, 0});
     }
@@ -4363,7 +4420,7 @@ void NativeCommandProcessor::RecordResolve(const QueuedResolve& resolve) {
     resolve.source->Clear(command_buffer_, {});
   }
   if (resolve.color_descriptor != SIZE_MAX) {
-    ++stat_compute_color_resolves_;
+    ++stats_.compute_color_resolves;
     constexpr auto compute = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
     TransitionTwoImages(command_buffer_, *vulkan_device_, *resolve.source,
                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, compute,
@@ -4445,8 +4502,8 @@ bool NativeCommandProcessor::RetireFrame(FrameSlot& frame) {
   if (result == VK_NOT_READY) {
     const auto wait_start = std::chrono::steady_clock::now();
     result = vk.vkWaitForFences(vulkan_device_->device(), 1, &frame.fence, VK_TRUE, UINT64_MAX);
-    ++stat_fence_blocks_;
-    stat_fence_wait_us_ += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+    ++stats_.fence_blocks;
+    stats_.fence_wait_us += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
                                         std::chrono::steady_clock::now() - wait_start)
                                         .count());
   }
@@ -4546,7 +4603,12 @@ void NativeCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t width,
       display_height = output_extent.height;
     }
   }
-  const auto swap_start = std::chrono::steady_clock::now();
+  RefreshDebugStatsEnabled();
+  const bool time_swap = debug_stats_enabled_;
+  std::chrono::steady_clock::time_point swap_start{};
+  if (time_swap) {
+    swap_start = std::chrono::steady_clock::now();
+  }
   const bool ready = presenter && output_extent.width && output_extent.height &&
                      presenter->RefreshGuestOutput(
                          output_extent.width, output_extent.height, display_width, display_height,
@@ -4554,9 +4616,11 @@ void NativeCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t width,
                           frontbuffer_ptr](ui::Presenter::GuestOutputRefreshContext& context) {
                            return RenderGuestOutput(context, output_extent, frontbuffer_ptr);
                          });
-  stat_swap_us_ += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
-                               std::chrono::steady_clock::now() - swap_start)
-                               .count());
+  if (time_swap) {
+    stats_.swap_us += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                                   std::chrono::steady_clock::now() - swap_start)
+                                   .count());
+  }
   const bool fresh = ready && presented_ && presented_->TakeResolvedOutput();
   // Creation threads compile while the next frame is queued: count what finished, without
   // waiting for the jobs the frame that is starting will need.
@@ -4567,24 +4631,11 @@ void NativeCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t width,
   if (guest_frame_count() % kShaderVolatileFrames == 0) {
     std::fill(shader_volatile_pages_.begin(), shader_volatile_pages_.end(), 0);
   }
-  if (guest_frame_count() > 0 && (guest_frame_count() % 300) == 0) {
-    REXGPU_DEBUG(
-        "Native Vulkan stats (frame {}): passes={} draws={} inline_res={} sep_res={} "
-        "compute_color_res={} depth_res={} dont_care_color={} dont_care_depth={} "
-        "load_clear_fold={} hoist_blocked={} memexport_fast={} memexport_full={} "
-        "fence_blocks={} fence_wait_ms={} resolve_captures={} draw_ms={} swap_ms={} "
-        "watch_faults={} watch_fault_pages={} watch_arms={} watch_arm_pages={} "
-        "pipelines_new={} pipeline_ms={} pipeline_max_ms={} pipeline_jobs_ms={} "
-        "draws_dropped={}",
-        guest_frame_count(), stat_render_passes_, stat_recorded_draws_, stat_inline_resolves_,
-        stat_separate_resolves_, stat_compute_color_resolves_, stat_depth_resolves_,
-        stat_dont_care_color_, stat_dont_care_depth_, stat_load_clear_folded_,
-        stat_hoist_blocked_, stat_memexport_fast_, stat_memexport_full_, stat_fence_blocks_,
-        stat_fence_wait_us_ / 1000, stat_resolve_captures_, stat_draw_us_ / 1000,
-        stat_swap_us_ / 1000, stat_watch_faults_.load(std::memory_order_relaxed),
-        stat_watch_fault_pages_.load(std::memory_order_relaxed), stat_watch_arms_,
-        stat_watch_arm_pages_, stat_pipelines_created_, stat_pipeline_us_ / 1000,
-        stat_pipeline_max_us_ / 1000, stat_pipeline_job_us_ / 1000, stat_draws_dropped_);
+  if (guest_frame_count() > 0 && (guest_frame_count() % kStatsReportFrames) == 0) {
+    // Report this window's delta, then start a new one; the lifetime totals stay for shutdown.
+    AddWindowStatsToTotal();
+    LogFrameStats(stats_, guest_frame_count());
+    stats_ = {};
   }
   const size_t created_pipelines = pipeline_count_.load(std::memory_order_acquire);
   const size_t saved_pipelines = saved_pipeline_count_.load(std::memory_order_acquire);
@@ -4681,6 +4732,11 @@ void NativeCommandProcessor::RecordIndexUploads(std::span<const FrameCommand> co
 }
 
 size_t NativeCommandProcessor::RecordPending() {
+  const bool time_record = debug_stats_enabled_;
+  std::chrono::steady_clock::time_point record_start{};
+  if (time_record) {
+    record_start = std::chrono::steady_clock::now();
+  }
   // Clear the fallback textures and move them to the shader-read layout once,
   // before any draw that may sample them.
   texture_cache_->RecordNullTextureInitialization(command_buffer_);
@@ -4821,6 +4877,11 @@ size_t NativeCommandProcessor::RecordPending() {
     }
   }
   FlushAllDeferredClears();
+  if (time_record) {
+    stats_.record_us += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                                     std::chrono::steady_clock::now() - record_start)
+                                     .count());
+  }
   return drawn;
 }
 
