@@ -1662,6 +1662,61 @@ TEST_CASE("Native linear texture decode keeps swapped reads inside the source", 
   CHECK(got == std::vector<uint8_t>{3, 4, 1, 2, 0, 0});
 }
 
+TEST_CASE("Native linear texture decode keeps every block whose read fits", "[gpu][native]") {
+  // Each block inside the source decodes when every byte it reads is inside it too, and is zero
+  // otherwise; 8in16 on 2-byte blocks reads only the block itself, so the last one is kept when
+  // the source ends in the middle of a 32-bit word.
+  auto run = [](auto tag_bs, auto tag_sw) {
+    constexpr uint32_t bs = decltype(tag_bs)::value;
+    constexpr size_t sw = decltype(tag_sw)::value;
+    for (size_t source_size = 4; source_size <= 8; ++source_size) {
+      std::vector<uint8_t> source(source_size);
+      for (size_t i = 0; i < source_size; ++i) {
+        source[i] = uint8_t(0x10 + i);
+      }
+      constexpr uint32_t blocks = 8 / bs;
+      std::vector<uint8_t> got(size_t(blocks) * bs, 0xCD);
+      native::DecodeLinear2DCopyLevel<bs, sw>(source.data(), source.size(), got.data(), 1, blocks,
+                                              1, 0, 0, 8, 0, got.size());
+      for (uint32_t x = 0; x < blocks; ++x) {
+        const size_t o = size_t(x) * bs;
+        // The source bytes block x reads, in output order.
+        std::vector<size_t> reads;
+        if constexpr (bs == 1) {
+          reads = {o ^ sw};
+        } else if constexpr (sw == 0) {
+          reads = {o, o + 1};
+        } else if constexpr (sw == 1) {
+          reads = {o + 1, o};
+        } else if constexpr (sw == 2) {
+          reads = {o ^ 2, (o ^ 2) + 1};
+        } else {
+          reads = {(o ^ 2) + 1, o ^ 2};
+        }
+        // A block that is itself past the source is outside the texture, whatever its swap reads.
+        const bool fits =
+            o + bs <= source_size &&
+            std::all_of(reads.begin(), reads.end(), [&](size_t r) { return r < source_size; });
+        for (uint32_t b = 0; b < bs; ++b) {
+          INFO("block size " << bs << ", swap " << sw << ", source " << source_size << ", block "
+                             << x << ", byte " << b);
+          CHECK(got[o + b] == (fits ? source[reads[b]] : 0));
+        }
+      }
+    }
+  };
+  using B1 = std::integral_constant<uint32_t, 1>;
+  using B2 = std::integral_constant<uint32_t, 2>;
+  run(B1{}, std::integral_constant<size_t, 0>{});
+  run(B1{}, std::integral_constant<size_t, 1>{});
+  run(B1{}, std::integral_constant<size_t, 2>{});
+  run(B1{}, std::integral_constant<size_t, 3>{});
+  run(B2{}, std::integral_constant<size_t, 0>{});
+  run(B2{}, std::integral_constant<size_t, 1>{});
+  run(B2{}, std::integral_constant<size_t, 2>{});
+  run(B2{}, std::integral_constant<size_t, 3>{});
+}
+
 TEST_CASE("Native chunked tiled texture decode matches byte-by-byte reference", "[gpu][native]") {
   auto run_case = [&](auto tag_bs, auto tag_sw, uint32_t pitch, uint32_t sx, uint32_t sy,
                       uint32_t w, uint32_t h) {

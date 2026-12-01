@@ -562,10 +562,31 @@ inline void DecodeLinear2DCopyLevel(const uint8_t* __restrict source, size_t sou
                                     uint32_t row_pitch_bytes, size_t slice_stride_bytes,
                                     size_t dst_slice_bytes, uint8_t* row_scratch = nullptr) {
   const size_t row_copy_bytes = size_t(blocks_x) * BlockSize;
-  // One past the last source byte read for [offset, offset + length): a swap of 1- or 2-byte
-  // blocks reads within the 32-bit word around them.
+  // One past the last source byte read for [offset, offset + length). A swapped 1- or 2-byte block
+  // is read inside the word around it (CopySwapBlock): 1-byte blocks at offset ^ Swap, 2-byte
+  // blocks at offset ^ 2 for the swaps with bit 1 set; 8in16 on 2-byte blocks reads only the block.
+  constexpr size_t kReadWord = Swap == 0 || BlockSize >= 4 ? 1
+                               : (Swap & 2) != 0          ? 4
+                               : BlockSize == 1           ? 2
+                                                          : 1;
   const auto read_end = [](size_t offset, size_t length) {
-    return Swap != 0 && BlockSize < 4 ? (offset + length + 3) & ~size_t(3) : offset + length;
+    return (offset + length + kReadWord - 1) & ~(kReadWord - 1);
+  };
+  // Whether a block is inside the source and so is every byte it reads (exact, for the per-block
+  // path; the row check above may reject a row whose last word is only partly present).
+  const auto block_fits = [source_size](size_t offset) {
+    if (offset > source_size || BlockSize > source_size - offset) {
+      return false;
+    }
+    size_t last;
+    if constexpr (BlockSize == 1) {
+      last = offset ^ Swap;
+    } else if constexpr (BlockSize == 2) {
+      last = ((Swap & 2) != 0 ? offset ^ 2 : offset) + 1;
+    } else {
+      last = offset + BlockSize - 1;
+    }
+    return last < source_size;
   };
   for (uint32_t slice = 0; slice < slices; ++slice) {
     const size_t slice_base = size_t(slice) * slice_stride_bytes;
@@ -578,7 +599,7 @@ inline void DecodeLinear2DCopyLevel(const uint8_t* __restrict source, size_t sou
         for (uint32_t x = 0; x < blocks_x; ++x) {
           const size_t offset = row_src_offset + size_t(x) * BlockSize;
           uint8_t* out = row_dst + size_t(x) * BlockSize;
-          if (offset <= source_size && read_end(offset, BlockSize) <= source_size) {
+          if (block_fits(offset)) {
             CopySwapBlock<BlockSize, Swap>(source, offset, out);
           } else {
             std::memset(out, 0, BlockSize);
