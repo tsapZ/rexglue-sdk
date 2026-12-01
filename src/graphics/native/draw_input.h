@@ -693,13 +693,6 @@ constexpr bool CanUseResolvedCubeFace(bool format_matches, uint32_t face_width,
                                                  texture_height, scale_x, scale_y);
 }
 
-// A 3D texture rendered on the GPU: the guest resolves each Z slice with copy_dest_array, pointing
-// RB_COPY_DEST_BASE at the group of 8 slices holding it and selecting the slice in the group with
-// copy_dest_slice. Each group is one 8-layer resolve image; a fetch of the whole volume copies
-// the groups' layers into the depth slices of a cached 3D image.
-constexpr uint32_t kResolvedVolumeGroupDepth = 8;
-constexpr uint32_t kMaxResolvedVolumeGroups = 8;
-
 struct ResolvedVolumeKey {
   uint32_t address = 0;
   uint32_t width = 0;
@@ -716,22 +709,6 @@ struct ResolvedVolumeKeyHash {
     return size_t(XXH3_64bits(fields.data(), sizeof(fields)));
   }
 };
-
-// Guest address of the group of 8 Z slices starting at slice 8 * `group` of a tiled 3D texture:
-// where an array resolve of those slices is keyed. Pitch and height in blocks, as the texture
-// layout (and the resolve's copy_dest_pitch / copy_dest_height) give them.
-inline uint32_t GetResolvedVolumeGroupAddress(uint32_t base, uint32_t group, uint32_t pitch_blocks,
-                                              uint32_t height_blocks, uint32_t bpb_log2) {
-  return base + uint32_t(texture_util::GetTiledOffset3D(
-                    0, 0, int32_t(group * kResolvedVolumeGroupDepth), pitch_blocks, height_blocks,
-                    bpb_log2));
-}
-
-// Whether the first `count` layers of an 8-layer array resolve have all been written.
-constexpr bool AreResolvedLayersWritten(uint8_t written_layers, uint32_t count) {
-  const uint32_t needed = count >= 8 ? 0xFFu : ((1u << count) - 1u);
-  return (written_layers & needed) == needed;
-}
 
 // A cached GPU-resolved cube only needs to re-copy its six faces when it has
 // never been uploaded or at least one face resolve version changed.
@@ -1711,24 +1688,9 @@ constexpr bool IsDrawScaleNativeForPitch(uint32_t surface_pitch, xenos::MsaaSamp
 // 64bpp formats and 4x MSAA, half as tall for 2x and 4x MSAA.
 constexpr VkExtent2D GetEdramTileHostExtent(xenos::MsaaSamples samples, bool is_64bpp,
                                             uint32_t scale_x, uint32_t scale_y) {
-  const uint32_t width = xenos::kEdramTileWidthSamples >>
-                         ((samples >= xenos::MsaaSamples::k4X ? 1 : 0) + (is_64bpp ? 1 : 0));
-  const uint32_t height =
-      xenos::kEdramTileHeightSamples >> (samples >= xenos::MsaaSamples::k2X ? 1 : 0);
-  return {width * scale_x, height * scale_y};
+  const auto [width, height] = GetEdramTileHostExtentPixels(samples, is_64bpp, scale_x, scale_y);
+  return {width, height};
 }
-
-// EDRAM ownership transfers between targets of different formats, sample counts or pitches
-// (edram_transfer.frag). Format codes of the native host formats, shared with the shader.
-enum EdramTransferFormat : uint32_t {
-  kEdramTransferRgba8 = 0,
-  kEdramTransferRgb10A2 = 1,
-  kEdramTransferRg16f = 2,
-  kEdramTransferRgba16f = 3,
-  kEdramTransferR32f = 4,
-  kEdramTransferD24S8 = 8,
-  kEdramTransferD24FS8 = 9,
-};
 
 // The transfer format of a native target: its host format, and for depth the guest format
 // (both depth formats may be D32_SFLOAT_S8_UINT on the host, holding different values).
@@ -1753,149 +1715,6 @@ inline std::optional<uint32_t> GetEdramTransferFormat(VkFormat format, bool dept
       return std::nullopt;
   }
 }
-constexpr bool IsEdramTransferFormatDepth(uint32_t format) { return format >= kEdramTransferD24S8; }
-constexpr bool IsEdramTransferFormat64bpp(uint32_t format) {
-  return format == kEdramTransferRgba16f;
-}
-constexpr uint32_t GetMsaaSamplesLog2(xenos::MsaaSamples samples) {
-  return samples >= xenos::MsaaSamples::k4X ? 2 : samples >= xenos::MsaaSamples::k2X ? 1 : 0;
-}
-
-// Push constant words of a transfer: pitches in tiles (as the target's EDRAM rows use them, twice
-// the 32bpp count for 64bpp) and destination base - source base in tiles.
-constexpr uint32_t PackEdramTransferAddress(uint32_t dest_pitch_tiles, uint32_t source_pitch_tiles,
-                                            int32_t source_to_dest_tiles) {
-  return (dest_pitch_tiles & 0x3FFu) | ((source_pitch_tiles & 0x3FFu) << 10) |
-         (uint32_t(source_to_dest_tiles) << 20);
-}
-constexpr uint32_t PackEdramTransferFormats(uint32_t source_format, uint32_t dest_format,
-                                            uint32_t source_msaa_log2, uint32_t dest_msaa_log2,
-                                            uint32_t scale_x, uint32_t scale_y) {
-  return (source_format & 15u) | ((dest_format & 15u) << 4) | ((source_msaa_log2 & 3u) << 8) |
-         ((dest_msaa_log2 & 3u) << 10) | ((scale_x & 15u) << 12) | ((scale_y & 15u) << 16);
-}
-
-// A side of a transfer: the target's EDRAM placement and layout.
-struct EdramTransferTarget {
-  uint32_t base_tile = 0;
-  uint32_t pitch_tiles = 0;  // Tiles per row of the target (64bpp counts twice).
-  uint32_t msaa_log2 = 0;
-  uint32_t format = kEdramTransferRgba8;
-};
-
-// What the transfer shader reads for destination host pixel (x, y), host sample `sample`: source
-// host pixel and sample, the second 32bpp texel making a 64bpp destination sample (if any), and
-// which half of a 64bpp source texel a 32bpp destination takes. Mirrors edram_transfer.frag.
-struct EdramTransferRead {
-  uint32_t x = 0;
-  uint32_t y = 0;
-  uint32_t sample = 0;
-  uint32_t second_x = 0;
-  uint32_t second_sample = 0;
-  bool has_second = false;
-  uint32_t half = 0;
-};
-constexpr EdramTransferRead MapEdramTransferRead(const EdramTransferTarget& src,
-                                                 const EdramTransferTarget& dst, uint32_t x,
-                                                 uint32_t y, uint32_t ds, uint32_t scale_x,
-                                                 uint32_t scale_y, uint32_t tile_mask) {
-  const uint32_t tile_w = xenos::kEdramTileWidthSamples * scale_x;
-  const uint32_t tile_h = xenos::kEdramTileHeightSamples * scale_y;
-  const bool src64 = IsEdramTransferFormat64bpp(src.format);
-  const bool dst_color = !IsEdramTransferFormatDepth(dst.format);
-  const bool dst64 = dst_color && IsEdramTransferFormat64bpp(dst.format);
-  const bool src_color = !IsEdramTransferFormatDepth(src.format);
-  const uint32_t sm = src.msaa_log2, dm = dst.msaa_log2;
-  const uint32_t dst_tile_w = tile_w >> ((dst64 ? 1 : 0) + (dm >= 2 ? 1 : 0));
-  const uint32_t dst_tile_h = tile_h >> (dm >= 1 ? 1 : 0);
-  const uint32_t dx = x % dst_tile_w, dy = y % dst_tile_h;
-  const uint32_t dst_tile = dst.pitch_tiles * (y / dst_tile_h) + x / dst_tile_w;
-  uint32_t ss = ds, sx = dx, sy = dy, half = 0;
-  if (!src64 && dst64) {
-    if (sm == 2) {
-      if (dm == 2) {
-        ss = ds & 2u;
-        sx = (dx << 1) | (ds & 1u);
-      } else if (dm == 1) {
-        ss = (ds ^ 1u) << 1;
-      } else {
-        ss = (dy & 1u) << 1;
-        sy = dy >> 1;
-      }
-    } else {
-      sx = dm == 2 ? ((dx << 2) | ((ds & 1u) << 1)) : (dx << 1);
-    }
-  } else if (src64 && !dst64) {
-    if (dm == 2) {
-      if (sm == 2) {
-        ss = (ds & ~1u) | (dx & 1u);
-        sx = dx >> 1;
-      }
-      half = ds & 1u;
-    } else {
-      if (sm == 2) {
-        ss = (dx >> 1) & 1u;
-        if (dm == 1) {
-          ss |= ((ds ^ 1u) & 1u) << 1;
-        } else {
-          ss |= (dy & 1u) << 1;
-          sy = dy >> 1;
-        }
-        sx = dx >> 2;
-      } else {
-        sx = dx >> 1;
-      }
-      half = dx & 1u;
-    }
-  } else if (sm != dm) {
-    if (sm == 2) {
-      if (dm == 1) {
-        ss = (dx & 1u) | ((ds ^ 1u) << 1);
-        sx = dx >> 1;
-      } else {
-        ss = (dx & 1u) | ((dy & 1u) << 1);
-        sx = dx >> 1;
-        sy = dy >> 1;
-      }
-    } else if (dm == 2) {
-      sx = (dx << 1) | (ds & 1u);
-    }
-  }
-  if (sm < 2 && sm != dm) {
-    if (dm == 2) {
-      if (sm == 1) {
-        ss = (ds >> 1) ^ 1u;
-      } else {
-        sy = (dy << 1) | ((ds >> 1) & 1u);
-      }
-    } else if (sm == 1) {
-      ss = (dy & 1u) ^ 1u;
-      sy = dy >> 1;
-    } else {
-      sy = (dy << 1) | ((ds ^ 1u) & 1u);
-    }
-  }
-  const uint32_t src_dwords_log2 = (sm >= 2 ? 1u : 0u) + (src64 ? 1u : 0u);
-  if (src_color != dst_color) {
-    const uint32_t half_row = tile_w >> (1u + src_dwords_log2);
-    sx = sx < half_row ? sx + half_row : sx - half_row;
-  }
-  const int32_t src_to_dst = int32_t(dst.base_tile) - int32_t(src.base_tile);
-  const uint32_t src_tile = uint32_t(int32_t(dst_tile) + src_to_dst) & tile_mask;
-  const uint32_t src_tile_w = tile_w >> src_dwords_log2;
-  const uint32_t src_tile_h = tile_h >> (sm >= 1 ? 1u : 0u);
-  EdramTransferRead read;
-  read.x = src_tile_w * (src_tile % src.pitch_tiles) + sx;
-  read.y = src_tile_h * (src_tile / src.pitch_tiles) + sy;
-  read.sample = sm ? ss : 0;
-  read.half = half;
-  if (!src64 && dst64) {
-    read.has_second = true;
-    read.second_x = sm == 2 ? read.x : (read.x | 1u);
-    read.second_sample = sm == 2 ? (ss | 1u) : read.sample;
-  }
-  return read;
-}
 
 // Destination host-pixel rectangles covering absolute EDRAM tiles [start, end) of a target at
 // `base` (at most 3: the partial first row, whole rows, the partial last row).
@@ -1903,43 +1722,13 @@ inline void GetEdramTransferRectangles(uint32_t start, uint32_t end, uint32_t ba
                                        uint32_t pitch_tiles, xenos::MsaaSamples samples,
                                        bool is_64bpp, uint32_t scale_x, uint32_t scale_y,
                                        uint32_t tile_count, std::vector<VkRect2D>& out) {
+  std::vector<ResolveRectangle> rectangles;
+  GetEdramTransferRectangles(start, end, base, pitch_tiles, samples, is_64bpp, scale_x, scale_y,
+                             tile_count, rectangles);
   out.clear();
-  if (end <= start || !pitch_tiles) {
-    return;
-  }
-  const VkExtent2D tile = GetEdramTileHostExtent(samples, is_64bpp, scale_x, scale_y);
-  const uint32_t local_offset = start < base ? tile_count : 0;
-  const uint32_t local_start = local_offset + start - base;
-  const uint32_t local_end = local_offset + end - base;
-  const uint32_t rows_start = local_start / pitch_tiles;
-  const uint32_t rows_end = (local_end + pitch_tiles - 1) / pitch_tiles;
-  const uint32_t rows = rows_end - rows_start;
-  const uint32_t first_start = local_start - rows_start * pitch_tiles;
-  const uint32_t last_end = pitch_tiles - (rows_end * pitch_tiles - local_end);
-  auto add = [&](uint32_t x_tiles, uint32_t y_tiles, uint32_t w_tiles, uint32_t h_tiles) {
-    if (w_tiles && h_tiles) {
-      out.push_back({{int32_t(x_tiles * tile.width), int32_t(y_tiles * tile.height)},
-                     {w_tiles * tile.width, h_tiles * tile.height}});
-    }
-  };
-  if (rows == 1) {
-    add(first_start, rows_start, last_end - first_start, 1);
-    return;
-  }
-  uint32_t mid_start = rows_start + 1;
-  uint32_t mid = rows - 2;
-  if (first_start != 0) {
-    add(first_start, rows_start, pitch_tiles - first_start, 1);
-  } else {
-    --mid_start;
-    ++mid;
-  }
-  if (last_end == pitch_tiles) {
-    ++mid;
-  }
-  add(0, mid_start, pitch_tiles, mid);
-  if (last_end != pitch_tiles) {
-    add(0, rows_end - 1, last_end, 1);
+  out.reserve(rectangles.size());
+  for (const ResolveRectangle& rect : rectangles) {
+    out.push_back({{int32_t(rect.x), int32_t(rect.y)}, {rect.width, rect.height}});
   }
 }
 
