@@ -582,6 +582,9 @@ void NativeTargetCache::ClaimTiles(CachedTarget& target, uint32_t tile, uint32_t
           EdramTransferDraw draw;
           GetEdramTransferRectangles(run_start, run_end, tile, pitch_tiles, samples, is_64bpp, sx,
                                      sy, edram_tile_count, draw.rectangles);
+          GetEdramTransferRectangles(run_start, run_end, owner.base, owner.pitch_tiles,
+                                     owner.samples, owner.is_64bpp, sx, sy, edram_tile_count,
+                                     draw.source_rectangles);
           if (draw.rectangles.empty()) {
             return;
           }

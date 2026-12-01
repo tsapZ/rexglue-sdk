@@ -5,6 +5,7 @@
 #include <memory>
 #include <span>
 #include <tuple>
+#include <vector>
 
 #include <rex/ui/vulkan/single_layout_descriptor_set_pool.h>
 
@@ -44,6 +45,9 @@ class EdramTransfer {
     uint32_t formats = 0;
     uint32_t tile_mask = 0;
     std::span<const VkRect2D> rectangles;
+    // Source rectangles to copy into the UINT scratch instead of the whole source; empty means
+    // the whole source.
+    std::vector<VkRect2D> source_rectangles;
   };
   // Records the transfer outside a render pass: transitions both images and draws the
   // rectangles into the destination (cleared first if it holds nothing yet).

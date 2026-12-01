@@ -78,6 +78,7 @@ struct Queued {
   const ColorImage* target;  // Cleared image, or transfer destination.
   const ColorImage* source;  // Transfer source.
   size_t copies;
+  std::vector<VkRect2D> source_rectangles;  // Drawn transfers' f16 source rectangles.
 };
 
 // A vertex shader object for the clear draws; the target cache only passes it on.
@@ -95,20 +96,20 @@ struct Harness {
   NativeTargetCache cache;
 
   Harness()
-      : cache(Context().device(), Context().allocator, clock, 1, 1, false,
-              [this](const native::DrawInput&, std::span<const uint32_t>,
-                     const Shader::Translation&, const Shader::Translation*, uint32_t,
-                     const std::shared_ptr<ColorImage>& image) {
-                queued.push_back({Queued::Kind::kClear, image.get(), nullptr, 0});
-              },
-              [this](const std::shared_ptr<ColorImage>& source,
-                     const std::shared_ptr<ColorImage>& destination,
-                     std::vector<VkImageCopy> copies,
-                     std::optional<native::EdramTransferDraw> draw) {
-                queued.push_back({draw ? Queued::Kind::kDrawnTransfer : Queued::Kind::kTransfer,
-                                  destination.get(), source.get(),
-                                  draw ? draw->rectangles.size() : copies.size()});
-              }) {
+      : cache(
+            Context().device(), Context().allocator, clock, 1, 1, false,
+            [this](const native::DrawInput&, std::span<const uint32_t>, const Shader::Translation&,
+                   const Shader::Translation*, uint32_t, const std::shared_ptr<ColorImage>& image) {
+              queued.push_back({Queued::Kind::kClear, image.get(), nullptr, 0});
+            },
+            [this](const std::shared_ptr<ColorImage>& source,
+                   const std::shared_ptr<ColorImage>& destination, std::vector<VkImageCopy> copies,
+                   std::optional<native::EdramTransferDraw> draw) {
+              queued.push_back({draw ? Queued::Kind::kDrawnTransfer : Queued::Kind::kTransfer,
+                                destination.get(), source.get(),
+                                draw ? draw->rectangles.size() : copies.size(),
+                                draw ? draw->source_rectangles : std::vector<VkRect2D>{}});
+            }) {
     cache.set_format_transfer_samples(VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT);
   }
 
@@ -705,6 +706,13 @@ TEST_CASE("Native target cache orders tile copies against fast clears by when th
     CHECK(h.queued[1].kind == Queued::Kind::kDrawnTransfer);
     CHECK(h.queued[1].source == drawn_4x.get());
     CHECK(h.queued[1].target == a.get());
+    // The 4x source's rectangles cover the same tiles at half the 1x destination's width and
+    // height.
+    REQUIRE(h.queued[1].source_rectangles.size() == 1);
+    CHECK(h.queued[1].source_rectangles[0].offset.x == 0);
+    CHECK(h.queued[1].source_rectangles[0].offset.y == 0);
+    CHECK(h.queued[1].source_rectangles[0].extent.width == kPitch4x);
+    CHECK(h.queued[1].source_rectangles[0].extent.height == 360);
   }
 }
 
@@ -969,10 +977,11 @@ std::vector<uint8_t> Read(Commands& commands, TransferTarget& target,
 }
 
 bool Transfer(Commands& commands, native::EdramTransfer& transfer, TransferTarget& src,
-              TransferTarget& dst) {
+              TransferTarget& dst, uint32_t tile_count = kTransferTiles,
+              bool with_source_rectangles = false) {
   std::vector<VkRect2D> rects;
   const bool dst64 = native::IsEdramTransferFormat64bpp(dst.edram.format);
-  native::GetEdramTransferRectangles(0, kTransferTiles, 0, dst.edram.pitch_tiles,
+  native::GetEdramTransferRectangles(0, tile_count, 0, dst.edram.pitch_tiles,
                                      xenos::MsaaSamples(dst.edram.msaa_log2), dst64, 1, 1, 2048,
                                      rects);
   native::EdramTransfer::Draw draw;
@@ -983,6 +992,11 @@ bool Transfer(Commands& commands, native::EdramTransfer& transfer, TransferTarge
                                                   src.edram.msaa_log2, dst.edram.msaa_log2, 1, 1);
   draw.tile_mask = 2047;
   draw.rectangles = rects;
+  if (with_source_rectangles) {
+    native::GetEdramTransferRectangles(
+        0, tile_count, 0, src.edram.pitch_tiles, xenos::MsaaSamples(src.edram.msaa_log2),
+        native::IsEdramTransferFormat64bpp(src.edram.format), 1, 1, 2048, draw.source_rectangles);
+  }
   const size_t descriptor = transfer.Allocate();
   VkCommandBuffer cb = commands.Begin();
   const bool recorded = transfer.Record(cb, descriptor, draw);
@@ -1193,6 +1207,69 @@ TEST_CASE("Native EDRAM transfers keep NaN, infinity and denormal bits",
     }
   }
   CHECK(combinations > 0);
+}
+
+TEST_CASE("Native EDRAM transfers keep f16 source bits in explicit source rectangles",
+          "[gpu][native][vulkan]") {
+  REQUIRE_VULKAN();
+  native::EdramTransfer transfer(Context().device(), Context().allocator);
+  REQUIRE(transfer.Initialize());
+  Commands commands;
+
+  const auto check = [&](uint32_t source_format, uint32_t dest_format) {
+    // Only the first tile row is transferred: a source rectangle smaller than the whole source.
+    constexpr uint32_t kTileRow = 2;
+    auto src = MakeTarget(source_format, 0, 2);
+    auto dst = MakeTarget(dest_format, 0, 4);
+    REQUIRE(src);
+    REQUIRE(dst);
+    const uint32_t texel = TexelBytes(source_format);
+    REQUIRE(TexelBytes(dest_format) == texel);
+    const auto pattern = MakeNanBitPattern(size_t(src->extent.width) * src->extent.height * texel);
+    Upload(commands, *src, pattern);
+    REQUIRE(Transfer(commands, transfer, *src, *dst, kTileRow, true));
+    const auto result = Read(commands, *dst);
+    REQUIRE(result.size() == size_t(dst->extent.width) * dst->extent.height * texel);
+
+    std::vector<VkRect2D> source_rectangles;
+    native::GetEdramTransferRectangles(
+        0, kTileRow, 0, src->edram.pitch_tiles, xenos::MsaaSamples(src->edram.msaa_log2),
+        native::IsEdramTransferFormat64bpp(source_format), 1, 1, 2048, source_rectangles);
+    REQUIRE(!source_rectangles.empty());
+    size_t covered = 0;
+    for (const VkRect2D& rect : source_rectangles) {
+      covered += size_t(rect.extent.width) * rect.extent.height;
+    }
+    CHECK(covered < size_t(src->extent.width) * src->extent.height);
+
+    size_t mismatches = 0, first = size_t(-1);
+    for (const VkRect2D& rect : source_rectangles) {
+      for (uint32_t y = 0; y < rect.extent.height; ++y) {
+        for (uint32_t x = 0; x < rect.extent.width; ++x) {
+          const size_t source =
+              (size_t(rect.offset.y + y) * src->extent.width + rect.offset.x + x) * texel;
+          // The destination's matching rectangle starts at the same tile row origin.
+          const size_t destination = (size_t(y) * dst->extent.width + x) * texel;
+          if (std::memcmp(&pattern[source], &result[destination], texel) != 0) {
+            if (first == size_t(-1)) {
+              first = size_t(y) * dst->extent.width + x;
+            }
+            ++mismatches;
+          }
+        }
+      }
+    }
+    INFO("source " << EdramFormatName(source_format) << " to " << EdramFormatName(dest_format)
+                   << ": " << mismatches << " pixels differ, first " << first);
+    CHECK(mismatches == 0);
+  };
+
+  SECTION("RG16F source into R32F") {
+    check(native::kEdramTransferRg16f, native::kEdramTransferR32f);
+  }
+  SECTION("RGBA16F source into RGBA16F") {
+    check(native::kEdramTransferRgba16f, native::kEdramTransferRgba16f);
+  }
 }
 
 TEST_CASE("Native EDRAM transfers keep host depth exactly between sample counts",

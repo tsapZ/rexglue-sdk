@@ -1739,6 +1739,9 @@ struct EdramTransferDraw {
   uint32_t formats = 0;
   uint32_t tile_mask = 0;
   std::vector<VkRect2D> rectangles;
+  // Source host-pixel rectangles covering the same tiles, for copying only what the draw reads
+  // from an f16 source. Empty means the whole source.
+  std::vector<VkRect2D> source_rectangles;
 };
 
 // Callback table allowing image/texture/sampler destructors to purge stale

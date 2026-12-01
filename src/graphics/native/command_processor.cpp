@@ -4455,6 +4455,7 @@ void NativeCommandProcessor::RecordTileTransfer(const QueuedTileTransfer& transf
     draw.formats = transfer.draw->formats;
     draw.tile_mask = transfer.draw->tile_mask;
     draw.rectangles = transfer.draw->rectangles;
+    draw.source_rectangles = transfer.draw->source_rectangles;
     edram_transfer_->Record(command_buffer_, transfer.descriptor, draw);
     return;
   }

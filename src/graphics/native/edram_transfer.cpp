@@ -344,17 +344,45 @@ bool EdramTransfer::Record(VkCommandBuffer commands, size_t descriptor, const Dr
   vk.vkUpdateDescriptorSets(device_.device(), write_count, writes.data(), 0, nullptr);
 
   if (source_uint) {
-    // The shader can fetch any source texel, so copy the whole source rather than its bounds.
     const VkExtent2D source_extent = draw.source->extent();
     draw.source->Transition(commands, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                             VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
     source_scratch->Transition(commands, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
-    VkImageCopy copy{};
-    copy.srcSubresource = copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    copy.extent = {source_extent.width, source_extent.height, 1};
-    vk.vkCmdCopyImage(commands, draw.source->image(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                      source_scratch->image(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+    if (!draw.source_rectangles.empty()) {
+      // The caller knows which source tiles the destination rectangles read: copy only those
+      // instead of the whole source.
+      std::vector<VkImageCopy> copies;
+      copies.reserve(draw.source_rectangles.size());
+      for (const VkRect2D& rect : draw.source_rectangles) {
+        const int32_t x0 = std::clamp(rect.offset.x, 0, int32_t(source_extent.width));
+        const int32_t y0 = std::clamp(rect.offset.y, 0, int32_t(source_extent.height));
+        const int32_t x1 =
+            std::clamp(rect.offset.x + int32_t(rect.extent.width), 0, int32_t(source_extent.width));
+        const int32_t y1 = std::clamp(rect.offset.y + int32_t(rect.extent.height), 0,
+                                      int32_t(source_extent.height));
+        if (x1 <= x0 || y1 <= y0) {
+          continue;
+        }
+        VkImageCopy copy{};
+        copy.srcSubresource = copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copy.srcOffset = copy.dstOffset = {x0, y0, 0};
+        copy.extent = {uint32_t(x1 - x0), uint32_t(y1 - y0), 1};
+        copies.push_back(copy);
+      }
+      if (!copies.empty()) {
+        vk.vkCmdCopyImage(commands, draw.source->image(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                          source_scratch->image(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                          uint32_t(copies.size()), copies.data());
+      }
+    } else {
+      // The shader can fetch any source texel, so copy the whole source rather than its bounds.
+      VkImageCopy copy{};
+      copy.srcSubresource = copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+      copy.extent = {source_extent.width, source_extent.height, 1};
+      vk.vkCmdCopyImage(commands, draw.source->image(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                        source_scratch->image(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+    }
   }
 
   const bool dest_initialized = draw.destination->initialized();
