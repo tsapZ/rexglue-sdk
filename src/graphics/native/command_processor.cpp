@@ -2868,8 +2868,10 @@ bool NativeCommandProcessor::IssueCopy() {
       !copy.copy_dest_info.copy_dest_swap && !dest_array &&
       uint32_t(copy.copy_dest_info.copy_dest_endian) <= 3;
   const uint32_t copy_dest_pitch = regs.Get<reg::RB_COPY_DEST_PITCH>().copy_dest_pitch;
+  // In the destination image's coordinates, which the deferred readback uses with the entry's
+  // address: a resolve continuing a tiled destination starts at that destination's tile offset.
   const ResolveRectangle guest_rect{
-      copy.copy_dest_x, copy.copy_dest_y,
+      uint32_t(destination_offset.x) / sx, uint32_t(destination_offset.y) / sy,
       uint32_t(copy.coordinate_info.width_div_8) << xenos::kResolveAlignmentPixelsLog2,
       copy.height_div_8 << xenos::kResolveAlignmentPixelsLog2};
   CachedResolve resolve_entry{{destination, clock_.next},
