@@ -341,6 +341,7 @@ void DrawBindings::PurgeImageViews(std::span<const VkImageView> views) {
           retired_texture_sets_[s].emplace_back(it->second.pool_index,
                                                 it->second.last_use_submission);
           RemoveTextureSetFromViewIndex(s, key_ptr, v);
+          texture_set_lru_[s].erase(it->second.lru_it);
           cache.erase(it);
           purged_any = true;
         }
@@ -364,6 +365,7 @@ void DrawBindings::PurgeSampler(VkSampler sampler) {
         retired_texture_sets_[s].emplace_back(it->second.pool_index,
                                               it->second.last_use_submission);
         RemoveTextureSetFromViewIndex(s, &it->first);
+        texture_set_lru_[s].erase(it->second.lru_it);
         it = cache.erase(it);
         purged_any = true;
       } else {
@@ -396,11 +398,19 @@ VkDescriptorSet DrawBindings::GetOrCreateTextureSet(size_t set_slot, uint32_t fr
     auto& fast_slot = fast_texture_sets_[stage][fast_idx];
     if (fast_slot.epoch == fast_texture_set_epoch_[stage] && fast_slot.hash == fast_hash &&
         TextureSetKeyEqual{}(*fast_slot.key, key_view)) {
-      fast_slot.entry->last_use_submission = submission;
+      if (fast_slot.entry->last_use_submission != submission) {
+        fast_slot.entry->last_use_submission = submission;
+        auto& lru = texture_set_lru_[stage];
+        lru.splice(lru.end(), lru, fast_slot.entry->lru_it);
+      }
       return fast_slot.set;
     }
     if (auto found = cache.find(key_view); found != cache.end()) {
-      found->second.last_use_submission = submission;
+      if (found->second.last_use_submission != submission) {
+        found->second.last_use_submission = submission;
+        auto& lru = texture_set_lru_[stage];
+        lru.splice(lru.end(), lru, found->second.lru_it);
+      }
       const VkDescriptorSet hit_set = pools[set_slot]->Get(found->second.pool_index);
       fast_slot = {fast_texture_set_epoch_[stage], fast_hash, &found->first, &found->second,
                    hit_set};
@@ -408,28 +418,37 @@ VkDescriptorSet DrawBindings::GetOrCreateTextureSet(size_t set_slot, uint32_t fr
     }
     if (cache.size() >= kMaxPersistentTextureSets) {
       ReclaimTextureSets(retired_submission);
-      // Evict up to 4 retired LRU entries if full.
+      // The list is in least-recently-used order, so only its front can be evicted. A front
+      // still in use by an in-flight submission means nothing is evictable.
       bool evicted_any = false;
-      for (size_t pass = 0; pass < 4 && cache.size() >= kMaxPersistentTextureSets; ++pass) {
-        auto victim = cache.end();
-        uint64_t oldest = UINT64_MAX;
-        for (auto it = cache.begin(); it != cache.end(); ++it) {
-          if (it->second.last_use_submission <= retired_submission &&
-              it->second.last_use_submission < oldest) {
-            oldest = it->second.last_use_submission;
-            victim = it;
-          }
+      auto& lru = texture_set_lru_[stage];
+      while (cache.size() >= kMaxPersistentTextureSets) {
+        if (lru.empty()) {
+          break;
         }
+        const TextureSetKey* victim_key = lru.front();
+        auto victim = cache.find(*victim_key);
         if (victim == cache.end()) {
+          // Stale entry (should not happen); drop it and keep looking.
+          lru.pop_front();
+          continue;
+        }
+        if (victim->second.last_use_submission > retired_submission) {
           break;
         }
         pools[set_slot]->Free(victim->second.pool_index);
-        RemoveTextureSetFromViewIndex(stage, &victim->first);
+        RemoveTextureSetFromViewIndex(stage, victim_key);
+        lru.pop_front();
         cache.erase(victim);
         evicted_any = true;
       }
       if (evicted_any) {
         ++fast_texture_set_epoch_[stage];
+      }
+      if (cache.size() >= kMaxPersistentTextureSets) {
+        // Every cached set is still in use; keep this one for the frame only rather than
+        // growing the persistent cache past its cap.
+        cacheable = false;
       }
     }
   }
@@ -491,6 +510,8 @@ VkDescriptorSet DrawBindings::GetOrCreateTextureSet(size_t set_slot, uint32_t fr
     auto [it, inserted] = cache.emplace(std::move(key), PersistentTextureSet{index, submission});
     if (inserted) {
       const TextureSetKey* key_ptr = &it->first;
+      auto& lru = texture_set_lru_[stage];
+      it->second.lru_it = lru.emplace(lru.end(), key_ptr);
       for (size_t vi = 0; vi < key_ptr->views.size(); ++vi) {
         const VkImageView v = key_ptr->views[vi];
         if (v == VK_NULL_HANDLE) {
@@ -744,8 +765,8 @@ bool DrawPass::Initialize(const DrawInput& input, const IndexBinding& index_bind
   has_texture_image_ops_ = false;
   has_texture_upload_ops_ = false;
   constexpr size_t kInlineTextures = 32;
-  std::array<uint32_t, kInlineTextures> inline_op_index{};
-  std::array<VkImageView, kInlineTextures> inline_texture_views{};
+  std::array<uint32_t, kInlineTextures> inline_op_index;
+  std::array<VkImageView, kInlineTextures> inline_texture_views;
   std::vector<uint32_t> heap_op_index;
   std::vector<VkImageView> heap_texture_views;
   uint32_t* op_index_for_input = inline_op_index.data();
@@ -870,9 +891,9 @@ bool DrawPass::Initialize(const DrawInput& input, const IndexBinding& index_bind
   const VkDeviceSize vertex_size =
       shared_vertex_buffer != VK_NULL_HANDLE ? 0 : input.vertices.size();
   VkDeviceSize size = vertex_size;
-  std::array<std::span<const uint8_t>, Translator::kConstantBufferCount> constants{};
-  std::array<VkDescriptorBufferInfo, Translator::kConstantBufferCount> constant_infos{};
-  std::array<uint64_t, Translator::kConstantBufferCount> constant_offsets{};
+  std::array<std::span<const uint8_t>, Translator::kConstantBufferCount> constants;
+  std::array<VkDescriptorBufferInfo, Translator::kConstantBufferCount> constant_infos;
+  std::array<uint64_t, Translator::kConstantBufferCount> constant_offsets;
   if (!use_preuploaded_constants) {
     constants = {{
         {reinterpret_cast<const uint8_t*>(&input.system), sizeof(input.system)},
@@ -1059,7 +1080,7 @@ bool DrawPass::Initialize(const DrawInput& input, const IndexBinding& index_bind
   // The shared memory buffer count is at most four, so keep the bindings on the
   // stack and only fall back to the heap for an unexpectedly large count.
   constexpr size_t kInlineSharedBuffers = 8;
-  std::array<VkDescriptorBufferInfo, kInlineSharedBuffers> inline_shared_infos{};
+  std::array<VkDescriptorBufferInfo, kInlineSharedBuffers> inline_shared_infos;
   std::vector<VkDescriptorBufferInfo> heap_shared_infos;
   std::array<VkWriteDescriptorSet, 1> writes{};
   uint32_t write_count = 0;
@@ -1153,7 +1174,7 @@ bool DrawPass::Initialize(const DrawInput& input, const IndexBinding& index_bind
       return sets_[set_slot] != VK_NULL_HANDLE;
     }
     constexpr size_t kInlineViews = 32;
-    std::array<VkImageView, kInlineViews> inline_views{};
+    std::array<VkImageView, kInlineViews> inline_views;
     std::vector<VkImageView> heap_views;
     VkImageView* view_ptr = inline_views.data();
     if (bindings.size() > kInlineViews) {

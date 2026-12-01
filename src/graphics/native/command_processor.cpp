@@ -237,7 +237,12 @@ bool NativeCommandProcessor::SetupContext() {
                           limits.sampledImageColorSampleCounts &
                           limits.sampledImageDepthSampleCounts & VK_SAMPLE_COUNT_2_BIT) != 0;
   }
-  color_format_blendable_.clear();
+  color_format_blendable_ = {
+      QueryColorFormatBlendable(VK_FORMAT_R8G8B8A8_UNORM),
+      QueryColorFormatBlendable(VK_FORMAT_A2B10G10R10_UNORM_PACK32),
+      QueryColorFormatBlendable(VK_FORMAT_R16G16_SFLOAT),
+      QueryColorFormatBlendable(VK_FORMAT_R16G16B16A16_SFLOAT),
+      QueryColorFormatBlendable(VK_FORMAT_R32_SFLOAT)};
   // Images are sub-allocated; without VMA they fall back to dedicated allocations.
   vma_allocator_ = ui::vulkan::CreateVmaAllocator(vulkan_device_, true);
   get_pipeline_cache_data_ = reinterpret_cast<PFN_vkGetPipelineCacheData>(
@@ -976,14 +981,15 @@ void NativeCommandProcessor::DrainMemoryInvalidations() {
   if (!has_pending_invalidations_.load(std::memory_order_acquire)) {
     return;
   }
-  std::vector<SequencedRange> writes;
+  std::vector<SequencedRange>& writes = invalidation_drain_scratch_;
   {
     std::lock_guard<std::mutex> lock(invalidation_mutex_);
     writes.swap(pending_invalidations_);
     has_pending_invalidations_.store(false, std::memory_order_release);
   }
   if (writes.empty()) return;
-  std::vector<PhysicalRange> invalidations;
+  std::vector<PhysicalRange>& invalidations = invalidation_ranges_scratch_;
+  invalidations.clear();
   invalidations.reserve(writes.size());
   for (const auto& write : writes) {
     invalidations.emplace_back(write.start, write.length);
@@ -1084,6 +1090,9 @@ void NativeCommandProcessor::DrainMemoryInvalidations() {
   // the union of written bytes and can process it once before the next draw.
   CoalescePhysicalRanges(invalidations);
   texture_cache_->InvalidateWrittenRanges(invalidations, writes);
+  // Keep the scratch capacity, but drop the drained entries before it is swapped into the pending
+  // list again.
+  writes.clear();
 }
 
 void NativeCommandProcessor::InvalidateGpuMemory() {
@@ -1932,7 +1941,7 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
 
   uint64_t uploaded_lo = 0;
   uint64_t uploaded_hi = 0;
-  std::array<std::pair<uint32_t, uint32_t>, 97> shared_vertex_reads{};
+  std::array<std::pair<uint32_t, uint32_t>, 97> shared_vertex_reads;
   uint32_t shared_vertex_read_count = 0;
   if (shared_index_read) {
     shared_vertex_reads[shared_vertex_read_count++] = *shared_index_read;
@@ -2401,17 +2410,29 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   return true;
 }
 
-bool NativeCommandProcessor::ColorFormatBlendable(VkFormat format) {
-  if (const auto it = color_format_blendable_.find(format); it != color_format_blendable_.end()) {
-    return it->second;
-  }
+bool NativeCommandProcessor::QueryColorFormatBlendable(VkFormat format) {
   VkFormatProperties properties{};
   vulkan_device_->vulkan_instance()->functions().vkGetPhysicalDeviceFormatProperties(
       vulkan_device_->physical_device(), format, &properties);
-  const bool blendable =
-      (properties.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT) != 0;
-  color_format_blendable_.emplace(format, blendable);
-  return blendable;
+  return (properties.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT) != 0;
+}
+
+bool NativeCommandProcessor::ColorFormatBlendable(VkFormat format) {
+  // ColorTargetFormat only produces these; the table is filled once in SetupContext.
+  switch (format) {
+    case VK_FORMAT_R8G8B8A8_UNORM:
+      return color_format_blendable_[0];
+    case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+      return color_format_blendable_[1];
+    case VK_FORMAT_R16G16_SFLOAT:
+      return color_format_blendable_[2];
+    case VK_FORMAT_R16G16B16A16_SFLOAT:
+      return color_format_blendable_[3];
+    case VK_FORMAT_R32_SFLOAT:
+      return color_format_blendable_[4];
+    default:
+      return QueryColorFormatBlendable(format);
+  }
 }
 
 std::shared_ptr<ColorImage> NativeCommandProcessor::FindTarget(uint32_t tile, uint32_t pitch,
@@ -3158,24 +3179,40 @@ bool NativeCommandProcessor::SyncMemexportForDraw(const SpirvShader& vs, const S
   bool overlaps = false;
   const auto check_shader = [&](const SpirvShader& shader) {
     for (const auto& binding : shader.texture_bindings()) {
+      if (overlaps) {
+        return;
+      }
       const auto fetch = regs.GetTextureFetch(binding.fetch_constant);
       if (fetch.type != xenos::FetchConstantType::kTexture) {
         continue;
       }
-      uint32_t width_minus_1, height_minus_1, depth_minus_1, base_page, mip_page, mip_min,
-          mip_max;
-      texture_util::GetSubresourcesFromFetchConstant(fetch, &width_minus_1, &height_minus_1,
-                                                     &depth_minus_1, &base_page, &mip_page,
-                                                     &mip_min, &mip_max);
-      const auto layout = texture_util::GetGuestTextureLayout(
-          fetch.dimension, fetch.pitch, width_minus_1 + 1, height_minus_1 + 1, depth_minus_1 + 1,
-          fetch.tiled, fetch.format, fetch.packed_mips, base_page != 0, mip_max);
-      if (base_page &&
-          memexport_gpu_newer_.Overlaps(base_page << 12, layout.base.level_data_extent_bytes)) {
+      MemexportTextureRange& range = memexport_texture_ranges_[binding.fetch_constant];
+      const std::array<uint32_t, 6> fetch_key{fetch.dword_0, fetch.dword_1, fetch.dword_2,
+                                              fetch.dword_3, fetch.dword_4, fetch.dword_5};
+      if (!range.valid || range.fetch != fetch_key) {
+        uint32_t width_minus_1, height_minus_1, depth_minus_1, base_page, mip_page, mip_min,
+            mip_max;
+        texture_util::GetSubresourcesFromFetchConstant(fetch, &width_minus_1, &height_minus_1,
+                                                       &depth_minus_1, &base_page, &mip_page,
+                                                       &mip_min, &mip_max);
+        const auto layout = texture_util::GetGuestTextureLayout(
+            fetch.dimension, fetch.pitch, width_minus_1 + 1, height_minus_1 + 1,
+            depth_minus_1 + 1, fetch.tiled, fetch.format, fetch.packed_mips, base_page != 0,
+            mip_max);
+        range.fetch = fetch_key;
+        range.has_base = base_page != 0;
+        range.base_start = base_page << 12;
+        range.base_length = layout.base.level_data_extent_bytes;
+        range.has_mip = mip_page != 0 && layout.max_level > 0;
+        range.mip_start = mip_page << 12;
+        range.mip_length = layout.mips_total_extent_bytes;
+        range.valid = true;
+      }
+      if (range.has_base &&
+          memexport_gpu_newer_.Overlaps(range.base_start, range.base_length)) {
         overlaps = true;
       }
-      if (mip_page && layout.max_level > 0 &&
-          memexport_gpu_newer_.Overlaps(mip_page << 12, layout.mips_total_extent_bytes)) {
+      if (range.has_mip && memexport_gpu_newer_.Overlaps(range.mip_start, range.mip_length)) {
         overlaps = true;
       }
     }
@@ -3777,9 +3814,12 @@ bool NativeCommandProcessor::RecordDraws(std::span<const FrameCommand> commands,
   ColorImage* const candidate_dest = inline_resolve ? inline_resolve->destination.get() : nullptr;
   bool dest_used_as_texture = false;
   VkExtent2D covered{};
-  std::vector<const DrawTextureOp*> upload_ops;
-  std::vector<VkImageMemoryBarrier> upload_barriers;
-  std::vector<ColorImage*> resolved_transitions;
+  std::vector<const DrawTextureOp*>& upload_ops = record_upload_ops_scratch_;
+  std::vector<VkImageMemoryBarrier>& upload_barriers = record_upload_barriers_scratch_;
+  std::vector<ColorImage*>& resolved_transitions = record_resolved_transitions_scratch_;
+  upload_ops.clear();
+  upload_barriers.clear();
+  resolved_transitions.clear();
   auto flush_upload_batch = [&]() {
     if (upload_ops.empty()) {
       return;

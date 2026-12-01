@@ -297,8 +297,11 @@ class NativeCommandProcessor : public CommandProcessor {
   bool msaa_2x_supported_ = false;
   bool msaa_2x_unsupported_logged_ = false;
   // Blending is optional for some color formats (R32_SFLOAT, R32G32_SFLOAT on many GPUs).
+  // Queried once in SetupContext for the formats ColorTargetFormat can produce, in the order
+  // below, so the per-draw check hashes nothing.
   bool ColorFormatBlendable(VkFormat format);
-  std::unordered_map<VkFormat, bool> color_format_blendable_;
+  bool QueryColorFormatBlendable(VkFormat format);
+  std::array<bool, 5> color_format_blendable_{};
   uint32_t draw_resolution_scale_x_ = 1;
   uint32_t draw_resolution_scale_y_ = 1;
   std::array<FrameSlot, kMaxFramesInFlight> frames_;
@@ -406,6 +409,20 @@ class NativeCommandProcessor : public CommandProcessor {
   std::unordered_map<uint64_t, MemexportReadbackEntry> memexport_readbacks_;
   // Guest bytes whose newest memexport output is still only on the GPU.
   MemexportTracker memexport_gpu_newer_;
+  // Guest ranges each texture fetch constant covers, for SyncMemexportForDraw. Keyed by the six
+  // fetch dwords, so only the fetch itself can invalidate an entry.
+  struct MemexportTextureRange {
+    std::array<uint32_t, 6> fetch{};
+    uint32_t base_start = 0;
+    uint32_t base_length = 0;
+    uint32_t mip_start = 0;
+    uint32_t mip_length = 0;
+    bool valid = false;
+    bool has_base = false;
+    bool has_mip = false;
+  };
+  std::array<MemexportTextureRange, xenos::kTextureFetchConstantCount>
+      memexport_texture_ranges_{};
   void DestroyMemexportSlot(MemexportReadbackSlot& slot);
   // Copies tracked memexport output that the GPU has finished into guest RAM. With wait, pending
   // work is submitted and awaited first, so every overlapping byte becomes current.
@@ -447,6 +464,10 @@ class NativeCommandProcessor : public CommandProcessor {
   // only guards the pending list - never call into memory_ or Vulkan here.
   std::mutex invalidation_mutex_;
   std::vector<SequencedRange> pending_invalidations_;
+  // Reused by DrainMemoryInvalidations (command processor thread only; the pending list above is
+  // the only part shared with guest threads) so a drain does not allocate.
+  std::vector<SequencedRange> invalidation_drain_scratch_;
+  std::vector<PhysicalRange> invalidation_ranges_scratch_;
   // Numbers guest writes; incremented by the write callback under the global critical region.
   std::atomic<uint64_t> invalidation_seq_{0};
   std::atomic<bool> has_pending_invalidations_{false};
@@ -519,6 +540,11 @@ class NativeCommandProcessor : public CommandProcessor {
   std::vector<DrawTextureOp> pending_texture_ops_;
   std::vector<std::shared_ptr<CachedTexture>> pending_kept_textures_;
   std::vector<std::shared_ptr<ColorImage>> pending_kept_images_;
+  // Reused by RecordDraws (called sequentially from RecordPending) so each run keeps their
+  // capacity instead of allocating three fresh vectors.
+  std::vector<const DrawTextureOp*> record_upload_ops_scratch_;
+  std::vector<VkImageMemoryBarrier> record_upload_barriers_scratch_;
+  std::vector<ColorImage*> record_resolved_transitions_scratch_;
   // A submitted readback copy outlived its successful wait for its fence, so it may still be
   // running when AbandonRecording drops what it uses.
   bool readback_retire_failed_ = false;

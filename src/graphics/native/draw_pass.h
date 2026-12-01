@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -178,7 +179,6 @@ struct DrawInput {
     float_constants[0].clear();
     float_constants[1].clear();
     bool_loop.fill(0);
-    fetch.fill(0);
     viewport = {};
     scissor = {};
     primitive_restart = false;
@@ -289,9 +289,12 @@ struct DrawBindings {
   using TextureSetKey = rex::graphics::native::TextureSetKey;
   using TextureSetKeyHash = rex::graphics::native::TextureSetKeyHash;
   using TextureSetKeyEqual = rex::graphics::native::TextureSetKeyEqual;
+  using TextureSetLru = std::list<const TextureSetKey*>;
+  using TextureSetLruIterator = TextureSetLru::iterator;
   struct PersistentTextureSet {
     size_t pool_index = SIZE_MAX;
     uint64_t last_use_submission = 0;
+    TextureSetLruIterator lru_it{};
   };
 
   const ui::vulkan::VulkanDevice& device;
@@ -321,6 +324,9 @@ struct DrawBindings {
     VkDescriptorSet set = VK_NULL_HANDLE;
   };
   std::array<TextureSetMap, 2> persistent_texture_sets_;
+  // persistent_texture_sets_ keys in least-recently-used order, so eviction touches only the
+  // front instead of scanning the whole map.
+  std::array<TextureSetLru, 2> texture_set_lru_;
   std::array<std::unordered_map<VkImageView, std::vector<const TextureSetKey*>>, 2>
       view_to_texture_keys_;
   std::array<uint64_t, 2> fast_texture_set_epoch_{1, 1};
