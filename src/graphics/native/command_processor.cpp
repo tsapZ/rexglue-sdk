@@ -4005,7 +4005,9 @@ bool NativeCommandProcessor::RecordDraws(std::span<const FrameCommand> commands,
   const bool any_needs_full_clear = needs_full_clear || depth_needs_full_clear;
   uint32_t inline_slot = UINT32_MAX;
   bool fold_inline = false;
-  if (!draw.memexport && inline_resolve && !dest_used_as_texture &&
+  // A pass rendering through an integer view cannot take an averaging resolve into the float
+  // destination (the resolve view would have another format), so that resolve is recorded alone.
+  if (!draw.memexport && inline_resolve && !dest_used_as_texture && !has_integer_attachment &&
       inline_resolve->destination.get() != draw.depth) {
     uint32_t source_matches = 0;
     bool dest_in_colors = false;

@@ -55,9 +55,9 @@ class ColorImage {
   // VK_FORMAT_UNDEFINED.
   VkFormat view_format() const { return view_format_; }
   // The full-array view of the image. `view_format` is `format`, or `view_format()`
-  // of an image created with one. Returns VK_NULL_HANDLE for any other format an
-  // image is not compatible with; such views are not retried.
-  VkImageView GetColorAttachmentView(VkFormat view_format);
+  // of an image created with one (that view is made with the image). Returns
+  // VK_NULL_HANDLE for any other format.
+  VkImageView GetColorAttachmentView(VkFormat view_format) const;
   bool storage_enabled() const { return storage_enabled_; }
   VkImage image() const { return image_; }
   VkImageView view() const { return view_; }
@@ -101,7 +101,6 @@ class ColorImage {
   // View of a view_format_ image, for the color attachment.
   VkImageView uint_view_ = VK_NULL_HANDLE;
   VkFormat view_format_ = VK_FORMAT_UNDEFINED;
-  bool uint_view_supported_ = true;
   // Sampler views keyed by PackTextureComponentMapping, created on demand when
   // the image is sampled with different component swizzles.
   std::map<uint32_t, VkImageView> sampled_views_;

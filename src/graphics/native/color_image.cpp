@@ -114,28 +114,12 @@ ColorImage::~ColorImage() {
   DestroyDeviceImage(device_, allocator_, image_, memory_, allocation_);
 }
 
-VkImageView ColorImage::GetColorAttachmentView(VkFormat view_format) {
+VkImageView ColorImage::GetColorAttachmentView(VkFormat view_format) const {
   if (view_format == format_) {
     return view_;
   }
-  if (view_format == VK_FORMAT_UNDEFINED || view_format != view_format_ || !uint_view_supported_) {
-    return VK_NULL_HANDLE;
-  }
-  if (uint_view_ != VK_NULL_HANDLE) {
-    return uint_view_;
-  }
-  VkImageViewCreateInfo info{};
-  info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-  info.image = image_;
-  info.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
-  info.format = view_format;
-  info.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, array_layers_};
-  if (device_.functions().vkCreateImageView(device_.device(), &info, nullptr, &uint_view_) !=
-      VK_SUCCESS) {
-    uint_view_ = VK_NULL_HANDLE;
-    uint_view_supported_ = false;
-  }
-  return uint_view_;
+  return view_format != VK_FORMAT_UNDEFINED && view_format == view_format_ ? uint_view_
+                                                                             : VK_NULL_HANDLE;
 }
 
 VkImageView ColorImage::GetSampledView(VkComponentMapping swizzle) {
@@ -243,6 +227,19 @@ bool ColorImage::Initialize(VkExtent2D extent, VkFormat format, VkSampleCountFla
     if (device_.functions().vkCreateImageView(device_.device(), &view_info, nullptr,
                                               &depth_view_) != VK_SUCCESS) {
       return false;
+    }
+  }
+  // The integer view is made with the image: an image that cannot have one is used like an
+  // image created without it (view_format() reports none), so a replayed clear takes the float
+  // path instead of being dropped when the view is needed.
+  if (view_format != VK_FORMAT_UNDEFINED) {
+    view_info.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+    view_info.format = view_format;
+    view_info.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, array_layers};
+    if (device_.functions().vkCreateImageView(device_.device(), &view_info, nullptr,
+                                              &uint_view_) != VK_SUCCESS) {
+      uint_view_ = VK_NULL_HANDLE;
+      view_format = VK_FORMAT_UNDEFINED;
     }
   }
   extent_ = extent;
