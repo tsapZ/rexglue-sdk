@@ -2799,8 +2799,11 @@ bool NativeCommandProcessor::IssueCopy() {
       if (!victim) {
         return fail_keeping_clears();
       }
+      const auto victim_it = resolved_images().find(*victim);
+      if (victim_it != resolved_images().end()) {
+        texture_cache_->InvalidateResolvedFetchEntry(&victim_it->second);
+      }
       resolved_images().erase(*victim);
-      texture_cache_->BumpCacheEpoch();
       texture_cache_->PruneResolvedDependents();
       texture_cache_->RebuildCachedTexturePages();
     }
@@ -2835,6 +2838,7 @@ bool NativeCommandProcessor::IssueCopy() {
       if (presented_resolve_address() && *presented_resolve_address() == it->first) {
         presented_resolve_address().reset();
       }
+      texture_cache_->InvalidateResolvedFetchEntry(&it->second);
       it = resolved_images().erase(it);
       erased_other_resolved = true;
     } else {
@@ -2885,12 +2889,15 @@ bool NativeCommandProcessor::IssueCopy() {
                               copy_scaled,
                               depth,
                               depth_format};
+  if (!same_resolve_slot) {
+    if (prev != resolved_images().end()) {
+      texture_cache_->InvalidateResolvedFetchEntry(&prev->second);
+    }
+    texture_cache_->InvalidateResolvedFetchEntries(guest_start, guest_length);
+  }
   auto& published = resolved_images()
                         .insert_or_assign(dest_resolve_address, std::move(resolve_entry))
                         .first->second;
-  if (!same_resolve_slot) {
-    texture_cache_->BumpCacheEpoch();
-  }
   {
     // Write callbacks run under the global critical region. Publishing the resolved pages,
     // numbering the resolve and arming the watch under it orders every guest write before or

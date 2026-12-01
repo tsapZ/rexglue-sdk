@@ -88,6 +88,11 @@ class NativeTextureCache {
 
   void InvalidateTextures(uint32_t start, uint32_t length);
   void InvalidateResolvedTextures(uint32_t start, uint32_t length);
+  // Clears only the raw-fetch slots backed by a cached texture or resolve that overlaps
+  // [start, start + length), so a resolve change does not flush unrelated bindings.
+  void InvalidateResolvedFetchEntries(uint32_t start, uint32_t length);
+  // Clears the raw-fetch slots backed by `entry`, which is about to be erased.
+  void InvalidateResolvedFetchEntry(const CachedResolve* entry);
   // Invalidates both caches in a single walk for sorted, coalesced write ranges.
   // Guest writes: `ranges` (sorted and coalesced) invalidate decoded textures; `writes` erase
   // the resolves they overlap that were armed before them.
@@ -104,7 +109,6 @@ class NativeTextureCache {
   void set_view_purger(const DrawBindingsViewPurger* purger) { view_purger_ = purger; }
   void set_keep_alive_texture(KeepAliveTextureFn fn) { keep_alive_texture_ = std::move(fn); }
   void set_keep_alive_image(KeepAliveImageFn fn) { keep_alive_image_ = std::move(fn); }
-  void BumpCacheEpoch() { ++cache_epoch_; }
   // Lock-free atomic read of a 256 KiB block's GPU-resolved-page mask.
   uint64_t ResolvedPagesWord(uint32_t block) const {
     // Acquire pairs with the release in MarkCachedPages (AtomicSetPageRangeBits), so invalidation
@@ -273,6 +277,8 @@ class NativeTextureCache {
     bool binding_signed = false;
     bool signed_variant = false;
     RawFetchKind kind = RawFetchKind::kCached;
+    // Guest memory this slot's texture or resolve is backed by.
+    RawFetchSlotGuestRanges guest_ranges{};
     uint32_t swizzle_signs = 0;
     uint32_t width = 0;
     uint32_t height = 0;

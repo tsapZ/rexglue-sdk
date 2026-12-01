@@ -663,6 +663,40 @@ constexpr bool RangesOverlap(uint32_t a_start, uint32_t a_length, uint32_t b_sta
 
 using PhysicalRange = std::pair<uint32_t, uint32_t>;  // start, length
 
+// Guest memory a raw-fetch fast-cache slot is backed by: a decoded texture's
+// base and mip ranges, or a resolve's guest range in base with no mip range.
+struct RawFetchSlotGuestRanges {
+  uint32_t base_start = 0;
+  uint32_t base_length = 0;
+  uint32_t mip_start = 0;
+  uint32_t mip_length = 0;
+};
+
+constexpr bool RawFetchSlotOverlapsRange(const RawFetchSlotGuestRanges& slot, uint32_t start,
+                                         uint32_t length) {
+  return RangesOverlap(start, length, slot.base_start, slot.base_length) ||
+         RangesOverlap(start, length, slot.mip_start, slot.mip_length);
+}
+
+// Clears the epoch of every slot whose backing guest memory overlaps
+// [start, start + length), so only the slots a texture or resolve change affects
+// fall through to the slow path. Slots with no guest backing (fallbacks) never
+// overlap and are left warm.
+template <typename SlotRange>
+constexpr size_t InvalidateRawFetchSlots(SlotRange&& slots, uint32_t start, uint32_t length) {
+  if (!length) {
+    return 0;
+  }
+  size_t cleared = 0;
+  for (auto& slot : slots) {
+    if (RawFetchSlotOverlapsRange(slot.guest_ranges, start, length)) {
+      slot.epoch = 0;
+      ++cleared;
+    }
+  }
+  return cleared;
+}
+
 // Input ranges are bounded to physical memory by the invalidation callback.
 inline void CoalescePhysicalRanges(std::vector<PhysicalRange>& ranges) {
   std::sort(ranges.begin(), ranges.end());

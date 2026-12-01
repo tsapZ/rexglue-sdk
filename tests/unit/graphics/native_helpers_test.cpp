@@ -76,6 +76,52 @@ TEST_CASE("Native physical range overlap is inclusive of shared bytes only", "[g
   CHECK_FALSE(native::RangesOverlap(0x1FFFFFF8u, 0x8u, 0x20000000u, 0x10u));
 }
 
+TEST_CASE("Native raw fetch invalidation keeps unrelated slots warm", "[gpu][native]") {
+  struct Slot {
+    uint64_t epoch = 1;
+    native::RawFetchSlotGuestRanges guest_ranges;
+  };
+  constexpr uint64_t kLive = 1;
+  std::array<Slot, 10> slots{};
+  // A cached texture: base range plus a separate mip range.
+  slots[0].guest_ranges = {0x1000, 0x2000, 0x8000, 0x1000};
+  // A resolved 2D image at the same guest address as the cached texture.
+  slots[1].guest_ranges = {0x1000, 0x2000, 0, 0};
+  // An unrelated cached texture.
+  slots[2].guest_ranges = {0x100000, 0x4000, 0x200000, 0x1000};
+  // A fallback slot has no guest backing and must never be touched.
+  slots[3].guest_ranges = {};
+  // Six resolved cube faces, one slot touching each.
+  for (size_t face = 0; face < 6; ++face) {
+    slots[4 + face].guest_ranges = {uint32_t(0x300000 + face * 0x10000), 0x4000, 0, 0};
+  }
+
+  // The resolve overlaps the cached and resolved slots at its address, nothing else.
+  CHECK(native::InvalidateRawFetchSlots(std::span(slots), 0x1800, 0x100) == 2);
+  CHECK(slots[0].epoch == 0);
+  CHECK(slots[1].epoch == 0);
+  CHECK(slots[2].epoch == kLive);
+  CHECK(slots[3].epoch == kLive);
+
+  // A write into a mip range clears its cached slot too.
+  CHECK(native::InvalidateRawFetchSlots(std::span(slots), 0x8800, 0x100) == 1);
+  CHECK(slots[0].epoch == 0);
+  CHECK(slots[2].epoch == kLive);
+
+  // Invalidating one cube face leaves the other five warm.
+  CHECK(native::InvalidateRawFetchSlots(std::span(slots).subspan(4, 6), 0x300000, 0x100) == 1);
+  CHECK(slots[4].epoch == 0);
+  for (size_t face = 1; face < 6; ++face) {
+    CHECK(slots[4 + face].epoch == kLive);
+  }
+
+  // An empty invalidation clears nothing, and a fallback slot never overlaps.
+  CHECK(native::InvalidateRawFetchSlots(std::span(slots), 0x1800, 0) == 0);
+  CHECK(slots[2].epoch == kLive);
+  CHECK(slots[3].epoch == kLive);
+  CHECK_FALSE(native::RawFetchSlotOverlapsRange(slots[3].guest_ranges, 0x1000, 0x100));
+}
+
 TEST_CASE("Native shared vertex page range tracking and invalidation", "[gpu][native]") {
   const auto empty = native::GetPhysicalPageRange(0x1000u, 0);
   CHECK(empty.first == 0u);

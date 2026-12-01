@@ -370,6 +370,7 @@ bool NativeTextureCache::ReadTextures(const SpirvShader& shader, bool vertex, Dr
       fast.binding_dimension = uint8_t(binding.dimension);
       fast.binding_signed = binding.is_signed;
       fast.kind = RawFetchKind::kFallback;
+      fast.guest_ranges = {};
       fast.cached_entry = nullptr;
       fast.resolved_entry = nullptr;
       fast.cached_view = VK_NULL_HANDLE;
@@ -424,6 +425,10 @@ bool NativeTextureCache::ReadTextures(const SpirvShader& shader, bool vertex, Dr
         fast.binding_signed = binding.is_signed;
         fast.signed_variant = signed_variant;
         fast.kind = RawFetchKind::kCached;
+        fast.guest_ranges.base_start = cached_entry->texture->base_start;
+        fast.guest_ranges.base_length = cached_entry->texture->base_length;
+        fast.guest_ranges.mip_start = cached_entry->texture->mip_start;
+        fast.guest_ranges.mip_length = cached_entry->texture->mip_length;
         fast.swizzle_signs = slot_info.swizzle_signs;
         fast.width = populated.width;
         fast.height = populated.height;
@@ -448,6 +453,10 @@ bool NativeTextureCache::ReadTextures(const SpirvShader& shader, bool vertex, Dr
         fast.binding_signed = binding.is_signed;
         fast.signed_variant = signed_variant;
         fast.kind = RawFetchKind::kResolved;
+        fast.guest_ranges.base_start = resolved_entry->guest_start;
+        fast.guest_ranges.base_length = resolved_entry->guest_length;
+        fast.guest_ranges.mip_start = 0;
+        fast.guest_ranges.mip_length = 0;
         fast.swizzle_signs = slot_info.swizzle_signs;
         fast.width = populated.width;
         fast.height = populated.height;
@@ -712,6 +721,21 @@ void NativeTextureCache::InvalidateResolvedTextures(uint32_t start, uint32_t len
   InvalidateRanges({&range, 1}, InvalidationTarget::kResolves);
 }
 
+void NativeTextureCache::InvalidateResolvedFetchEntries(uint32_t start, uint32_t length) {
+  InvalidateRawFetchSlots(std::span(raw_fetch_cache_), start, length);
+}
+
+void NativeTextureCache::InvalidateResolvedFetchEntry(const CachedResolve* entry) {
+  if (!entry) {
+    return;
+  }
+  for (auto& slot : raw_fetch_cache_) {
+    if (slot.kind == RawFetchKind::kResolved && slot.resolved_entry == entry) {
+      slot.epoch = 0;
+    }
+  }
+}
+
 void NativeTextureCache::InvalidateWrittenRanges(std::span<const PhysicalRange> ranges,
                                                  std::span<const SequencedRange> writes) {
   InvalidateRanges(ranges, InvalidationTarget::kTextures);
@@ -733,6 +757,7 @@ void NativeTextureCache::InvalidateWrittenRanges(std::span<const PhysicalRange> 
                                        entry.second.guest_length, entry.second.arm_seq)) {
           return false;
         }
+        InvalidateResolvedFetchEntry(&entry.second);
         if (presented_resolve_address_ == entry.first) {
           presented_resolve_address_.reset();
         }
@@ -741,7 +766,6 @@ void NativeTextureCache::InvalidateWrittenRanges(std::span<const PhysicalRange> 
   if (resolves_erased) {
     PruneResolvedDependents();
     RecomputeResolvedPages();
-    ++cache_epoch_;
   }
 }
 
@@ -942,8 +966,8 @@ void NativeTextureCache::InvalidateRanges(std::span<const PhysicalRange> ranges,
       if (!victims.empty()) {
         std::sort(victims.begin(), victims.end());
         victims.erase(std::unique(victims.begin(), victims.end()), victims.end());
-        if (victims.size() <= 8) {
-          std::array<const CachedTextureEntry*, 8> erased_entries{};
+        if (victims.size() <= 64) {
+          std::array<const CachedTextureEntry*, 64> erased_entries{};
           size_t erased_count = 0;
           for (const GuestTextureKey* key : victims) {
             const auto it = cached_textures_.find(*key);
@@ -991,6 +1015,7 @@ void NativeTextureCache::InvalidateRanges(std::span<const PhysicalRange> ranges,
                                         entry.second.guest_length)) {
               return false;
             }
+            InvalidateResolvedFetchEntry(&entry.second);
             if (presented_resolve_address_ == entry.first) {
               presented_resolve_address_.reset();
             }
@@ -999,7 +1024,6 @@ void NativeTextureCache::InvalidateRanges(std::span<const PhysicalRange> ranges,
       if (resolves_erased) {
         PruneResolvedDependents();
         RecomputeResolvedPages();
-        ++cache_epoch_;
       }
     }
   }
