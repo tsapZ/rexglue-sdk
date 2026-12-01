@@ -40,6 +40,9 @@ if(REXGLUE_USE_VULKAN)
         # only runs through the queue's creator callback.
         ${PROJECT_SOURCE_DIR}/src/graphics/native/pipeline_creation.cpp
     )
+    # renderdoc_app.h, through the Vulkan device header pipeline_creation.cpp includes; not
+    # installed on Windows.
+    target_include_directories(unit_tests PRIVATE ${PROJECT_SOURCE_DIR}/thirdparty/renderdoc)
 endif()
 
 target_sources(unit_tests PRIVATE
