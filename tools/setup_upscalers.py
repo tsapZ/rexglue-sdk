@@ -2,15 +2,32 @@
 """Terms-gated, SHA-256-pinned upscaler setup for rexglue-sdk.
 
 This tool installs the optional FSR 4, DLSS and XeSS providers into the user's
-data directory.  It never bundles vendor binaries: every upstream file is
-pinned by URL, byte size and SHA-256 and is either downloaded after the user
-accepts the licence or supplied with ``--archive``.  Nothing is written outside
-the requested install directory, and extraction is staged in a sibling
-directory so a failed install leaves an existing provider untouched.
+data directory.  It never bundles or redistributes vendor binaries: every
+upstream file is pinned by URL, byte size and SHA-256.  A network install is
+license-first: the pinned vendor license is shown and must be accepted before
+any binary is fetched.  Users who prefer to obtain the files themselves can
+download them directly from the vendor URLs and pass ``--archive <path>`` to
+install with zero network access.
+
+Vendor license posture:
+
+* SGSR 2: built-in BSD-3-Clause shaders; no setup or external download needed.
+* AMD FidelityFX SDK 2.4.0 (``fsr4``): SDK sources are MIT.  The signed Windows
+  DLL is covered by AMD's binary permission notice in ``docs/license.md``, and
+  the Linux ``fsr4-vk`` provider is GPL-3.0-only, built locally by the user.
+* Intel XeSS 3.0.2 (``xess``): Intel Simplified Software License (October
+  2022) from Intel's public GitHub release (github.com/intel/xess), permitting
+  unmodified binary use and redistribution with notice.
+* NVIDIA DLSS 310.9.16 (``dlss``): NVIDIA RTX SDKs License (v. March 14, 2024)
+  from github.com/NVIDIA/DLSS.  rexglue-sdk does not redistribute DLSS
+  binaries: users fetch directly from NVIDIA's public repository after
+  accepting NVIDIA's terms (age-of-majority / non-standalone clauses) or pass
+  ``--archive <path>`` to import a file they obtained directly.
 
 Usage::
 
     python3 tools/setup_upscalers.py list
+    python3 tools/setup_upscalers.py show-license dlss
     python3 tools/setup_upscalers.py install xess --accept-license
     python3 tools/setup_upscalers.py install fsr4 --accept-license \
         --archive FidelityFX-SDK-2.4.0.tar.gz
@@ -32,6 +49,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -111,16 +129,24 @@ XESS_LICENSE = {
     "sha256": "784be42c39a4a4d03cf85d88e15e59d75828fca773ce45b8dbfffbd7eaf208df",
 }
 
+BUILTIN_PROVIDERS = {
+    "sgsr2": (
+        "SGSR 2 - built-in BSD-3-Clause shaders; no setup or external download required."
+    ),
+}
+
 PROVIDERS = {
     "fsr4": {
-        "title": "AMD FidelityFX FSR 4.1.2",
+        "title": "AMD FidelityFX FSR 4.1.2 (SDK 2.4.0)",
         "license": {
-            "name": "AMD FidelityFX SDK MIT + GNU GPL-3.0-only",
+            "name": "AMD FidelityFX SDK 2.4.0 MIT + GNU GPL-3.0-only",
             "summary": (
-                "AMD's FidelityFX SDK 2.4.0 is MIT-licensed. The native Linux FSR 4.1.2 "
-                "provider is the GPL-3.0-only fsr4-vk port, built locally from the "
-                "verified SDK and fsr4-vk sources. AMD's signed Windows DLL is installed "
-                "as-is and is not redistributed by rexglue-sdk."
+                "AMD FidelityFX SDK 2.4.0 sources are MIT-licensed. The signed Windows "
+                "DLL is covered by AMD's binary permission notice in docs/license.md. "
+                "The native Linux FSR 4.1.2 provider is the GPL-3.0-only fsr4-vk port, "
+                "built locally by the user from the verified SDK and fsr4-vk sources. "
+                "AMD's signed Windows DLL is installed as-is and is not redistributed "
+                "by rexglue-sdk."
             ),
         },
         "notices": ["LICENSE-GPL-3.0.txt", "LICENSE-AMD-FidelityFX-SDK.md", "SOURCE-OFFER.md"],
@@ -129,13 +155,17 @@ PROVIDERS = {
         "license_file": FSR4_LICENSE,
     },
     "dlss": {
-        "title": "NVIDIA DLSS Super Resolution / DLAA",
+        "title": "NVIDIA DLSS 310.9.16 Super Resolution / DLAA",
         "license": {
-            "name": "NVIDIA RTX SDKs License",
+            "name": "NVIDIA RTX SDKs License (v. March 14, 2024)",
             "summary": (
-                "NVIDIA RTX SDKs License. Distribution is allowed only as part of an "
-                "application that adds material functionality, never as a stand-alone "
-                "product; reverse engineering is prohibited."
+                "NVIDIA RTX SDKs License (v. March 14, 2024), from github.com/NVIDIA/DLSS. "
+                "rexglue-sdk does not redistribute DLSS binaries: users fetch directly "
+                "from NVIDIA's public repository after accepting NVIDIA's terms "
+                "(age-of-majority / non-standalone clauses) or pass --archive <path> to "
+                "import a file they obtained directly. Distribution is allowed only as "
+                "part of an application that adds material functionality, never as a "
+                "stand-alone product; reverse engineering is prohibited."
             ),
         },
         "notices": ["LICENSE.txt"],
@@ -144,13 +174,14 @@ PROVIDERS = {
         "license_file": DLSS_LICENSE,
     },
     "xess": {
-        "title": "Intel XeSS Super Resolution",
+        "title": "Intel XeSS 3.0.2 Super Resolution",
         "license": {
             "name": "Intel Simplified Software License (October 2022)",
             "summary": (
-                "Intel Simplified Software License (October 2022). Binary use and "
-                "redistribution are allowed without modification and with the notice; "
-                "reverse engineering, decompilation and disassembly are prohibited."
+                "Intel Simplified Software License (October 2022), from Intel's public "
+                "GitHub release (github.com/intel/xess). Unmodified binary use and "
+                "redistribution are allowed with the notice; reverse engineering, "
+                "decompilation and disassembly are prohibited."
             ),
         },
         "notices": ["LICENSE.txt"],
@@ -305,12 +336,59 @@ def _extract_zip_member(archive: Path, info: zipfile.ZipInfo, destination: Path)
         shutil.copyfileobj(source, out)
 
 
-def _looks_like_zip(path: Path) -> bool:
-    return path.suffix.lower() == ".zip"
+def _read_tar_member(archive: Path, member: tarfile.TarInfo) -> bytes:
+    with tarfile.open(archive, "r:*") as handle:
+        source = handle.extractfile(member)
+        if source is None:
+            raise SetupError(f"cannot read archive member: {member.name}")
+        with source:
+            return source.read()
 
 
-def _looks_like_tar(path: Path) -> bool:
-    return path.suffix.lower() in (".tar", ".tgz", ".gz", ".bz2", ".xz")
+def _read_zip_member(archive: Path, info: zipfile.ZipInfo) -> bytes:
+    with zipfile.ZipFile(archive) as handle, handle.open(info) as source:
+        return source.read()
+
+
+def _license_bytes_from_archive(provider: str, archive: Path) -> bytes | None:
+    """Return the provider license bytes embedded in, or beside, an archive."""
+    if provider == "fsr4":
+        if not tarfile.is_tarfile(archive):
+            return None
+        predicates = [
+            lambda p: p.name.lower() == "license.md" and "docs" in p.parts,
+            lambda p: p.name.lower() == "license.txt" and len(p.parts) == 1,
+            lambda p: p.name.lower() in ("license.md", "license.txt"),
+        ]
+        for predicate in predicates:
+            member, _ = _find_tar_member(archive, predicate)
+            if member is not None:
+                return _read_tar_member(archive, member)
+        return None
+
+    if provider == "dlss":
+        if zipfile.is_zipfile(archive):
+            info, _ = _find_zip_member(archive, lambda p: p.name.lower() == "license.txt")
+            if info is not None:
+                return _read_zip_member(archive, info)
+        if tarfile.is_tarfile(archive):
+            member, _ = _find_tar_member(archive, lambda p: p.name.lower() == "license.txt")
+            if member is not None:
+                return _read_tar_member(archive, member)
+        sibling = archive.parent / DLSS_LICENSE["name"]
+        if sibling.is_file():
+            return sibling.read_bytes()
+        return None
+
+    if provider == "xess":
+        if not zipfile.is_zipfile(archive):
+            return None
+        info, _ = _find_zip_member(archive, lambda p: p.name.lower() == "license.txt")
+        if info is None:
+            return None
+        return _read_zip_member(archive, info)
+
+    return None
 
 
 def make_staging(target: Path) -> Path:
@@ -388,7 +466,7 @@ def _find_sdk_root(root: Path) -> Path | None:
     return None
 
 
-def _extract_amd_license(archive: Path, destination: Path) -> None:
+def _extract_amd_license(archive: Path, destination: Path, no_download: bool = False) -> None:
     """Use the SDK's own AMD licence notice; fall back to the pinned copy."""
     predicates = [
         lambda p: p.name.lower() == "license.md" and "docs" in p.parts,
@@ -401,6 +479,10 @@ def _extract_amd_license(archive: Path, destination: Path) -> None:
             _extract_tar_member(archive, member, destination)
             print(f"installed AMD licence: {destination.name}")
             return
+    if no_download:
+        raise SetupError(
+            f"--no-download: the archive contains no AMD licence and {FSR4_LICENSE['name']} is pinned upstream"
+        )
     info = FSR4_LICENSE
     download(info["url"], destination, info["size"], info["sha256"], "AMD licence")
 
@@ -530,12 +612,14 @@ def _resolve_archive(provider: str, args, work: Path, spec: dict) -> Path:
             raise SetupError(f"archive not found: {archive}")
         _verify_archive(archive, spec, f"{provider} archive")
         return archive
+    if getattr(args, "no_download", False):
+        raise SetupError(f"--no-download: {provider} needs --archive <path> and none was given")
     destination = work / spec["name"]
     download(spec["url"], destination, spec["size"], spec["sha256"], f"{provider} archive")
     return destination
 
 
-def _extract_fsr4_windows(archive: Path, stage: Path) -> None:
+def _extract_fsr4_windows(archive: Path, stage: Path, no_download: bool = False) -> None:
     member, _ = _find_tar_member(
         archive,
         lambda p: p.as_posix().endswith(FSR4_DLL["relative"]),
@@ -547,13 +631,14 @@ def _extract_fsr4_windows(archive: Path, stage: Path) -> None:
     destination = stage / FSR4_DLL["name"]
     _extract_tar_member(archive, member, destination)
     verify_pinned(destination, FSR4_DLL["size"], FSR4_DLL["sha256"], "AMD signed upscaler DLL")
-    _extract_amd_license(archive, stage / FSR4_LICENSE["name"])
+    _extract_amd_license(archive, stage / FSR4_LICENSE["name"], no_download=no_download)
 
 
 def _install_fsr4(args, target: Path, stage: Path, work: Path) -> None:
     archive = _resolve_archive("fsr4", args, work, FSR4_ARCHIVE)
+    no_download = getattr(args, "no_download", False)
     if is_windows():
-        _extract_fsr4_windows(archive, stage)
+        _extract_fsr4_windows(archive, stage, no_download=no_download)
         return
 
     # Verify the signed DLL even on Linux: it is the build-time input.
@@ -569,36 +654,36 @@ def _install_fsr4(args, target: Path, stage: Path, work: Path) -> None:
     shutil.copy2(library, stage / FSR4_LINUX_PROVIDER)
     shutil.copytree(assets, stage / FSR4_ASSETS)
     _write_gpl_notice(stage / "LICENSE-GPL-3.0.txt", source)
-    _extract_amd_license(archive, stage / FSR4_LICENSE["name"])
+    _extract_amd_license(archive, stage / FSR4_LICENSE["name"], no_download=no_download)
     _write_source_offer(stage / "SOURCE-OFFER.md", FSR4_LINUX_PROVIDER)
 
 
 def _install_dlss(args, target: Path, stage: Path) -> None:
     artifact = DLSS_WINDOWS if is_windows() else DLSS_LINUX
     license_file = stage / DLSS_LICENSE["name"]
+    no_download = getattr(args, "no_download", False)
     if args.archive is not None:
         archive = Path(args.archive)
         if not archive.is_file():
             raise SetupError(f"archive not found: {archive}")
-        if _looks_like_zip(archive) or _looks_like_tar(archive):
-            if _looks_like_zip(archive):
-                info, _ = _find_zip_member(archive, lambda p: p.name == artifact["name"])
-                if info is None:
-                    raise SetupError(f"{artifact['name']} is missing from the archive")
-                destination = stage / artifact["name"]
-                _extract_zip_member(archive, info, destination)
-                lic_info, _ = _find_zip_member(archive, lambda p: p.name.lower() == "license.txt")
-                if lic_info is not None:
-                    _extract_zip_member(archive, lic_info, license_file)
-            else:
-                member, _ = _find_tar_member(archive, lambda p: p.name == artifact["name"])
-                if member is None:
-                    raise SetupError(f"{artifact['name']} is missing from the archive")
-                destination = stage / artifact["name"]
-                _extract_tar_member(archive, member, destination)
-                lic_member, _ = _find_tar_member(archive, lambda p: p.name.lower() == "license.txt")
-                if lic_member is not None:
-                    _extract_tar_member(archive, lic_member, license_file)
+        if zipfile.is_zipfile(archive):
+            info, _ = _find_zip_member(archive, lambda p: p.name == artifact["name"])
+            if info is None:
+                raise SetupError(f"{artifact['name']} is missing from the archive")
+            destination = stage / artifact["name"]
+            _extract_zip_member(archive, info, destination)
+            lic_info, _ = _find_zip_member(archive, lambda p: p.name.lower() == "license.txt")
+            if lic_info is not None:
+                _extract_zip_member(archive, lic_info, license_file)
+        elif tarfile.is_tarfile(archive):
+            member, _ = _find_tar_member(archive, lambda p: p.name == artifact["name"])
+            if member is None:
+                raise SetupError(f"{artifact['name']} is missing from the archive")
+            destination = stage / artifact["name"]
+            _extract_tar_member(archive, member, destination)
+            lic_member, _ = _find_tar_member(archive, lambda p: p.name.lower() == "license.txt")
+            if lic_member is not None:
+                _extract_tar_member(archive, lic_member, license_file)
         else:
             destination = stage / artifact["name"]
             shutil.copy2(archive, destination)
@@ -606,21 +691,37 @@ def _install_dlss(args, target: Path, stage: Path) -> None:
             if sibling.is_file():
                 shutil.copy2(sibling, license_file)
         verify_pinned(destination, artifact["size"], artifact["sha256"], f"DLSS {artifact['name']}")
-    else:
-        destination = stage / artifact["name"]
-        download(artifact["url"], destination, artifact["size"], artifact["sha256"], f"DLSS {artifact['name']}")
-    if not license_file.is_file():
-        download(
-            DLSS_LICENSE["url"],
-            license_file,
-            DLSS_LICENSE["size"],
-            DLSS_LICENSE["sha256"],
-            "NVIDIA DLSS licence",
-        )
-    elif license_file.stat().st_size != DLSS_LICENSE["size"]:
-        # A local copy may be any official LICENSE.txt; keep it, but only the
-        # pinned file is hash-checked.
-        print(f"keeping local DLSS licence: {license_file}")
+        if not license_file.is_file():
+            if no_download:
+                raise SetupError(
+                    "--no-download: the archive has no sibling or embedded "
+                    f"{DLSS_LICENSE['name']}; obtain it from {DLSS_LICENSE['url']}"
+                )
+            download(
+                DLSS_LICENSE["url"],
+                license_file,
+                DLSS_LICENSE["size"],
+                DLSS_LICENSE["sha256"],
+                "NVIDIA DLSS licence",
+            )
+        elif license_file.stat().st_size != DLSS_LICENSE["size"]:
+            # A local copy may be any official LICENSE.txt; keep it, but only
+            # the pinned file is hash-checked.
+            print(f"keeping local DLSS licence: {license_file}")
+        return
+
+    if no_download:
+        raise SetupError("--no-download: dlss needs --archive <path> and none was given")
+    # License first: fetch and verify NVIDIA's terms before the binary.
+    download(
+        DLSS_LICENSE["url"],
+        license_file,
+        DLSS_LICENSE["size"],
+        DLSS_LICENSE["sha256"],
+        "NVIDIA DLSS licence",
+    )
+    destination = stage / artifact["name"]
+    download(artifact["url"], destination, artifact["size"], artifact["sha256"], f"DLSS {artifact['name']}")
 
 
 def _install_xess(args, target: Path, stage: Path, work: Path) -> None:
@@ -637,6 +738,10 @@ def _install_xess(args, target: Path, stage: Path, work: Path) -> None:
     license_info, _ = _find_zip_member(archive, lambda p: p.name.lower() == "license.txt")
     if license_info is not None:
         _extract_zip_member(archive, license_info, stage / XESS_LICENSE["name"])
+    elif getattr(args, "no_download", False):
+        raise SetupError(
+            f"--no-download: the archive has no {XESS_LICENSE['name']}; obtain it from {XESS_LICENSE['url']}"
+        )
     else:
         download(
             XESS_LICENSE["url"],
@@ -659,21 +764,125 @@ def _install_linux_shim(args) -> None:
     _run(["bash", script])
 
 
-def print_license(provider: str, spec: dict) -> None:
+def _provider_downloads(provider: str, spec: dict) -> list[tuple[str, dict, bool]]:
+    """Return ``(label, pin, required)`` network fetches for a normal install."""
+    if provider == "dlss":
+        artifact = DLSS_WINDOWS if is_windows() else DLSS_LINUX
+        return [
+            ("license", DLSS_LICENSE, True),
+            ("artifact", artifact, True),
+        ]
+    if provider == "fsr4":
+        return [
+            ("archive", FSR4_ARCHIVE, True),
+            ("license (fallback)", FSR4_LICENSE, False),
+        ]
+    return [
+        ("archive", XESS_ARCHIVE, True),
+        ("license (fallback)", XESS_LICENSE, False),
+    ]
+
+
+def print_license(provider: str, spec: dict, archive: Path | None = None) -> None:
+    license_file = spec["license_file"]
     print(f"Provider: {provider} ({spec['title']})")
-    print(f"Licence: {spec['license']['name']}")
+    print(f"License: {spec['license']['name']}")
+    print(f"License URL: {license_file['url']}")
+    print(f"License size: {license_file['size']} bytes")
+    print(f"License SHA-256: {license_file['sha256']}")
+    print("Download plan:")
+    for label, info, required in _provider_downloads(provider, spec):
+        if archive is not None:
+            state = "skipped (--archive supplies the files locally)"
+        elif required:
+            state = "will be fetched"
+        else:
+            state = "fetched only if the archive has no license"
+        print(f"  {label}: {info['name']}")
+        print(f"    url: {info['url']}")
+        print(f"    size: {info['size']} bytes")
+        print(f"    sha256: {info['sha256']}")
+        print(f"    status: {state}")
     print(spec["license"]["summary"])
+    print(
+        "License note: rexglue-sdk does NOT redistribute vendor binaries. "
+        "You may download them yourself from the vendor URLs above and pass "
+        "--archive <path> to install with zero network access."
+    )
     print("Required notices: " + ", ".join(spec["notices"]))
 
 
-def require_license(provider: str, spec: dict, accepted: bool) -> None:
+def _stdin_is_interactive() -> bool:
+    try:
+        return bool(sys.stdin.isatty())
+    except (AttributeError, ValueError):
+        return False
+
+
+def require_license(
+    provider: str, spec: dict, accepted: bool, archive: Path | None = None
+) -> None:
+    license_file = spec["license_file"]
     if accepted:
+        print(f"License accepted: {spec['license']['name']} ({license_file['url']})")
         return
-    print_license(provider, spec)
+    print_license(provider, spec, archive)
+    print(
+        "Inspect the full verbatim license with: "
+        f"python3 tools/setup_upscalers.py show-license {provider}"
+    )
+    if _stdin_is_interactive():
+        answer = input('Type "I ACCEPT" to accept these terms and continue: ')
+        if answer == "I ACCEPT":
+            print(f"License accepted: {spec['license']['name']} ({license_file['url']})")
+            return
+        raise LicenseNotAccepted("license not accepted; expected exactly: I ACCEPT")
     raise LicenseNotAccepted(
         "refusing to download or extract without --accept-license; "
-        "re-run with --accept-license after reading the licence"
+        "re-run with --accept-license after reading the license "
+        "(show-license <provider>) or run interactively and type I ACCEPT"
     )
+
+
+def cmd_show_license(args) -> int:
+    provider = args.provider
+    spec = PROVIDERS[provider]
+    license_file = spec["license_file"]
+    print(f"Provider: {provider} ({spec['title']})")
+    print(f"License: {spec['license']['name']}")
+    print(f"License URL: {license_file['url']}")
+    print(f"License size: {license_file['size']} bytes")
+    print(f"License SHA-256: {license_file['sha256']}")
+    print()
+
+    if args.archive is not None:
+        archive = Path(args.archive)
+        if not archive.is_file():
+            raise SetupError(f"archive not found: {archive}")
+        data = _license_bytes_from_archive(provider, archive)
+        if data is None:
+            raise SetupError(f"no {license_file['name']} found in or beside {archive}")
+        print(f"Source: {archive} (extracted, no network access)")
+    else:
+        with tempfile.TemporaryDirectory(prefix="setup-upscalers-license-") as tmp:
+            destination = Path(tmp) / license_file["name"]
+            download(
+                license_file["url"],
+                destination,
+                license_file["size"],
+                license_file["sha256"],
+                f"{provider} license",
+            )
+            data = destination.read_bytes()
+        print(f"Source: {license_file['url']} (downloaded and hash-verified)")
+
+    print(f"Bytes: {len(data)}")
+    print("--- BEGIN LICENSE ---")
+    sys.stdout.write(data.decode("utf-8", errors="replace"))
+    if not data.endswith(b"\n"):
+        sys.stdout.write("\n")
+    print("--- END LICENSE ---")
+    return 0
 
 
 def _dry_run(provider: str, spec: dict, args, target: Path) -> None:
@@ -709,7 +918,7 @@ def _dry_run(provider: str, spec: dict, args, target: Path) -> None:
 
 def install_provider(provider: str, args) -> int:
     spec = PROVIDERS[provider]
-    require_license(provider, spec, args.accept_license)
+    require_license(provider, spec, args.accept_license, args.archive)
     target = Path(args.install_dir) if args.install_dir else default_target(provider)
     if args.dry_run:
         _dry_run(provider, spec, args, target)
@@ -901,6 +1110,10 @@ def cmd_verify(args) -> int:
 
 def cmd_list(args) -> int:
     print("Supported upscalers:")
+    print("  Note: rexglue-sdk does not redistribute vendor binaries. Use")
+    print("  --archive <path> with files you downloaded directly for a zero-network install.")
+    for name, description in BUILTIN_PROVIDERS.items():
+        print(f"  {name}: {description}")
     for provider, spec in PROVIDERS.items():
         target = Path(args.install_dir) if args.install_dir else default_target(provider)
         print(f"  {provider}: {spec['title']}")
@@ -927,9 +1140,10 @@ def cmd_list(args) -> int:
             if provider == "fsr4":
                 print(f"      linux build: fsr4-vk {FSR4_VK_COMMIT} ({FSR4_VK_URL})")
             license_file = spec["license_file"]
-        print(f"    licence: {spec['license']['name']}")
+        print(f"    license: {spec['license']['name']}")
         print(f"      notice: {license_file['name']} {license_file['url']}")
         print(f"      size: {license_file['size']} sha256: {license_file['sha256']}")
+        print(f"    license posture: {spec['license']['summary']}")
         print(f"    required notices: {', '.join(spec['notices'])}")
     return 0
 
@@ -944,6 +1158,14 @@ def build_parser() -> argparse.ArgumentParser:
     list_parser = sub.add_parser("list", help="show providers, pins and install directories")
     list_parser.add_argument("--install-dir", type=Path, help="override the target install directory")
 
+    show_parser = sub.add_parser("show-license", help="print the full verbatim provider license")
+    show_parser.add_argument("provider", choices=sorted(PROVIDERS))
+    show_parser.add_argument(
+        "--archive",
+        type=Path,
+        help="extract the license from a local archive instead of downloading it",
+    )
+
     install_parser = sub.add_parser("install", help="download and install one provider")
     install_parser.add_argument("provider", choices=sorted(PROVIDERS))
     install_parser.add_argument(
@@ -952,6 +1174,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="accept the provider licence; required before any download or extraction",
     )
     install_parser.add_argument("--archive", type=Path, help="use a local pinned archive or binary")
+    install_parser.add_argument(
+        "--no-download",
+        action="store_true",
+        help="refuse any network download; use --archive for every required file",
+    )
     install_parser.add_argument("--install-dir", type=Path, help="override the target install directory")
     install_parser.add_argument("--dry-run", action="store_true", help="show the plan without writing")
     install_parser.add_argument(
@@ -978,6 +1205,8 @@ def main(argv=None) -> int:
     try:
         if args.command == "list":
             return cmd_list(args)
+        if args.command == "show-license":
+            return cmd_show_license(args)
         if args.command == "install":
             return install_provider(args.provider, args)
         if args.command == "verify":
