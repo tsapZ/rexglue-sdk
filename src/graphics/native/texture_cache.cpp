@@ -270,7 +270,9 @@ bool NativeTextureCache::ReadTextures(const SpirvShader& shader, bool vertex, Dr
     return true;
   };
 
-  std::array<SlotSubresourceCache, xenos::kTextureFetchConstantCount> slot_cache{};
+  // Per-call scratch kept in the cache: zeroing 32 entries for every call (twice per draw) cost
+  // more than the few slots a draw reads. An entry is read only after this call filled it.
+  auto& slot_cache = slot_cache_scratch_;
   uint32_t cached_slot_mask = 0;
   const auto get_slot_info = [&](uint32_t slot) -> const SlotSubresourceCache& {
     const uint32_t bit = UINT32_C(1) << slot;

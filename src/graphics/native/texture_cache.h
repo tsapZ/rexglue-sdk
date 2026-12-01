@@ -149,6 +149,8 @@ class NativeTextureCache {
     uint32_t mip_min = 0;
     uint32_t mip_max = 0;
   };
+  // ReadTextures' per-slot fetch decode, reused between calls (GPU worker thread only).
+  std::array<SlotSubresourceCache, xenos::kTextureFetchConstantCount> slot_cache_scratch_{};
 
   // signed_variant: the texels for signed components, for formats whose
   // unpacking depends on the sign.
