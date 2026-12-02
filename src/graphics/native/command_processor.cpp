@@ -746,22 +746,72 @@ bool WritePipelineCacheFile(const std::filesystem::path& path,
   return true;
 }
 
+// Reads the pipeline cache straight into a file buffer: the header sits in front of the data
+// Vulkan writes, so the payload is never copied a second time.
+std::vector<uint8_t> ReadPipelineCacheFile(VkDevice device, VkPipelineCache pipeline_cache,
+                                           PFN_vkGetPipelineCacheData get_pipeline_cache_data,
+                                           uint32_t vendor_id, uint32_t device_id,
+                                           const std::array<uint8_t, VK_UUID_SIZE>& cache_uuid) {
+  size_t size = 0;
+  if (get_pipeline_cache_data(device, pipeline_cache, &size, nullptr) != VK_SUCCESS || !size) {
+    return {};
+  }
+  std::vector<uint8_t> bytes(sizeof(PipelineCacheFileHeader) + size);
+  if (get_pipeline_cache_data(device, pipeline_cache, &size,
+                              bytes.data() + sizeof(PipelineCacheFileHeader)) != VK_SUCCESS ||
+      !size) {
+    return {};
+  }
+  bytes.resize(sizeof(PipelineCacheFileHeader) + size);
+  const auto header = MakePipelineCacheFileHeader(
+      vendor_id, device_id, cache_uuid,
+      std::span<const uint8_t>(bytes.data() + sizeof(PipelineCacheFileHeader), size));
+  std::memcpy(bytes.data(), &header, sizeof(header));
+  return bytes;
+}
+
 }  // namespace
 
-void NativeCommandProcessor::SavePipelineCache(bool background) {
-  // The exclusive side keeps vkGetPipelineCacheData from running while a pipeline is created with
-  // the cache; creation jobs take the shared side, so they still run concurrently with each
-  // other. A job that starts after the data was copied is saved next time. A background save
-  // never waits for running creation jobs (the GPU worker would stall on them): it tries again
-  // later.
-  std::unique_lock<std::shared_timed_mutex> lock(pipeline_cache_mutex_, std::defer_lock);
-  if (background) {
-    if (!lock.try_lock()) {
-      return;
-    }
-  } else {
-    lock.lock();
+void NativeCommandProcessor::WritePipelineCacheLocked(
+    std::unique_lock<std::shared_timed_mutex>& cache_lock, bool check_saved) {
+  if (!vulkan_device_ || pipeline_cache_path_.empty() || pipeline_cache_ == VK_NULL_HANDLE ||
+      !get_pipeline_cache_data_) {
+    return;
   }
+  // Taken first: pipelines created while the data is read are saved next time.
+  const size_t pipeline_count = pipeline_count_.load(std::memory_order_acquire);
+  if (check_saved && pipeline_count <= saved_pipeline_count_.load(std::memory_order_acquire)) {
+    return;
+  }
+  const auto& properties = vulkan_device_->properties();
+  auto bytes = ReadPipelineCacheFile(vulkan_device_->device(), pipeline_cache_,
+                                     get_pipeline_cache_data_, properties.vendorID,
+                                     properties.deviceID, GetPipelineCacheUuid(*vulkan_device_));
+  if (bytes.empty()) {
+    return;
+  }
+  const auto path = pipeline_cache_path_;
+  // A file name per write: a background write and a later one never share a temporary file.
+  auto temporary = path;
+  temporary += fmt::format(".{}.tmp", pipeline_cache_write_count_++);
+  // Writes finish in the order their data was taken: a write that finds a newer one done skips.
+  // The cache lock is released first so creation never waits for the disk.
+  const uint64_t sequence = ++pipeline_cache_data_sequence_;
+  cache_lock.unlock();
+  std::lock_guard<std::mutex> file_lock(pipeline_cache_file_mutex_);
+  if (sequence <= pipeline_cache_written_sequence_) {
+    return;
+  }
+  if (WritePipelineCacheFile(path, temporary, bytes)) {
+    pipeline_cache_written_sequence_ = sequence;
+    saved_pipeline_count_.store(pipeline_count, std::memory_order_release);
+  }
+}
+
+void NativeCommandProcessor::SavePipelineCache(bool background) {
+  // A background write takes the cache mutex itself, so join it before taking that mutex. The
+  // writer mutex is never taken by the task, so waiting on it cannot deadlock with the task.
+  std::unique_lock<std::mutex> writer_lock(pipeline_cache_writer_mutex_);
   if (pipeline_cache_writer_.valid()) {
     if (background &&
         pipeline_cache_writer_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
@@ -769,65 +819,44 @@ void NativeCommandProcessor::SavePipelineCache(bool background) {
     }
     pipeline_cache_writer_.get();
   }
-  if (!vulkan_device_ || pipeline_cache_path_.empty() || pipeline_cache_ == VK_NULL_HANDLE ||
-      !get_pipeline_cache_data_) {
-    return;
-  }
-  const VkDevice device = vulkan_device_->device();
-  // Taken first: pipelines created while the data is copied are saved next time.
-  const size_t pipeline_count = pipeline_count_.load(std::memory_order_acquire);
-  size_t size = 0;
-  if (get_pipeline_cache_data_(device, pipeline_cache_, &size, nullptr) != VK_SUCCESS || !size) {
-    return;
-  }
-  std::vector<uint8_t> data(size);
-  if (get_pipeline_cache_data_(device, pipeline_cache_, &size, data.data()) != VK_SUCCESS) {
-    return;
-  }
-  data.resize(size);
-  const auto& properties = vulkan_device_->properties();
-  const auto header = MakePipelineCacheFileHeader(properties.vendorID, properties.deviceID,
-                                                  GetPipelineCacheUuid(*vulkan_device_), data);
-  std::vector<uint8_t> bytes(sizeof(header) + data.size());
-  std::memcpy(bytes.data(), &header, sizeof(header));
-  std::memcpy(bytes.data() + sizeof(header), data.data(), data.size());
-  const auto path = pipeline_cache_path_;
-  // A file name per write: a background write and a later one never share a temporary file.
-  auto temporary = path;
-  temporary += fmt::format(".{}.tmp", pipeline_cache_write_count_++);
-  // Writes finish in the order their data was taken: a write that finds a newer one done skips.
-  const uint64_t sequence = ++pipeline_cache_data_sequence_;
-  auto write = [this, path, temporary, bytes = std::move(bytes), pipeline_count, sequence] {
-    std::lock_guard<std::mutex> file_lock(pipeline_cache_file_mutex_);
-    if (sequence <= pipeline_cache_written_sequence_) {
+  if (background) {
+    // Only the GPU worker calls the background path and updates these handles, so skip launching
+    // a thread when no shader storage file is configured.
+    if (!vulkan_device_ || pipeline_cache_path_.empty() || pipeline_cache_ == VK_NULL_HANDLE ||
+        !get_pipeline_cache_data_) {
       return;
     }
-    if (WritePipelineCacheFile(path, temporary, bytes)) {
-      pipeline_cache_written_sequence_ = sequence;
-      saved_pipeline_count_.store(pipeline_count, std::memory_order_release);
-    }
-  };
-  if (background) {
-    pipeline_cache_writer_ = std::async(std::launch::async, std::move(write));
+    // The read, header and file write all run on another thread, so the GPU worker returns
+    // immediately. A pipeline creation holding the cache makes the task skip this swap instead
+    // of making the worker or the creation wait.
+    pipeline_cache_writer_ = std::async(std::launch::async, [this] {
+      std::unique_lock<std::shared_timed_mutex> cache_lock(pipeline_cache_mutex_, std::try_to_lock);
+      if (!cache_lock.owns_lock()) {
+        return;
+      }
+      WritePipelineCacheLocked(cache_lock, true);
+    });
     return;
   }
-  lock.unlock();
-  write();
+  // Synchronous: the background write is joined, so the data can be read and written here.
+  std::unique_lock<std::shared_timed_mutex> cache_lock(pipeline_cache_mutex_);
+  WritePipelineCacheLocked(cache_lock, false);
 }
 
 void NativeCommandProcessor::FlushShaderStorage() {
-  std::unique_lock<std::shared_timed_mutex> lock(pipeline_cache_mutex_,
-                                                 std::chrono::milliseconds(250));
-  if (!lock.owns_lock() || !vulkan_device_ || pipeline_cache_path_.empty() ||
-      pipeline_cache_ == VK_NULL_HANDLE || !get_pipeline_cache_data_) {
+  // Called before std::_Exit, which skips ShutdownContext: an in-flight background write must be
+  // joined here or it could be killed mid-file. The task takes pipeline_cache_mutex_ itself and
+  // never pipeline_cache_writer_mutex_, so holding the writer mutex across the join is safe.
+  std::lock_guard<std::mutex> writer_lock(pipeline_cache_writer_mutex_);
+  if (pipeline_cache_writer_.valid()) {
+    pipeline_cache_writer_.get();
+  }
+  std::unique_lock<std::shared_timed_mutex> cache_lock(pipeline_cache_mutex_,
+                                                       std::chrono::milliseconds(250));
+  if (!cache_lock.owns_lock()) {
     return;
   }
-  if (pipeline_count_.load(std::memory_order_acquire) <=
-      saved_pipeline_count_.load(std::memory_order_acquire)) {
-    return;
-  }
-  lock.unlock();
-  SavePipelineCache();
+  WritePipelineCacheLocked(cache_lock, true);
 }
 
 void NativeCommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
@@ -4660,10 +4689,12 @@ void NativeCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t width,
   }
   const size_t created_pipelines = pipeline_count_.load(std::memory_order_acquire);
   const size_t saved_pipelines = saved_pipeline_count_.load(std::memory_order_acquire);
-  if (created_pipelines > saved_pipelines &&
+  if (pipelines_.unreported.empty() && created_pipelines > saved_pipelines &&
       (guest_frame_count() >= last_pipeline_created_swap_ + 120 ||
        created_pipelines - saved_pipelines >= 128)) {
     // On another thread: the GPU worker does not wait for the file in the middle of a frame.
+    // Wait for a quiet frame: creation jobs still queued or running would only make the write
+    // take the cache lock again later.
     SavePipelineCache(true);
   }
   // A new frame gets the whole pipeline_wait_budget_ms again.

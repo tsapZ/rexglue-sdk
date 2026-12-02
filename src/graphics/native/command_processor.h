@@ -248,9 +248,13 @@ class NativeCommandProcessor : public CommandProcessor {
                         const Shader::Translation& vertex, const Shader::Translation* pixel,
                         VkBuffer shared_vertex_buffer = VK_NULL_HANDLE,
                         const PreuploadedConstants* preuploaded_constants = nullptr);
-  // Writes the pipeline cache file. In the background the data is copied here and the file is
-  // written on another thread (skipped while a previous background write still runs); otherwise
-  // it is written before returning, after any background write finished.
+  // Writes the pipeline cache file while cache_lock is held, releasing it before the disk write.
+  // With check_saved, skips the read when no pipelines were created since the last saved write.
+  void WritePipelineCacheLocked(std::unique_lock<std::shared_timed_mutex>& cache_lock,
+                                bool check_saved);
+  // Writes the pipeline cache file. In the background the read, header and file write all run on
+  // another thread (skipped while a previous background write still runs); otherwise it is
+  // written before returning, after any background write finished.
   void SavePipelineCache(bool background = false);
   // Waits for every creation job, so the pipeline cache and the layouts the jobs read can be
   // destroyed afterwards.
@@ -270,6 +274,7 @@ class NativeCommandProcessor : public CommandProcessor {
   VmaAllocator vma_allocator_ = VK_NULL_HANDLE;
   PFN_vkGetPipelineCacheData get_pipeline_cache_data_ = nullptr;
   PFN_vkMergePipelineCaches merge_pipeline_caches_ = nullptr;
+  VkPipelineCache pipeline_cache_ = VK_NULL_HANDLE;
   std::filesystem::path pipeline_cache_path_;
   // Shared by pipeline creation (shared) and by merges and cache data reads (exclusive). Saved
   // pipeline cache data and merges are externally synchronized against creation; creations do
@@ -292,8 +297,11 @@ class NativeCommandProcessor : public CommandProcessor {
   uint64_t pipeline_cache_data_sequence_ = 0;
   std::mutex pipeline_cache_file_mutex_;
   uint64_t pipeline_cache_written_sequence_ = 0;
-  // The background pipeline cache write, guarded by pipeline_cache_mutex_. Declared after what the
-  // write touches, so it is joined before those are destroyed.
+  // Guards pipeline_cache_writer_ itself. The background task takes pipeline_cache_mutex_, so a
+  // join must hold this mutex but never the cache mutex; the task never takes this mutex.
+  std::mutex pipeline_cache_writer_mutex_;
+  // The background pipeline cache write. Declared after the mutex that guards it and after what
+  // the write touches, so it is joined before those are destroyed.
   std::future<void> pipeline_cache_writer_;
   uint64_t last_pipeline_created_swap_ = 0;
   PFN_vkCmdResolveImage cmd_resolve_image_ = nullptr;
@@ -483,7 +491,6 @@ class NativeCommandProcessor : public CommandProcessor {
   bool PreparePreuploadedConstants(const DrawInput& input, const SpirvShader& vs,
                                    const SpirvShader* ps, bool use_shared_vertices,
                                    PreuploadedConstants& out);
-  VkPipelineCache pipeline_cache_ = VK_NULL_HANDLE;
   // Written from guest threads while the global critical region is held, so it
   // only guards the pending list - never call into memory_ or Vulkan here.
   std::mutex invalidation_mutex_;
