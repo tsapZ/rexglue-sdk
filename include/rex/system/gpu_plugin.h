@@ -16,7 +16,7 @@
  *              itself. rexgpu-native is opt-in: stage it with
  *              rexglue_configure_target(<target> GPU_PLUGINS native) and select
  *              it with the gpu_plugin=native cvar. The installed SDK exports
- *              rex::gpu-native when built with REXGLUE_USE_VULKAN, but nothing
+ *              rex::gpu-native when built with REXGLUE_BUILD_NATIVE_GPU, but nothing
  *              stages it by default.
  */
 
@@ -37,7 +37,7 @@
 namespace rex::system {
 
 // Bump on any change to GpuCreateInfo or to the IGraphicsSystem interface.
-inline constexpr uint32_t kGpuPluginAbiVersion = 1;
+inline constexpr uint32_t kGpuPluginAbiVersion = 2;
 
 inline constexpr const char* kGpuCreateSymbol = "rex_gpu_create";
 inline constexpr const char* kGpuAbiVersionSymbol = "rex_gpu_abi_version";
