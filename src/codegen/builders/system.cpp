@@ -55,8 +55,11 @@ bool build_db16cyc(BuilderContext& ctx) {
 }
 
 bool build_cctpl(BuilderContext& ctx) {
-  // Xenon-specific cache control thread priority low, no effect in recompiled code
-  (void)ctx;
+  // Xenon "thread priority low": guest code lowers it inside spin-wait delays so the core's other
+  // hardware thread gets the cycles. Recompiled, such a wait ran a host core at full speed for as
+  // long as it lasted; REX_SPIN_PAUSE (rex/thread/spin_pause.h) hints the CPU on a short wait and
+  // gives the core away on a long one (Core of Light #136: a Steam Deck's fan at full speed).
+  ctx.println("\tREX_SPIN_PAUSE();");
   return true;
 }
 
