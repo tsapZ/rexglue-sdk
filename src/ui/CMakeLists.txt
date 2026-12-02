@@ -33,6 +33,11 @@ set(REXUI_OVERLAY_SOURCES
 
 # Vulkan UI backend
 set(REXUI_VULKAN_SOURCES
+    temporal_upscaler_ffx.cpp
+    temporal_upscaler_fsr4.cpp
+    temporal_upscaler_dlss.cpp
+    temporal_upscaler_xess.cpp
+    temporal_upscaler_sgsr2.cpp
     vulkan/linked_type_descriptor_set_allocator.cpp
     vulkan/vulkan_moltenvk.cpp
     vulkan/single_layout_descriptor_set_pool.cpp
@@ -114,7 +119,7 @@ target_link_libraries(rexui PUBLIC
     imgui::imgui
     SDL3::SDL3
 )
-target_link_libraries(rexui PRIVATE utf8cpp)
+target_link_libraries(rexui PRIVATE utf8cpp ${CMAKE_DL_LIBS})
 
 # REX_HAS_FIDELITYFX_SDK turns on the presenters' CAS and FSR 1 (present_effect cas / fsr). They need nothing of the
 # fetched FidelityFX SDK: their shaders are prebuilt in src/ui/shaders and their constants are the presenters' own

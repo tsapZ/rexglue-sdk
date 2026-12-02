@@ -1,0 +1,34 @@
+#version 450
+
+// Copies a guest depth attachment (D24S8 or D32FS8, sample 0 for MSAA) into an
+// R32_SFLOAT storage image for the temporal upscaler's depth input. Xbox 360
+// float24 depth is already normalized to [0, 1) in the host depth image; the
+// push constant only selects the optional inverted-depth convention.
+layout(local_size_x = 8, local_size_y = 8) in;
+#ifdef MULTISAMPLE
+layout(set = 0, binding = 0) uniform sampler2DMS source_depth;
+#else
+layout(set = 0, binding = 0) uniform sampler2D source_depth;
+#endif
+layout(r32f, set = 0, binding = 1) uniform writeonly image2D destination;
+layout(push_constant) uniform Params {
+  ivec2 extent;
+  uint inverted;
+} params;
+
+void main() {
+  ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+  if (any(greaterThanEqual(pixel, params.extent))) {
+    return;
+  }
+#ifdef MULTISAMPLE
+  float depth = texelFetch(source_depth, pixel, 0).r;
+#else
+  float depth = texelFetch(source_depth, pixel, 0).r;
+#endif
+  depth = clamp(depth, 0.0, 1.0);
+  if (params.inverted != 0u) {
+    depth = 1.0 - depth;
+  }
+  imageStore(destination, pixel, vec4(depth, 0.0, 0.0, 0.0));
+}

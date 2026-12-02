@@ -21,6 +21,7 @@
 #include <rex/assert.h>
 #include <rex/ui/presenter.h>
 #include <rex/ui/surface.h>
+#include <rex/ui/temporal_upscaler.h>
 #include <rex/ui/vulkan/device.h>
 #include <rex/ui/vulkan/instance.h>
 #include <rex/ui/vulkan/submission_tracker.h>
@@ -86,27 +87,56 @@ class VulkanPresenter final : public Presenter {
   class VulkanGuestOutputRefreshContext final : public GuestOutputRefreshContext {
    public:
     VulkanGuestOutputRefreshContext(bool& is_8bpc_out_ref, VkImage image, VkImageView image_view,
-                                    uint64_t image_version, bool image_ever_written_previously)
-        : GuestOutputRefreshContext(is_8bpc_out_ref),
+                                    uint64_t image_version, bool image_ever_written_previously,
+                                    VkImage depth_image, VkImageView depth_image_view,
+                                    VkImage motion_image, VkImageView motion_image_view,
+                                    VkImage reactive_image, VkImageView reactive_image_view,
+                                    const TemporalState& temporal_state)
+        : GuestOutputRefreshContext(is_8bpc_out_ref, temporal_state),
           image_(image),
           image_view_(image_view),
           image_version_(image_version),
-          image_ever_written_previously_(image_ever_written_previously) {}
+          image_ever_written_previously_(image_ever_written_previously),
+          depth_image_(depth_image),
+          depth_image_view_(depth_image_view),
+          motion_image_(motion_image),
+          motion_image_view_(motion_image_view),
+          reactive_image_(reactive_image),
+          reactive_image_view_(reactive_image_view) {}
 
     // The format is kGuestOutputFormat.
     // Supports usage as a color attachment and as a sampled image, as well as
-    // transfer source (but the reason of that is guest output capturing).
+    // transfer source (for guest output capturing) and transfer destination
+    // (for out-of-process bridges such as the Linux XeSS shim).
     VkImage image() const { return image_; }
     VkImageView image_view() const { return image_view_; }
     uint64_t image_version() const { return image_version_; }
     // Whether a proper barrier must be done to acquire the image.
     bool image_ever_written_previously() const { return image_ever_written_previously_; }
 
+    // Optional temporal attachments, allocated only while a temporal upscaler
+    // is requested. Null when the guest output image was created without them.
+    VkImage depth_image() const { return depth_image_; }
+    VkImageView depth_image_view() const { return depth_image_view_; }
+    VkImage motion_image() const { return motion_image_; }
+    VkImageView motion_image_view() const { return motion_image_view_; }
+    VkImage reactive_image() const { return reactive_image_; }
+    VkImageView reactive_image_view() const { return reactive_image_view_; }
+    const TemporalState& temporal_state() const {
+      return GuestOutputRefreshContext::temporal_state();
+    }
+
    private:
     VkImage image_;
     VkImageView image_view_;
     uint64_t image_version_;
     bool image_ever_written_previously_;
+    VkImage depth_image_;
+    VkImageView depth_image_view_;
+    VkImage motion_image_;
+    VkImageView motion_image_view_;
+    VkImage reactive_image_;
+    VkImageView reactive_image_view_;
   };
 
   static std::unique_ptr<VulkanPresenter> Create(HostGpuLossCallback host_gpu_loss_callback,
@@ -141,10 +171,10 @@ class VulkanPresenter final : public Presenter {
       bool was_paintable, bool& is_vsync_implicit_out) override;
   void DisconnectPaintingFromSurfaceFromUIThreadImpl() override;
 
-  bool RefreshGuestOutputImpl(uint32_t mailbox_index, uint32_t frontbuffer_width,
-                              uint32_t frontbuffer_height,
-                              std::function<bool(GuestOutputRefreshContext& context)> refresher,
-                              bool& is_8bpc_out_ref) override;
+  bool RefreshGuestOutputImpl(
+      uint32_t mailbox_index, uint32_t frontbuffer_width, uint32_t frontbuffer_height,
+      std::function<bool(GuestOutputRefreshContext& context)> refresher, bool& is_8bpc_out_ref,
+      GuestOutputRefreshContext::TemporalState& temporal) override;
 
   PaintResult PaintAndPresentImpl(bool execute_ui_drawers) override;
 
@@ -153,11 +183,12 @@ class VulkanPresenter final : public Presenter {
   class GuestOutputImage {
    public:
     static std::unique_ptr<GuestOutputImage> Create(const VulkanDevice* const vulkan_device,
-                                                    const uint32_t width, const uint32_t height) {
+                                                    const uint32_t width, const uint32_t height,
+                                                    const bool with_temporal_attachments = false) {
       assert_not_zero(width);
       assert_not_zero(height);
-      auto image =
-          std::unique_ptr<GuestOutputImage>(new GuestOutputImage(vulkan_device, width, height));
+      auto image = std::unique_ptr<GuestOutputImage>(
+          new GuestOutputImage(vulkan_device, width, height, with_temporal_attachments));
       if (!image->Initialize()) {
         return nullptr;
       }
@@ -174,22 +205,45 @@ class VulkanPresenter final : public Presenter {
     VkDeviceMemory memory() const { return memory_; }
     VkImageView view() const { return view_; }
 
+    // Formats, when allocated: depth VK_FORMAT_R32_SFLOAT, motion
+    // VK_FORMAT_R16G16_SFLOAT, reactive VK_FORMAT_R8_UNORM.
+    VkImage depth_image() const { return depth_image_; }
+    VkImageView depth_view() const { return depth_view_; }
+    VkImage motion_image() const { return motion_image_; }
+    VkImageView motion_view() const { return motion_view_; }
+    VkImage reactive_image() const { return reactive_image_; }
+    VkImageView reactive_view() const { return reactive_view_; }
+
    private:
     GuestOutputImage(const VulkanDevice* const vulkan_device, const uint32_t width,
-                     const uint32_t height)
-        : vulkan_device_(vulkan_device) {
+                     const uint32_t height, const bool with_temporal_attachments)
+        : vulkan_device_(vulkan_device), with_temporal_attachments_(with_temporal_attachments) {
       extent_.width = width;
       extent_.height = height;
     }
 
     bool Initialize();
+    bool CreateImageAndView(VkFormat format, VkImageUsageFlags usage, VkImage& image_out,
+                            VkDeviceMemory& memory_out, VkImageView& view_out,
+                            const char* description);
 
     const VulkanDevice* vulkan_device_;
+    bool with_temporal_attachments_;
 
     VkExtent2D extent_;
     VkImage image_ = VK_NULL_HANDLE;
     VkDeviceMemory memory_ = VK_NULL_HANDLE;
     VkImageView view_ = VK_NULL_HANDLE;
+
+    VkImage depth_image_ = VK_NULL_HANDLE;
+    VkDeviceMemory depth_memory_ = VK_NULL_HANDLE;
+    VkImageView depth_view_ = VK_NULL_HANDLE;
+    VkImage motion_image_ = VK_NULL_HANDLE;
+    VkDeviceMemory motion_memory_ = VK_NULL_HANDLE;
+    VkImageView motion_view_ = VK_NULL_HANDLE;
+    VkImage reactive_image_ = VK_NULL_HANDLE;
+    VkDeviceMemory reactive_memory_ = VK_NULL_HANDLE;
+    VkImageView reactive_view_ = VK_NULL_HANDLE;
   };
 
   struct GuestOutputImageInstance {
@@ -281,7 +335,6 @@ class VulkanPresenter final : public Presenter {
       ~Submission();
 
       VkSemaphore acquire_semaphore() const { return acquire_semaphore_; }
-      VkSemaphore present_semaphore() const { return present_semaphore_; }
       VkCommandPool draw_command_pool() const { return draw_command_pool_; }
       VkCommandBuffer draw_command_buffer() const { return draw_command_buffer_; }
 
@@ -292,7 +345,6 @@ class VulkanPresenter final : public Presenter {
 
       const VulkanDevice* vulkan_device_;
       VkSemaphore acquire_semaphore_ = VK_NULL_HANDLE;
-      VkSemaphore present_semaphore_ = VK_NULL_HANDLE;
       VkCommandPool draw_command_pool_ = VK_NULL_HANDLE;
       VkCommandBuffer draw_command_buffer_ = VK_NULL_HANDLE;
     };
@@ -333,11 +385,13 @@ class VulkanPresenter final : public Presenter {
     };
 
     struct SwapchainFramebuffer {
-      SwapchainFramebuffer(VkImageView image_view, VkFramebuffer framebuffer)
-          : image_view(image_view), framebuffer(framebuffer) {}
+      SwapchainFramebuffer(VkImageView image_view, VkFramebuffer framebuffer,
+                           VkSemaphore present_semaphore)
+          : image_view(image_view), framebuffer(framebuffer), present_semaphore(present_semaphore) {}
 
       VkImageView image_view;
       VkFramebuffer framebuffer;
+      VkSemaphore present_semaphore;
     };
 
     explicit PaintContext(const VulkanDevice* const vulkan_device)
@@ -437,15 +491,19 @@ class VulkanPresenter final : public Presenter {
   [[nodiscard]] VkPipeline CreateGuestOutputPaintPipeline(GuestOutputPaintEffect effect,
                                                           VkRenderPass render_pass);
 
-#if defined(REX_HAS_FIDELITYFX_RUNTIME) && REX_HAS_FIDELITYFX_RUNTIME
-  bool EnsureTemporalUpscalerContext(uint32_t render_width, uint32_t render_height,
-                                     uint32_t output_width, uint32_t output_height);
+  // Picks a temporal provider for the configured present_effect, falling back
+  // through the auto order (fsr4, dlss, xess, fsr3, spatial fsr, bilinear), and
+  // rewrites the paint config to the effect that will actually run.
+  void ResolveTemporalProvider();
+  TemporalUpscalerDevice GetTemporalUpscalerDevice() const;
   bool DispatchTemporalUpscaler(VkCommandBuffer command_buffer, VkImage input_image,
-                                uint32_t input_width, uint32_t input_height, VkImage output_image,
-                                uint32_t output_width, uint32_t output_height,
+                                VkImageView input_view, uint32_t input_width,
+                                uint32_t input_height, VkImage output_image,
+                                VkImageView output_view, uint32_t output_width,
+                                uint32_t output_height, const GuestOutputImage* guest_output_image,
+                                const GuestOutputRefreshContext::TemporalState& temporal,
                                 const GuestOutputPaintConfig& config);
-  void DestroyTemporalUpscalerContext();
-#endif
+  void DestroyTemporalUpscaler();
 
   const VulkanDevice* vulkan_device_;
   const UISamplers* ui_samplers_;
@@ -483,14 +541,13 @@ class VulkanPresenter final : public Presenter {
   // well as by presenter initialization and shutdown.
   PaintContext paint_context_;
 
-#if defined(REX_HAS_FIDELITYFX_RUNTIME) && REX_HAS_FIDELITYFX_RUNTIME
-  void* temporal_upscaler_context_ = nullptr;
-  uint32_t temporal_upscaler_max_render_width_ = 0;
-  uint32_t temporal_upscaler_max_render_height_ = 0;
-  uint32_t temporal_upscaler_max_output_width_ = 0;
-  uint32_t temporal_upscaler_max_output_height_ = 0;
-  bool temporal_upscaler_provider_logged_ = false;
-#endif
+  // Runtime temporal provider selected at initialization. Null means the
+  // configured effect is spatial (FSR / CAS / bilinear) or the guest output is
+  // off, so the existing shader chain runs.
+  std::unique_ptr<TemporalUpscaler> temporal_upscaler_;
+  // The provider that was requested, for logging and fallback decisions.
+  GuestOutputPaintConfig::Effect temporal_upscaler_requested_effect_ =
+      GuestOutputPaintConfig::Effect::kBilinear;
 };
 
 }  // namespace vulkan
