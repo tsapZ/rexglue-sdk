@@ -276,6 +276,9 @@ class NativeCommandProcessor : public CommandProcessor {
   PFN_vkMergePipelineCaches merge_pipeline_caches_ = nullptr;
   VkPipelineCache pipeline_cache_ = VK_NULL_HANDLE;
   std::filesystem::path pipeline_cache_path_;
+  // Mirrors !pipeline_cache_path_.empty() for checks on the GPU worker without
+  // pipeline_cache_mutex_. Stored under that mutex wherever the path changes.
+  std::atomic<bool> has_pipeline_cache_path_{false};
   // Shared by pipeline creation (shared) and by merges and cache data reads (exclusive). Saved
   // pipeline cache data and merges are externally synchronized against creation; creations do
   // not wait for each other.
@@ -285,8 +288,10 @@ class NativeCommandProcessor : public CommandProcessor {
   // bindings it reads are destroyed after this in ShutdownContext.
   std::unique_ptr<PipelineCreationQueue> pipeline_creation_;
   // Pipeline wait time this frame's draws have used, bounded by pipeline_wait_budget_ms and reset
-  // after the frame is recorded.
+  // after the frame is recorded. The budget is per guest frame, so a frame that never reaches
+  // IssueSwap still starts fresh on the next one.
   uint64_t pipeline_wait_used_us_ = 0;
+  uint64_t pipeline_wait_budget_frame_ = 0;
   // Pipelines created successfully and still cached. Written by the worker when it takes the
   // jobs' statistics (TakePipelineStats), read by FlushShaderStorage on the UI thread.
   std::atomic<size_t> pipeline_count_{0};
@@ -304,6 +309,9 @@ class NativeCommandProcessor : public CommandProcessor {
   // the write touches, so it is joined before those are destroyed.
   std::future<void> pipeline_cache_writer_;
   uint64_t last_pipeline_created_swap_ = 0;
+  // Guest frame of the last background pipeline cache save attempt, successful or skipped, so a
+  // busy frame cannot spawn a writer every swap. Empty until the first attempt.
+  std::optional<uint64_t> last_pipeline_save_attempt_swap_;
   PFN_vkCmdResolveImage cmd_resolve_image_ = nullptr;
   PFN_vkCmdBlitImage cmd_blit_image_ = nullptr;
   bool r8_resolve_blit_ = false;

@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <exception>
 #include <numeric>
 #include <optional>
 
@@ -542,6 +543,7 @@ void NativeCommandProcessor::DestroyCachedPipelines() {
   pipelines_.clear();
   pipeline_count_.store(0, std::memory_order_release);
   saved_pipeline_count_.store(0, std::memory_order_release);
+  last_pipeline_save_attempt_swap_.reset();
 }
 
 void NativeCommandProcessor::ShutdownContext() {
@@ -600,12 +602,15 @@ void NativeCommandProcessor::ShutdownContext() {
   {
     std::lock_guard<std::shared_timed_mutex> lock(pipeline_cache_mutex_);
     pipeline_cache_path_.clear();
+    has_pipeline_cache_path_.store(false, std::memory_order_release);
     vk.vkDestroyPipelineCache(device, pipeline_cache_, nullptr);
     pipeline_cache_ = VK_NULL_HANDLE;
   }
   pipeline_count_ = 0;
   saved_pipeline_count_ = 0;
   pipeline_wait_used_us_ = 0;
+  pipeline_wait_budget_frame_ = 0;
+  last_pipeline_save_attempt_swap_.reset();
   color_resolve_.reset();
   depth_resolve_.reset();
   output_gamma_.reset();
@@ -680,9 +685,11 @@ void NativeCommandProcessor::InitializeShaderStorage(const std::filesystem::path
     REXLOG_WARN("Native Vulkan: pipeline cache disabled, could not create {}: {}",
                 directory.string(), error.message());
     pipeline_cache_path_.clear();
+    has_pipeline_cache_path_.store(false, std::memory_order_release);
     return;
   }
   pipeline_cache_path_ = directory / fmt::format("{:08X}.native.vk.pcache", title_id);
+  has_pipeline_cache_path_.store(true, std::memory_order_release);
   // Temporary files of writes a crash interrupted.
   const auto temporary_prefix = pipeline_cache_path_.filename().string() + ".";
   for (const auto& entry : std::filesystem::directory_iterator(directory, error)) {
@@ -823,21 +830,28 @@ void NativeCommandProcessor::SavePipelineCache(bool background) {
   }
   if (background) {
     // Only the GPU worker calls the background path and updates these handles, so skip launching
-    // a thread when no shader storage file is configured.
-    if (!vulkan_device_ || pipeline_cache_path_.empty() || pipeline_cache_ == VK_NULL_HANDLE ||
-        !get_pipeline_cache_data_) {
+    // a thread when no shader storage file is configured. The path itself is owned by the UI
+    // thread under pipeline_cache_mutex_, so check the atomic mirror instead of reading it here.
+    if (!vulkan_device_ || !has_pipeline_cache_path_.load(std::memory_order_acquire) ||
+        pipeline_cache_ == VK_NULL_HANDLE || !get_pipeline_cache_data_) {
       return;
     }
     // The read, header and file write all run on another thread, so the GPU worker returns
     // immediately. A pipeline creation holding the cache makes the task skip this swap instead
-    // of making the worker or the creation wait.
-    pipeline_cache_writer_ = std::async(std::launch::async, [this] {
-      std::unique_lock<std::shared_timed_mutex> cache_lock(pipeline_cache_mutex_, std::try_to_lock);
-      if (!cache_lock.owns_lock()) {
-        return;
-      }
-      WritePipelineCacheLocked(cache_lock, true);
-    });
+    // of making the worker or the creation wait. If the runtime cannot start a thread (resource
+    // exhaustion), the swap must still complete; the next attempt is backed off by IssueSwap.
+    try {
+      pipeline_cache_writer_ = std::async(std::launch::async, [this] {
+        std::unique_lock<std::shared_timed_mutex> cache_lock(pipeline_cache_mutex_,
+                                                             std::try_to_lock);
+        if (!cache_lock.owns_lock()) {
+          return;
+        }
+        WritePipelineCacheLocked(cache_lock, true);
+      });
+    } catch (const std::exception& error) {
+      REXGPU_WARN("Native Vulkan: could not start the pipeline cache writer: {}", error.what());
+    }
     return;
   }
   // Synchronous: the background write is joined, so the data can be read and written here.
@@ -1280,6 +1294,7 @@ void NativeCommandProcessor::ClearCachesKeepingPipelines(bool keep_pipelines) {
   view_purger_.context = &draw_bindings_;
   InvalidateConstantState();
   pipeline_wait_used_us_ = 0;
+  pipeline_wait_budget_frame_ = 0;
 }
 
 bool NativeCommandProcessor::EnsureSharedVertexRange(uint32_t address, uint32_t size) {
@@ -4306,6 +4321,12 @@ bool NativeCommandProcessor::RecordDraws(std::span<const FrameCommand> commands,
   vk.vkCmdBeginRendering(command_buffer_, &rendering);
   DrawRenderState state;
   uint32_t recorded_draws = 0;
+  // A frame that never reaches IssueSwap still starts with a fresh budget on the next guest
+  // frame; a mid-frame flush of the same frame keeps what it has already used.
+  if (guest_frame_count() != pipeline_wait_budget_frame_) {
+    pipeline_wait_used_us_ = 0;
+    pipeline_wait_budget_frame_ = guest_frame_count();
+  }
   // Bound how long this frame's draws may block on pipelines still being created.
   const bool wait_budget = REXCVAR_GET(async_shader_compilation) && pipeline_creation_;
   const uint64_t budget_us =
@@ -4323,11 +4344,14 @@ bool NativeCommandProcessor::RecordDraws(std::span<const FrameCommand> commands,
     const uint64_t wait_us = pass.TakePipelineWaitNs() / 1000;
     stats_.pipeline_us += wait_us;
     stats_.pipeline_max_us = std::max(stats_.pipeline_max_us, wait_us);
-    if (wait_budget) {
+    if (wait_budget && !pass.HasUnboundedPipelineWait()) {
+      // Memexport and EDRAM depth-clear draws wait without a deadline; that time must not eat
+      // the budget the other draws in this frame can still use.
       pipeline_wait_used_us_ += wait_us;
     }
     if (result == DrawPass::RecordResult::kDeferred) {
-      // Its pipeline was still being created at the deadline; it may be recorded by a later pass.
+      // Its pipeline was still being created at the deadline. The draw is skipped for this frame
+      // only; the pipeline creation keeps running and a later frame records it.
       ++stats_.draws_deferred;
       continue;
     }
@@ -4701,12 +4725,15 @@ void NativeCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t width,
   }
   const size_t created_pipelines = pipeline_count_.load(std::memory_order_acquire);
   const size_t saved_pipelines = saved_pipeline_count_.load(std::memory_order_acquire);
-  if (pipelines_.unreported.empty() && created_pipelines > saved_pipelines &&
-      (guest_frame_count() >= last_pipeline_created_swap_ + 120 ||
-       created_pipelines - saved_pipelines >= 128)) {
+  if (ShouldAttemptBackgroundPipelineSave(!pipelines_.unreported.empty(), created_pipelines,
+                                          saved_pipelines, guest_frame_count(),
+                                          last_pipeline_save_attempt_swap_,
+                                          last_pipeline_created_swap_)) {
     // On another thread: the GPU worker does not wait for the file in the middle of a frame.
     // Wait for a quiet frame: creation jobs still queued or running would only make the write
-    // take the cache lock again later.
+    // take the cache lock again later. The attempt frame backs off even if the thread cannot
+    // start or its try_to_lock is skipped, so a burst cannot spawn a writer every swap.
+    last_pipeline_save_attempt_swap_ = guest_frame_count();
     SavePipelineCache(true);
   }
   // A new frame gets the whole pipeline_wait_budget_ms again.

@@ -366,11 +366,17 @@ TEST_CASE("Native raw fetch slots invalidate by their cached entry", "[gpu][nati
   };
   struct Slot {
     uint64_t epoch;
+    native::RawFetchKind kind;
     const Entry* cached_entry;
   };
   const Entry cube{0x300000};
   const Entry other{0x400000};
-  std::array<Slot, 5> slots{{{1, &cube}, {1, nullptr}, {1, &other}, {1, &cube}, {2, &cube}}};
+  std::array<Slot, 6> slots{{{1, native::RawFetchKind::kCached, &cube},
+                             {1, native::RawFetchKind::kCached, nullptr},
+                             {1, native::RawFetchKind::kCached, &other},
+                             {1, native::RawFetchKind::kCached, &cube},
+                             {2, native::RawFetchKind::kCached, &cube},
+                             {1, native::RawFetchKind::kResolvedDependent, &cube}}};
   const std::array<const Entry*, 1> erased{&cube};
   CHECK(native::InvalidateRawFetchSlotsForEntries(slots, 1, erased) == 2);
   CHECK(slots[0].epoch == 0);
@@ -379,6 +385,8 @@ TEST_CASE("Native raw fetch slots invalidate by their cached entry", "[gpu][nati
   CHECK(slots[3].epoch == 0);
   // A slot already stale for another epoch is left alone.
   CHECK(slots[4].epoch == 2);
+  // A dependent slot's cached entry lives in the side table; the raw scan skips it.
+  CHECK(slots[5].epoch == 1);
 }
 
 TEST_CASE("Native resolve updates invalidate dependent fast slots", "[gpu][native]") {
@@ -415,44 +423,222 @@ TEST_CASE("Native raw fetch slots invalidate by resolve state", "[gpu][native]")
   };
   struct Slot {
     uint64_t epoch;
+    native::RawFetchKind kind;
     const Resolve* resolved_entry;
-    std::array<const Resolve*, 6> dependent_resolves;
-    uint8_t dependent_resolve_count;
-    native::RawFetchSlotGuestRanges guest_ranges;
+  };
+  const Resolve face_a{0x300000, 0x10000};
+  const Resolve face_b{0x310000, 0x10000};
+
+  // A resolve being erased clears the slots that sample it directly; dependent
+  // slots are held in the side table (tested below) and stale or other relative
+  // kinds stay warm.
+  std::array<Slot, 6> resolve_slots{{{1, native::RawFetchKind::kResolved, &face_a},
+                                     {1, native::RawFetchKind::kResolvedDependent, nullptr},
+                                     {1, native::RawFetchKind::kResolved, &face_b},
+                                     {1, native::RawFetchKind::kCached, nullptr},
+                                     {2, native::RawFetchKind::kResolved, &face_a},
+                                     {1, native::RawFetchKind::kResolved, nullptr}}};
+  CHECK(native::InvalidateRawFetchSlotsForResolve(resolve_slots, 1, &face_a) == 1);
+  CHECK(resolve_slots[0].epoch == 0);
+  CHECK(resolve_slots[1].epoch == 1);
+  CHECK(resolve_slots[2].epoch == 1);
+  CHECK(resolve_slots[3].epoch == 1);
+  CHECK(resolve_slots[4].epoch == 2);
+  CHECK(resolve_slots[5].epoch == 1);
+}
+
+TEST_CASE("Native dependent fast slots attach, detach and clear", "[gpu][native]") {
+  struct Resolve {
+    uint32_t guest_start;
+    uint32_t guest_length;
+  };
+  struct Entry {
+    uint32_t address;
+  };
+  struct RawSlot {
+    uint64_t epoch = 1;
+    native::RawFetchKind kind = native::RawFetchKind::kResolvedDependent;
+    uint16_t dependent_slot = native::kNoDependentSlot;
+    const Entry* cached_entry = nullptr;
+    const Resolve* resolved_entry = nullptr;
+    native::RawFetchSlotGuestRanges guest_ranges{};
+  };
+  struct FastSlot {
+    uint16_t raw_slot = 0;
+    uint8_t resolve_count = 0;
+    const Entry* cached_entry = nullptr;
+    std::array<const Resolve*, 6> resolves{};
+    native::RawFetchSlotGuestRanges guest_ranges{};
+  };
+  const Resolve face_a{0x300000, 0x10000};
+  const Resolve face_b{0x310000, 0x10000};
+  const Entry cube_b{0x310000};
+  std::array<RawSlot, 8> raw{};
+  std::vector<FastSlot> fast;
+  const auto find_fast = [&fast](uint16_t raw_slot) -> const FastSlot* {
+    for (const auto& slot : fast) {
+      if (slot.raw_slot == raw_slot) {
+        return &slot;
+      }
+    }
+    return nullptr;
+  };
+
+  FastSlot first{};
+  first.resolve_count = 2;
+  first.resolves[0] = &face_a;
+  first.resolves[1] = &face_b;
+  first.guest_ranges = {0x300000, 0x20000, 0, 0};
+  native::AttachDependentFastSlot(fast, raw, 2, first);
+  FastSlot second{};
+  second.resolve_count = 1;
+  second.cached_entry = &cube_b;
+  second.resolves[0] = &face_b;
+  second.guest_ranges = {0x310000, 0x10000, 0, 0};
+  native::AttachDependentFastSlot(fast, raw, 5, second);
+  REQUIRE(fast.size() == 2);
+  CHECK(raw[2].dependent_slot == 0);
+  CHECK(raw[5].dependent_slot == 1);
+  REQUIRE(find_fast(2) != nullptr);
+  CHECK(find_fast(2)->resolve_count == 2);
+  REQUIRE(find_fast(5) != nullptr);
+  CHECK(find_fast(5)->cached_entry == &cube_b);
+
+  // Detaching the first swaps the last side slot into its place and updates its
+  // raw index, so the side table never holds a stale position.
+  CHECK(native::DetachDependentFastSlot(fast, raw, raw[2], 1));
+  CHECK(fast.size() == 1);
+  CHECK(raw[2].epoch == 0);
+  CHECK(raw[2].dependent_slot == native::kNoDependentSlot);
+  CHECK(raw[5].dependent_slot == 0);
+  CHECK(find_fast(2) == nullptr);
+  CHECK(find_fast(5) != nullptr);
+
+  // A raw slot whose epoch no longer matches is not live and is left for the
+  // normal cache miss path.
+  RawSlot stale = raw[5];
+  stale.epoch = 0;
+  CHECK_FALSE(native::DetachDependentFastSlot(fast, raw, stale, 1));
+  CHECK(fast.size() == 1);
+
+  // Clearing on an epoch bump resets every raw index as well.
+  native::ClearDependentFastSlots(fast, raw);
+  CHECK(fast.empty());
+  CHECK(raw[5].dependent_slot == native::kNoDependentSlot);
+}
+
+TEST_CASE("Native detaching a dependent fast slot clears its raw epoch", "[gpu][native]") {
+  struct RawSlot {
+    uint64_t epoch = 1;
+    native::RawFetchKind kind = native::RawFetchKind::kResolvedDependent;
+    uint16_t dependent_slot = native::kNoDependentSlot;
+  };
+  struct FastSlot {
+    uint16_t raw_slot = 0;
+  };
+  std::array<RawSlot, 2> raw{};
+  std::vector<FastSlot> fast;
+  native::AttachDependentFastSlot(fast, raw, 1, FastSlot{});
+  REQUIRE(fast.size() == 1);
+  REQUIRE(raw[1].dependent_slot == 0);
+
+  // A caller that detaches but does not repopulate the raw slot (an early return,
+  // a texture index collision, or a cached upload) must leave it stale instead of
+  // epoch-live without a side entry, which would later read freed state.
+  REQUIRE(native::DetachDependentFastSlot(fast, raw, raw[1], 1));
+  CHECK(fast.empty());
+  CHECK(raw[1].epoch == 0);
+  CHECK(raw[1].dependent_slot == native::kNoDependentSlot);
+}
+
+TEST_CASE("Native dependent fast slots invalidate only their entries", "[gpu][native]") {
+  struct Resolve {
+    uint32_t guest_start;
+    uint32_t guest_length;
+  };
+  struct Entry {
+    uint32_t address;
+  };
+  struct RawSlot {
+    uint64_t epoch = 1;
+    native::RawFetchKind kind = native::RawFetchKind::kResolvedDependent;
+    uint16_t dependent_slot = native::kNoDependentSlot;
+    const Entry* cached_entry = nullptr;
+    const Resolve* resolved_entry = nullptr;
+    native::RawFetchSlotGuestRanges guest_ranges{};
+  };
+  struct FastSlot {
+    uint16_t raw_slot = 0;
+    uint8_t resolve_count = 0;
+    const Entry* cached_entry = nullptr;
+    std::array<const Resolve*, 6> resolves{};
+    native::RawFetchSlotGuestRanges guest_ranges{};
   };
   const Resolve face_a{0x300000, 0x10000};
   const Resolve face_b{0x310000, 0x10000};
   const Resolve unrelated{0x900000, 0x10000};
+  const Entry cube_a{0x300000};
+  std::array<RawSlot, 8> raw{};
+  std::vector<FastSlot> fast;
+  const auto find_fast = [&fast](uint16_t raw_slot) -> const FastSlot* {
+    for (const auto& slot : fast) {
+      if (slot.raw_slot == raw_slot) {
+        return &slot;
+      }
+    }
+    return nullptr;
+  };
+  const auto attach = [&](uint16_t raw_slot, const Entry* entry, const Resolve* resolve,
+                          native::RawFetchSlotGuestRanges ranges) {
+    FastSlot slot{};
+    slot.cached_entry = entry;
+    slot.resolve_count = entry ? 6 : 1;
+    for (uint8_t i = 0; i < slot.resolve_count; ++i) {
+      slot.resolves[i] = resolve;
+    }
+    slot.guest_ranges = ranges;
+    native::AttachDependentFastSlot(fast, raw, raw_slot, slot);
+  };
 
-  // A resolve being erased clears the slot that samples it directly and the
-  // cube or crop assembled from it; unrelated and stale slots stay warm.
-  std::array<Slot, 4> resolve_slots{
-      Slot{1, &face_a, {}, 0, {}},
-      Slot{1, nullptr, {&face_a, &face_b, &face_a, &face_b, &face_a, &face_b}, 6, {}},
-      Slot{1, nullptr, {&face_b}, 1, {}},
-      Slot{2, &face_a, {}, 0, {}}};
-  CHECK(native::InvalidateRawFetchSlotsForResolve(resolve_slots, 1, &face_a) == 2);
-  CHECK(resolve_slots[0].epoch == 0);
-  CHECK(resolve_slots[1].epoch == 0);
-  CHECK(resolve_slots[2].epoch == 1);
-  CHECK(resolve_slots[3].epoch == 2);
+  // A cube assembled from face_a, a crop from face_a, and an unrelated crop.
+  attach(1, &cube_a, &face_a, {0x300000, 0x20000, 0, 0});
+  attach(4, nullptr, &face_a, {0x300000, 0x10000, 0, 0});
+  attach(6, nullptr, &unrelated, {0x900000, 0x10000, 0, 0});
 
-  // A resolve republished in place clears dependent slots that reference it or
-  // whose published guest range overlaps, while cached slots without dependent
-  // resolves and unrelated ranges stay warm.
-  std::array<Slot, 5> update_slots{
-      Slot{1, nullptr, {&face_a, &face_b}, 2, {}},
-      Slot{1, nullptr, {&face_a}, 1, {0x310000, 0x100, 0, 0}},
-      Slot{1, nullptr, {}, 0, {0x310000, 0x100, 0, 0}},
-      Slot{1, nullptr, {&face_a}, 1, {0x900000, 0x100, 0, 0}},
-      Slot{2, nullptr, {&face_b}, 1, {}}};
-  CHECK(native::InvalidateRawFetchSlotsForResolveUpdate(update_slots, 1, &face_b, 0x310000,
-                                                        0x100) == 2);
-  CHECK(update_slots[0].epoch == 0);
-  CHECK(update_slots[1].epoch == 0);
-  CHECK(update_slots[2].epoch == 1);
-  CHECK(update_slots[3].epoch == 1);
-  CHECK(update_slots[4].epoch == 2);
+  // Updating face_b clears the cube by guest-range overlap, leaving both crops
+  // (the crop from face_a is only cleared when its guest range is republished).
+  CHECK(native::InvalidateDependentFastSlotsForResolveUpdate(fast, raw, &face_b, 0x310000,
+                                                              0x100) == 1);
+  CHECK(raw[1].epoch == 0);
+  CHECK(raw[1].dependent_slot == native::kNoDependentSlot);
+  CHECK(find_fast(4) != nullptr);
+  CHECK(find_fast(6) != nullptr);
+  CHECK(raw[4].dependent_slot != native::kNoDependentSlot);
+  CHECK(raw[6].dependent_slot != native::kNoDependentSlot);
+
+  // A republished guest range clears the crop covering it.
+  CHECK(native::InvalidateDependentFastSlotsForRange(fast, raw, 0x300800, 0x100) == 1);
+  CHECK(raw[4].epoch == 0);
+  CHECK(raw[4].dependent_slot == native::kNoDependentSlot);
+  CHECK(find_fast(4) == nullptr);
+  CHECK(find_fast(6) != nullptr);
+
+  // Erasing a resolve clears the dependents that reference it.
+  attach(2, nullptr, &face_a, {0x300000, 0x10000, 0, 0});
+  CHECK(native::InvalidateDependentFastSlotsForResolve(fast, raw, &face_a) == 1);
+  CHECK(raw[2].epoch == 0);
+  CHECK(raw[2].dependent_slot == native::kNoDependentSlot);
+  CHECK(find_fast(2) == nullptr);
+  CHECK(find_fast(6) != nullptr);
+
+  // Erasing (or re-uploading) a resolved cube or crop entry clears its slots.
+  attach(3, &cube_a, &face_a, {0x300000, 0x20000, 0, 0});
+  CHECK(native::InvalidateDependentFastSlotsForCachedEntry(fast, raw, &cube_a) == 1);
+  CHECK(raw[3].epoch == 0);
+  CHECK(raw[3].dependent_slot == native::kNoDependentSlot);
+  CHECK(find_fast(3) == nullptr);
+  CHECK(find_fast(6) != nullptr);
+  CHECK(fast.size() == 1);
 }
 
 TEST_CASE("Native resolve rectangles use multisample tile dimensions", "[gpu][native]") {

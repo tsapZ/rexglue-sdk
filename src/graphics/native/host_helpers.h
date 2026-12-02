@@ -663,6 +663,14 @@ constexpr bool RangesOverlap(uint32_t a_start, uint32_t a_length, uint32_t b_sta
 
 using PhysicalRange = std::pair<uint32_t, uint32_t>;  // start, length
 
+// What a raw-fetch fast-cache slot references. Only kResolvedDependent keeps its
+// resolve list and cached entry in the side table below, so the 1024-entry raw
+// cache stays at its pre-dependent size.
+enum class RawFetchKind : uint8_t { kCached, kResolved, kResolvedDependent, kFallback };
+
+// dependent_slot value for a raw-fetch slot that has no dependent side entry.
+constexpr uint16_t kNoDependentSlot = UINT16_MAX;
+
 // Guest memory a raw-fetch fast-cache slot is backed by: a decoded texture's
 // base and mip ranges, or a resolve's guest range in base with no mip range.
 struct RawFetchSlotGuestRanges {
@@ -702,15 +710,15 @@ constexpr bool RawFetchDependentTouchesResolve(const Resolve* const* resolves,
          RawFetchSlotOverlapsRange(guest_ranges, start, length);
 }
 
-// Clears the live (epoch-matching) slots backed by any of `erased`, so no slot
-// is left pointing into a cached cube or crop entry that is about to be erased.
-// Slots without a cached entry (resolved images and fallbacks) never match.
+// Clears the live (epoch-matching) cached slots backed by any of `erased`, so no
+// slot is left pointing into a decoded texture entry that is about to be erased.
+// Resolved images, dependent slots and fallbacks are handled elsewhere.
 template <typename SlotRange, typename EntryRange>
 constexpr size_t InvalidateRawFetchSlotsForEntries(SlotRange&& slots, uint64_t epoch,
                                                    EntryRange&& erased) {
   size_t cleared = 0;
   for (auto& slot : slots) {
-    if (slot.epoch != epoch) {
+    if (slot.epoch != epoch || slot.kind != RawFetchKind::kCached) {
       continue;
     }
     for (const auto* entry : erased) {
@@ -724,8 +732,8 @@ constexpr size_t InvalidateRawFetchSlotsForEntries(SlotRange&& slots, uint64_t e
   return cleared;
 }
 
-// Clears the live slots that sample `entry` directly or were assembled from it,
-// as when the resolve is about to be erased.
+// Clears the live slots that sample `entry` directly, as when the resolve is
+// about to be erased. Dependents are cleared through the side table below.
 template <typename SlotRange, typename Resolve>
 constexpr size_t InvalidateRawFetchSlotsForResolve(SlotRange&& slots, uint64_t epoch,
                                                    const Resolve* entry) {
@@ -734,12 +742,10 @@ constexpr size_t InvalidateRawFetchSlotsForResolve(SlotRange&& slots, uint64_t e
   }
   size_t cleared = 0;
   for (auto& slot : slots) {
-    if (slot.epoch != epoch) {
+    if (slot.epoch != epoch || slot.kind != RawFetchKind::kResolved) {
       continue;
     }
-    if (slot.resolved_entry == entry ||
-        RawFetchDependentReferencesResolve(slot.dependent_resolves.data(),
-                                           slot.dependent_resolve_count, entry)) {
+    if (slot.resolved_entry == entry) {
       slot.epoch = 0;
       ++cleared;
     }
@@ -747,31 +753,11 @@ constexpr size_t InvalidateRawFetchSlotsForResolve(SlotRange&& slots, uint64_t e
   return cleared;
 }
 
-// Clears the live dependent slots that copied `entry` or its guest range, so a
-// resolve re-published in place re-uploads the cube or crop it backs.
-template <typename SlotRange, typename Resolve>
-constexpr size_t InvalidateRawFetchSlotsForResolveUpdate(SlotRange&& slots, uint64_t epoch,
-                                                         const Resolve* entry, uint32_t start,
-                                                         uint32_t length) {
-  size_t cleared = 0;
-  for (auto& slot : slots) {
-    if (slot.epoch != epoch || !slot.dependent_resolve_count) {
-      continue;
-    }
-    if (RawFetchDependentTouchesResolve(slot.dependent_resolves.data(),
-                                        slot.dependent_resolve_count, entry, slot.guest_ranges,
-                                        start, length)) {
-      slot.epoch = 0;
-      ++cleared;
-    }
-  }
-  return cleared;
-}
-
-// Clears the epoch of every slot whose backing guest memory overlaps
-// [start, start + length), so only the slots a texture or resolve change affects
-// fall through to the slow path. Slots with no guest backing (fallbacks) never
-// overlap and are left warm.
+// Clears the epoch of every non-dependent slot whose backing guest memory
+// overlaps [start, start + length), so only the slots a texture or resolve
+// change affects fall through to the slow path. Slots with no guest backing
+// (fallbacks) never overlap and are left warm. Dependent slots are tracked in
+// the side table, so they are skipped here and cleared by range separately.
 template <typename SlotRange>
 constexpr size_t InvalidateRawFetchSlots(SlotRange&& slots, uint32_t start, uint32_t length) {
   if (!length) {
@@ -779,12 +765,189 @@ constexpr size_t InvalidateRawFetchSlots(SlotRange&& slots, uint32_t start, uint
   }
   size_t cleared = 0;
   for (auto& slot : slots) {
+    if (slot.kind == RawFetchKind::kResolvedDependent) {
+      continue;
+    }
     if (RawFetchSlotOverlapsRange(slot.guest_ranges, start, length)) {
       slot.epoch = 0;
       ++cleared;
     }
   }
   return cleared;
+}
+
+// The raw-fetch slots of kind kResolvedDependent keep their resolve list and
+// cached entry in a compact side vector. Only live dependents are in it (zero to
+// a few), so a resolve update, resolve erase or texture upload walks the side
+// vector instead of all kRawFetchCacheSize raw slots. Each side entry stores its
+// raw slot, and each raw slot stores its side index (dependent_slot), so detach
+// is O(1).
+template <typename FastSlotRange, typename RawSlotRange>
+inline void EraseDependentFastSlot(FastSlotRange& fast_slots, RawSlotRange& raw_slots,
+                                   size_t index) {
+  const size_t last = fast_slots.size() - 1;
+  if (index != last) {
+    fast_slots[index] = std::move(fast_slots[last]);
+    raw_slots[fast_slots[index].raw_slot].dependent_slot = uint16_t(index);
+  }
+  fast_slots.pop_back();
+}
+
+// Detaches and invalidates the side entry at `index`: the raw slot becomes stale
+// before the last side entry is swapped into its place.
+template <typename FastSlotRange, typename RawSlotRange>
+inline void InvalidateDependentFastSlotAt(FastSlotRange& fast_slots, RawSlotRange& raw_slots,
+                                          size_t index) {
+  const size_t raw_slot = fast_slots[index].raw_slot;
+  raw_slots[raw_slot].epoch = 0;
+  raw_slots[raw_slot].dependent_slot = kNoDependentSlot;
+  EraseDependentFastSlot(fast_slots, raw_slots, index);
+}
+
+// Adds a side entry for raw slot `raw_slot`. The caller detaches the slot's
+// previous side entry first (ReadTextures does before every overwrite).
+template <typename FastSlotRange, typename RawSlotRange, typename FastSlot>
+inline void AttachDependentFastSlot(FastSlotRange& fast_slots, RawSlotRange& raw_slots,
+                                    size_t raw_slot, FastSlot fast) {
+  fast.raw_slot = uint16_t(raw_slot);
+  raw_slots[raw_slot].dependent_slot = uint16_t(fast_slots.size());
+  fast_slots.push_back(std::move(fast));
+}
+
+// Detaches a live dependent raw slot before it is overwritten, restoring the raw
+// cache's size and keeping the side indices consistent. The raw slot's epoch is
+// cleared too, so a caller that does not repopulate it (early return, texture
+// index collision, cached upload) cannot leave it epoch-live without a side entry.
+template <typename FastSlotRange, typename RawSlotRange, typename RawEntry>
+inline bool DetachDependentFastSlot(FastSlotRange& fast_slots, RawSlotRange& raw_slots,
+                                    RawEntry& raw, uint64_t epoch) {
+  if (raw.epoch != epoch || raw.kind != RawFetchKind::kResolvedDependent) {
+    return false;
+  }
+  const uint16_t index = raw.dependent_slot;
+  if (index == kNoDependentSlot || size_t(index) >= fast_slots.size()) {
+    raw.dependent_slot = kNoDependentSlot;
+    raw.epoch = 0;
+    return false;
+  }
+  EraseDependentFastSlot(fast_slots, raw_slots, index);
+  raw.epoch = 0;
+  raw.dependent_slot = kNoDependentSlot;
+  return true;
+}
+
+// Drops every side entry, as when the cache epoch advances. Resetting the raw
+// slots' indices keeps a stale index from being mistaken for a live one.
+template <typename FastSlotRange, typename RawSlotRange>
+inline void ClearDependentFastSlots(FastSlotRange& fast_slots, RawSlotRange& raw_slots) {
+  for (const auto& fast : fast_slots) {
+    raw_slots[fast.raw_slot].dependent_slot = kNoDependentSlot;
+  }
+  fast_slots.clear();
+}
+
+// Clears the side entries and their raw slots that were assembled from `entry`
+// (a resolved cube or crop cached entry that is about to be erased).
+template <typename FastSlotRange, typename RawSlotRange, typename Entry>
+inline size_t InvalidateDependentFastSlotsForCachedEntry(FastSlotRange& fast_slots,
+                                                         RawSlotRange& raw_slots,
+                                                         const Entry* entry) {
+  if (!entry) {
+    return 0;
+  }
+  size_t cleared = 0;
+  for (size_t i = 0; i < fast_slots.size();) {
+    if (fast_slots[i].cached_entry == entry) {
+      InvalidateDependentFastSlotAt(fast_slots, raw_slots, i);
+      ++cleared;
+    } else {
+      ++i;
+    }
+  }
+  return cleared;
+}
+
+// Clears the side entries that reference `entry`, as when the resolve is erased.
+template <typename FastSlotRange, typename RawSlotRange, typename Resolve>
+inline size_t InvalidateDependentFastSlotsForResolve(FastSlotRange& fast_slots,
+                                                     RawSlotRange& raw_slots,
+                                                     const Resolve* entry) {
+  if (!entry) {
+    return 0;
+  }
+  size_t cleared = 0;
+  for (size_t i = 0; i < fast_slots.size();) {
+    if (RawFetchDependentReferencesResolve(fast_slots[i].resolves.data(),
+                                           fast_slots[i].resolve_count, entry)) {
+      InvalidateDependentFastSlotAt(fast_slots, raw_slots, i);
+      ++cleared;
+    } else {
+      ++i;
+    }
+  }
+  return cleared;
+}
+
+// Clears the side entries that copied `entry` or whose guest range overlaps it,
+// so a resolve re-published in place re-uploads the cube or crop it backs.
+template <typename FastSlotRange, typename RawSlotRange, typename Resolve>
+inline size_t InvalidateDependentFastSlotsForResolveUpdate(FastSlotRange& fast_slots,
+                                                           RawSlotRange& raw_slots,
+                                                           const Resolve* entry, uint32_t start,
+                                                           uint32_t length) {
+  size_t cleared = 0;
+  for (size_t i = 0; i < fast_slots.size();) {
+    if (RawFetchDependentTouchesResolve(fast_slots[i].resolves.data(),
+                                        fast_slots[i].resolve_count, entry,
+                                        fast_slots[i].guest_ranges, start, length)) {
+      InvalidateDependentFastSlotAt(fast_slots, raw_slots, i);
+      ++cleared;
+    } else {
+      ++i;
+    }
+  }
+  return cleared;
+}
+
+// Clears the side entries whose backing guest range overlaps [start, start +
+// length), during a resolve-range invalidation.
+template <typename FastSlotRange, typename RawSlotRange>
+inline size_t InvalidateDependentFastSlotsForRange(FastSlotRange& fast_slots,
+                                                   RawSlotRange& raw_slots, uint32_t start,
+                                                   uint32_t length) {
+  if (!length) {
+    return 0;
+  }
+  size_t cleared = 0;
+  for (size_t i = 0; i < fast_slots.size();) {
+    if (RawFetchSlotOverlapsRange(fast_slots[i].guest_ranges, start, length)) {
+      InvalidateDependentFastSlotAt(fast_slots, raw_slots, i);
+      ++cleared;
+    } else {
+      ++i;
+    }
+  }
+  return cleared;
+}
+
+// Whether IssueSwap should start a background pipeline cache save. It waits for a
+// quiet frame (no creation jobs still reporting), backs off 120 frames after a
+// skipped or failed attempt, and saves either after a 120-frame quiet spell or
+// early once 128 pipelines are pending and creation has been idle for 15 frames.
+// last_attempt_frame is empty until the first attempt, which must not be backed off.
+constexpr bool ShouldAttemptBackgroundPipelineSave(bool has_unreported_pipelines,
+                                                   size_t created_pipelines,
+                                                   size_t saved_pipelines, uint64_t frame_count,
+                                                   std::optional<uint64_t> last_attempt_frame,
+                                                   uint64_t last_created_frame) {
+  if (has_unreported_pipelines || created_pipelines <= saved_pipelines) {
+    return false;
+  }
+  if (last_attempt_frame.has_value() && frame_count < *last_attempt_frame + 120) {
+    return false;
+  }
+  return frame_count >= last_created_frame + 120 ||
+         (created_pipelines - saved_pipelines >= 128 && frame_count >= last_created_frame + 15);
 }
 
 // Input ranges are bounded to physical memory by the invalidation callback.

@@ -170,6 +170,17 @@ class NativeTextureCache {
     uint32_t guest_start = 0;
     uint32_t guest_length = 0;
   };
+  // The side entry of a kResolvedDependent raw-fetch slot. Only live dependents
+  // are in dependent_fast_slots_, so resolve updates walk a handful of entries
+  // instead of all 1024 raw slots.
+  struct DependentFastSlot {
+    uint16_t raw_slot = 0;
+    uint8_t resolve_count = 0;
+    CachedTextureEntry* cached_entry = nullptr;
+    std::array<CachedResolve*, kTextureCubeArrayLayers> resolves{};
+    RawFetchSlotGuestRanges guest_ranges{};
+  };
+  void InvalidateDependentFastSlotsForEntry(const CachedTextureEntry* entry);
 
   // signed_variant: the texels for signed components, for formats whose
   // unpacking depends on the sign.
@@ -209,7 +220,8 @@ class NativeTextureCache {
   std::shared_ptr<CachedTexture> GetOrCreateCachedTexture(EntryMap& cache, size_t max_entries,
                                                           const Key& key,
                                                           const VkImageCreateInfo& image_info,
-                                                          OnCreated&& on_created, bool& failed);
+                                                          OnCreated&& on_created, bool& failed,
+                                                          CachedTextureEntry** entry_out = nullptr);
 
   static constexpr uint32_t kBucketShift = 18;  // 256 KiB = 64 pages = 1 bitmap word
   static constexpr size_t kBucketCount = kPhysicalMemorySize >> kBucketShift;
@@ -284,7 +296,6 @@ class NativeTextureCache {
     uint64_t* last_use = nullptr;
   };
   static constexpr size_t kRawFetchCacheSize = 1024;
-  enum class RawFetchKind : uint8_t { kCached, kResolved, kResolvedDependent, kFallback };
   struct RawFetchCacheEntry {
     uint64_t epoch = 0;
     std::array<uint32_t, 6> dwords{};
@@ -307,18 +318,21 @@ class NativeTextureCache {
     VkComponentMapping swizzle{};
     CachedTextureEntry* cached_entry = nullptr;
     CachedResolve* resolved_entry = nullptr;
-    // The resolves a kResolvedDependent entry was assembled from: six cube faces or one crop.
-    std::array<CachedResolve*, kTextureCubeArrayLayers> dependent_resolves{};
-    uint8_t dependent_resolve_count = 0;
     VkImageView cached_view = VK_NULL_HANDLE;
     VkImageView fallback_view = VK_NULL_HANDLE;
     bool resolution_scaled = false;
+    // Index into dependent_fast_slots_ for a kResolvedDependent slot; fits in the
+    // struct's existing trailing padding, so the raw cache keeps its old size.
+    uint16_t dependent_slot = kNoDependentSlot;
   };
   uint64_t cache_epoch_ = 1;
   uint64_t sampler_epoch_ = 1;
   std::array<SamplerFastSlot, kSamplerFastCacheSize> sampler_fast_cache_{};
   std::array<RawSamplerCacheEntry, kRawSamplerCacheSize> raw_sampler_cache_{};
   std::array<RawFetchCacheEntry, kRawFetchCacheSize> raw_fetch_cache_{};
+  // Side entries for the raw-fetch slots of kind kResolvedDependent (resolved
+  // cubes and crops), kept out of the raw cache so it stays compact.
+  std::vector<DependentFastSlot> dependent_fast_slots_;
   KeepAliveTextureFn keep_alive_texture_;
   KeepAliveImageFn keep_alive_image_;
   const DrawBindingsViewPurger* view_purger_ = nullptr;

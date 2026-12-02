@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -79,10 +80,11 @@ TEST_CASE("Native physical range overlap is inclusive of shared bytes only", "[g
 TEST_CASE("Native raw fetch invalidation keeps unrelated slots warm", "[gpu][native]") {
   struct Slot {
     uint64_t epoch = 1;
+    native::RawFetchKind kind = native::RawFetchKind::kCached;
     native::RawFetchSlotGuestRanges guest_ranges;
   };
   constexpr uint64_t kLive = 1;
-  std::array<Slot, 10> slots{};
+  std::array<Slot, 11> slots{};
   // A cached texture: base range plus a separate mip range.
   slots[0].guest_ranges = {0x1000, 0x2000, 0x8000, 0x1000};
   // A resolved 2D image at the same guest address as the cached texture.
@@ -95,6 +97,10 @@ TEST_CASE("Native raw fetch invalidation keeps unrelated slots warm", "[gpu][nat
   for (size_t face = 0; face < 6; ++face) {
     slots[4 + face].guest_ranges = {uint32_t(0x300000 + face * 0x10000), 0x4000, 0, 0};
   }
+  // A dependent slot at the first face's address: it is tracked by the side table,
+  // so the raw scan must leave it for InvalidateDependentFastSlotsForRange.
+  slots[10].kind = native::RawFetchKind::kResolvedDependent;
+  slots[10].guest_ranges = {0x300000, 0x4000, 0, 0};
 
   // The resolve overlaps the cached and resolved slots at its address, nothing else.
   CHECK(native::InvalidateRawFetchSlots(std::span(slots), 0x1800, 0x100) == 2);
@@ -108,18 +114,44 @@ TEST_CASE("Native raw fetch invalidation keeps unrelated slots warm", "[gpu][nat
   CHECK(slots[0].epoch == 0);
   CHECK(slots[2].epoch == kLive);
 
-  // Invalidating one cube face leaves the other five warm.
-  CHECK(native::InvalidateRawFetchSlots(std::span(slots).subspan(4, 6), 0x300000, 0x100) == 1);
+  // Invalidating one cube face clears its cached slot and leaves the other five
+  // warm; the overlapping dependent slot is skipped for the side-table walk.
+  CHECK(native::InvalidateRawFetchSlots(std::span(slots).subspan(4, 7), 0x300000, 0x100) == 1);
   CHECK(slots[4].epoch == 0);
   for (size_t face = 1; face < 6; ++face) {
     CHECK(slots[4 + face].epoch == kLive);
   }
+  CHECK(slots[10].epoch == kLive);
 
   // An empty invalidation clears nothing, and a fallback slot never overlaps.
   CHECK(native::InvalidateRawFetchSlots(std::span(slots), 0x1800, 0) == 0);
   CHECK(slots[2].epoch == kLive);
   CHECK(slots[3].epoch == kLive);
   CHECK_FALSE(native::RawFetchSlotOverlapsRange(slots[3].guest_ranges, 0x1000, 0x100));
+}
+
+TEST_CASE("Native pipeline cache saves back off on busy frames", "[gpu][native]") {
+  // No save while creation jobs are still reporting, nothing is new, or the count went down.
+  CHECK_FALSE(native::ShouldAttemptBackgroundPipelineSave(true, 500, 0, 1000, std::nullopt, 0));
+  CHECK_FALSE(native::ShouldAttemptBackgroundPipelineSave(false, 0, 0, 1000, std::nullopt, 0));
+  CHECK_FALSE(native::ShouldAttemptBackgroundPipelineSave(false, 10, 10, 1000, std::nullopt, 0));
+
+  // The first attempt is not backed off: with no previous attempt, 128 pipelines
+  // pending after 15 idle frames save early, even before frame 120.
+  CHECK(native::ShouldAttemptBackgroundPipelineSave(false, 128, 0, 20, std::nullopt, 5));
+
+  // A skipped or failed attempt backs off for 120 frames, even during a burst.
+  CHECK_FALSE(native::ShouldAttemptBackgroundPipelineSave(false, 500, 0, 119, 0, 0));
+  CHECK(native::ShouldAttemptBackgroundPipelineSave(false, 500, 0, 120, 0, 0));
+
+  // After the last creation, 15 idle frames with 128 pipelines pending save early.
+  CHECK_FALSE(native::ShouldAttemptBackgroundPipelineSave(false, 127, 0, 200, std::nullopt, 190));
+  CHECK_FALSE(native::ShouldAttemptBackgroundPipelineSave(false, 128, 0, 200, std::nullopt, 186));
+  CHECK(native::ShouldAttemptBackgroundPipelineSave(false, 128, 0, 200, std::nullopt, 185));
+
+  // A recent attempt still wins over both paths.
+  CHECK_FALSE(native::ShouldAttemptBackgroundPipelineSave(false, 128, 0, 200, 100, 100));
+  CHECK(native::ShouldAttemptBackgroundPipelineSave(false, 128, 0, 220, 100, 100));
 }
 
 TEST_CASE("Native shared vertex page range tracking and invalidation", "[gpu][native]") {

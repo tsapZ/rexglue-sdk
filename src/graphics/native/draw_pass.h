@@ -521,6 +521,10 @@ class DrawPass {
   bool has_texture_record_ops() const {
     return has_texture_image_ops_ || has_texture_upload_ops_;
   }
+  // Memexport and EDRAM depth-clear draws must wait for their pipeline without a deadline: the
+  // draw cannot be deferred without dropping its state side effects, so its wait is not charged
+  // to the per-frame pipeline_wait_budget_ms.
+  bool HasUnboundedPipelineWait() const { return memexport_ || edram_depth_clear_color_; }
 
  private:
   void Release();
