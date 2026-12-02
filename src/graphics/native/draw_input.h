@@ -663,13 +663,14 @@ struct ResolvedCubeKey {
   uint32_t width = 0;
   uint32_t height = 0;
   VkFormat format = VK_FORMAT_UNDEFINED;
+  uint32_t face_stride = 0;
   auto operator<=>(const ResolvedCubeKey&) const = default;
 };
 
 struct ResolvedCubeKeyHash {
   size_t operator()(const ResolvedCubeKey& key) const noexcept {
-    const std::array<uint32_t, 4> fields{key.address, key.width, key.height,
-                                         uint32_t(key.format)};
+    const std::array<uint32_t, 5> fields{key.address, key.width, key.height,
+                                         uint32_t(key.format), key.face_stride};
     return size_t(XXH3_64bits(fields.data(), sizeof(fields)));
   }
 };

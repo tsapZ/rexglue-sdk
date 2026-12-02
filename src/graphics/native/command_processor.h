@@ -381,8 +381,10 @@ class NativeCommandProcessor : public CommandProcessor {
     uint64_t pipeline_us = 0;
     uint64_t pipeline_max_us = 0;
     uint64_t pipeline_job_us = 0;
-    // Draws dropped because their pipeline could not be created.
+    // Draws dropped because their pipeline could not be created, and draws deferred because it
+    // was still being created at the wait deadline.
     uint64_t draws_dropped = 0;
+    uint64_t draws_deferred = 0;
 
     void Add(const FrameStats& other);
   };

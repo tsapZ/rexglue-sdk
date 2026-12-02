@@ -1471,20 +1471,21 @@ VkPipeline DrawPass::ResolvePipeline(std::optional<uint64_t> max_wait_us) {
   return pipeline_;
 }
 
-bool DrawPass::Record(VkCommandBuffer commands, VkExtent2D extent, DrawRenderState& state,
-                      std::optional<uint64_t> max_wait_us) {
+DrawPass::RecordResult DrawPass::Record(VkCommandBuffer commands, VkExtent2D extent,
+                                        DrawRenderState& state,
+                                        std::optional<uint64_t> max_wait_us) {
   // Nothing of the draw lands on the target. Skipped without waiting for the pipeline, as when
   // Initialize returned before making it.
   const bool culled = !viewport_.xy_extent[0] || !viewport_.xy_extent[1] ||
                       scissor_.offset[0] >= extent.width || scissor_.offset[1] >= extent.height;
   if (!pending_pipeline_) {
-    return false;
+    return RecordResult::kDropped;
   }
   if (culled && !rasterizer_discard_ && !memexport_) {
-    return true;
+    return RecordResult::kRecorded;
   }
   if (!ResolvePipeline(max_wait_us)) {
-    return false;
+    return pending_pipeline_->Failed() ? RecordResult::kDropped : RecordResult::kDeferred;
   }
   const auto& vk = device_->functions();
   VkViewport viewport{float(viewport_.xy_offset[0]),
@@ -1571,7 +1572,7 @@ bool DrawPass::Record(VkCommandBuffer commands, VkExtent2D extent, DrawRenderSta
   } else {
     vk.vkCmdDraw(commands, index_count_, 1, 0, 0);
   }
-  return true;
+  return RecordResult::kRecorded;
 }
 
 }  // namespace rex::graphics::native

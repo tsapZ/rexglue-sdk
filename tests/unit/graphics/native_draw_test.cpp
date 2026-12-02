@@ -320,7 +320,7 @@ TEST_CASE("Native resolved cube faces map to per-face resolve addresses", "[gpu]
 
 TEST_CASE("Native resolved cube cache keys and face versions control re-uploads",
           "[gpu][native]") {
-  native::ResolvedCubeKey key{0x1C2B8000u, 32, 32, VK_FORMAT_R8G8B8A8_UNORM};
+  native::ResolvedCubeKey key{0x1C2B8000u, 32, 32, VK_FORMAT_R8G8B8A8_UNORM, 0x1000u};
   native::ResolvedCubeKey same = key;
   CHECK(same == key);
   CHECK_FALSE(same < key);
@@ -344,6 +344,11 @@ TEST_CASE("Native resolved cube cache keys and face versions control re-uploads"
   CHECK_FALSE(diff_fmt == key);
   CHECK(hasher(diff_fmt) != hasher(key));
 
+  native::ResolvedCubeKey diff_stride = key;
+  diff_stride.face_stride = 0x2000u;
+  CHECK_FALSE(diff_stride == key);
+  CHECK(hasher(diff_stride) != hasher(key));
+
   const std::array<uint64_t, 6> v1{1, 2, 3, 4, 5, 6};
   // First draw before any upload must copy the six faces.
   CHECK(native::ShouldUploadResolvedCube(false, {}, v1));
@@ -355,15 +360,25 @@ TEST_CASE("Native resolved cube cache keys and face versions control re-uploads"
   CHECK(native::ShouldUploadResolvedCube(true, v1, v2));
 }
 
-TEST_CASE("Native resolved cube fast slot populates only after the copy uploads",
-          "[gpu][native]") {
-  // The draw that re-resolved a face queues the cube copy and must take the
-  // slow path; once IssueDraw marks the cache uploaded, later draws hit it.
-  CHECK_FALSE(native::CanUseResolvedDependentFastSlot(true, false, true));
-  CHECK(native::CanUseResolvedDependentFastSlot(false, true, true));
-  // A cached image that never uploaded or has no view is never used directly.
-  CHECK_FALSE(native::CanUseResolvedDependentFastSlot(false, false, true));
-  CHECK_FALSE(native::CanUseResolvedDependentFastSlot(false, true, false));
+TEST_CASE("Native raw fetch slots invalidate by their cached entry", "[gpu][native]") {
+  struct Entry {
+    uint32_t address;
+  };
+  struct Slot {
+    uint64_t epoch;
+    const Entry* cached_entry;
+  };
+  const Entry cube{0x300000};
+  const Entry other{0x400000};
+  std::array<Slot, 5> slots{{{1, &cube}, {1, nullptr}, {1, &other}, {1, &cube}, {2, &cube}}};
+  const std::array<const Entry*, 1> erased{&cube};
+  CHECK(native::InvalidateRawFetchSlotsForEntries(slots, 1, erased) == 2);
+  CHECK(slots[0].epoch == 0);
+  CHECK(slots[1].epoch == 1);
+  CHECK(slots[2].epoch == 1);
+  CHECK(slots[3].epoch == 0);
+  // A slot already stale for another epoch is left alone.
+  CHECK(slots[4].epoch == 2);
 }
 
 TEST_CASE("Native resolve updates invalidate dependent fast slots", "[gpu][native]") {
@@ -393,32 +408,51 @@ TEST_CASE("Native resolve updates invalidate dependent fast slots", "[gpu][nativ
                                                       0x100));
 }
 
-TEST_CASE("Native dependent fast slots clear before their cached entry is erased",
-          "[gpu][native]") {
-  struct Entry {
-    uint32_t address;
+TEST_CASE("Native raw fetch slots invalidate by resolve state", "[gpu][native]") {
+  struct Resolve {
+    uint32_t guest_start;
+    uint32_t guest_length;
   };
   struct Slot {
     uint64_t epoch;
-    const Entry* cached_entry;
+    const Resolve* resolved_entry;
+    std::array<const Resolve*, 6> dependent_resolves;
+    uint8_t dependent_resolve_count;
+    native::RawFetchSlotGuestRanges guest_ranges;
   };
-  const Entry cube{0x300000};
-  const Entry other{0x400000};
-  std::array<Slot, 3> slots{{{1, &cube}, {1, nullptr}, {1, &other}}};
-  const std::array<const Entry*, 1> erased{&cube};
-  CHECK(native::RawFetchSlotBackedByEntry(slots[0], erased));
-  CHECK_FALSE(native::RawFetchSlotBackedByEntry(slots[1], erased));
-  CHECK_FALSE(native::RawFetchSlotBackedByEntry(slots[2], erased));
-  // The cache clears the slots before the map entry goes, so no slot is left
-  // pointing into freed storage.
-  for (auto& slot : slots) {
-    if (native::RawFetchSlotBackedByEntry(slot, erased)) {
-      slot.epoch = 0;
-    }
-  }
-  CHECK(slots[0].epoch == 0);
-  CHECK(slots[1].epoch == 1);
-  CHECK(slots[2].epoch == 1);
+  const Resolve face_a{0x300000, 0x10000};
+  const Resolve face_b{0x310000, 0x10000};
+  const Resolve unrelated{0x900000, 0x10000};
+
+  // A resolve being erased clears the slot that samples it directly and the
+  // cube or crop assembled from it; unrelated and stale slots stay warm.
+  std::array<Slot, 4> resolve_slots{
+      Slot{1, &face_a, {}, 0, {}},
+      Slot{1, nullptr, {&face_a, &face_b, &face_a, &face_b, &face_a, &face_b}, 6, {}},
+      Slot{1, nullptr, {&face_b}, 1, {}},
+      Slot{2, &face_a, {}, 0, {}}};
+  CHECK(native::InvalidateRawFetchSlotsForResolve(resolve_slots, 1, &face_a) == 2);
+  CHECK(resolve_slots[0].epoch == 0);
+  CHECK(resolve_slots[1].epoch == 0);
+  CHECK(resolve_slots[2].epoch == 1);
+  CHECK(resolve_slots[3].epoch == 2);
+
+  // A resolve republished in place clears dependent slots that reference it or
+  // whose published guest range overlaps, while cached slots without dependent
+  // resolves and unrelated ranges stay warm.
+  std::array<Slot, 5> update_slots{
+      Slot{1, nullptr, {&face_a, &face_b}, 2, {}},
+      Slot{1, nullptr, {&face_a}, 1, {0x310000, 0x100, 0, 0}},
+      Slot{1, nullptr, {}, 0, {0x310000, 0x100, 0, 0}},
+      Slot{1, nullptr, {&face_a}, 1, {0x900000, 0x100, 0, 0}},
+      Slot{2, nullptr, {&face_b}, 1, {}}};
+  CHECK(native::InvalidateRawFetchSlotsForResolveUpdate(update_slots, 1, &face_b, 0x310000,
+                                                        0x100) == 2);
+  CHECK(update_slots[0].epoch == 0);
+  CHECK(update_slots[1].epoch == 0);
+  CHECK(update_slots[2].epoch == 1);
+  CHECK(update_slots[3].epoch == 1);
+  CHECK(update_slots[4].epoch == 2);
 }
 
 TEST_CASE("Native resolve rectangles use multisample tile dimensions", "[gpu][native]") {

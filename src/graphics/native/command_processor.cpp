@@ -487,6 +487,7 @@ void NativeCommandProcessor::FrameStats::Add(const FrameStats& other) {
   pipeline_max_us = std::max(pipeline_max_us, other.pipeline_max_us);
   pipeline_job_us += other.pipeline_job_us;
   draws_dropped += other.draws_dropped;
+  draws_deferred += other.draws_deferred;
 }
 
 void NativeCommandProcessor::RefreshDebugStatsEnabled() {
@@ -508,7 +509,7 @@ void NativeCommandProcessor::LogFrameStats(const FrameStats& stats, uint64_t fra
       "fence_blocks={} fence_wait_ms={} record_ms={} resolve_captures={} "
       "draw_ms={} swap_ms={} watch_faults={} watch_fault_pages={} watch_arms={} "
       "watch_arm_pages={} pipelines_new={} pipeline_ms={} pipeline_max_ms={} "
-      "pipeline_jobs_ms={} draws_dropped={}",
+      "pipeline_jobs_ms={} draws_dropped={} draws_deferred={}",
       frame, stats.render_passes, stats.recorded_draws, stats.inline_resolves,
       stats.separate_resolves, stats.compute_color_resolves, stats.depth_resolves,
       stats.dont_care_color, stats.dont_care_depth, stats.load_clear_folded, stats.hoist_blocked,
@@ -516,7 +517,8 @@ void NativeCommandProcessor::LogFrameStats(const FrameStats& stats, uint64_t fra
       stats.record_us / 1000, stats.resolve_captures,
       stats.draw_us / 1000, stats.swap_us / 1000, stats.watch_faults, stats.watch_fault_pages,
       stats.watch_arms, stats.watch_arm_pages, stats.pipelines_created, stats.pipeline_us / 1000,
-      stats.pipeline_max_us / 1000, stats.pipeline_job_us / 1000, stats.draws_dropped);
+      stats.pipeline_max_us / 1000, stats.pipeline_job_us / 1000, stats.draws_dropped,
+      stats.draws_deferred);
 }
 
 void NativeCommandProcessor::DestroyCachedPipelines() {
@@ -2620,14 +2622,11 @@ size_t NativeCommandProcessor::AddPendingPass(const DrawInput& input,
                                               const PreuploadedConstants* preuploaded_constants) {
   auto& pass = pending_passes_.emplace_back(*vulkan_device_, vma_allocator_);
   const uint32_t shared_count = uint32_t(1) << translator_->GetSharedMemoryStorageBufferCountLog2();
-  // Without async shader compilation the draw creates its pipeline on this thread, before Record.
-  PipelineCreationQueue* const pipeline_creation =
-      REXCVAR_GET(async_shader_compilation) ? pipeline_creation_.get() : nullptr;
   if (!pass.Initialize(input, index_binding, inline_indices, vertex, pixel, shared_count,
                        pipeline_cache_, pipelines_, draw_bindings_, *draw_uploads_, clock_.next,
                        clock_.retired, guest_frame_count() + 1,
                        DrawBindings::kPendingTextureSetSlot, shared_vertex_buffer,
-                       pipeline_creation, &pipeline_cache_mutex_, preuploaded_constants,
+                       pipeline_creation_.get(), &pipeline_cache_mutex_, preuploaded_constants,
                        depth_resolve_.get(), &pending_texture_ops_)) {
     pending_passes_.pop_back();
     return SIZE_MAX;
@@ -4317,7 +4316,8 @@ bool NativeCommandProcessor::RecordDraws(std::span<const FrameCommand> commands,
     if (wait_budget) {
       max_wait_us = pipeline_wait_used_us_ < budget_us ? budget_us - pipeline_wait_used_us_ : 0;
     }
-    const bool recorded = pass.Record(command_buffer_, attachment_extent, state, max_wait_us);
+    const DrawPass::RecordResult result =
+        pass.Record(command_buffer_, attachment_extent, state, max_wait_us);
     // Record waits for the pipeline if a creation thread is still making it; that block is what
     // pipeline_ms measures, whether or not the draw could be recorded.
     const uint64_t wait_us = pass.TakePipelineWaitNs() / 1000;
@@ -4326,9 +4326,14 @@ bool NativeCommandProcessor::RecordDraws(std::span<const FrameCommand> commands,
     if (wait_budget) {
       pipeline_wait_used_us_ += wait_us;
     }
-    if (!recorded) {
-      // Its pipeline could not be created (or was still being created at the deadline), so the
-      // draw is dropped as when the pipeline failed while the draw was queued.
+    if (result == DrawPass::RecordResult::kDeferred) {
+      // Its pipeline was still being created at the deadline; it may be recorded by a later pass.
+      ++stats_.draws_deferred;
+      continue;
+    }
+    if (result == DrawPass::RecordResult::kDropped) {
+      // Its pipeline could not be created, so the draw is dropped as when the pipeline failed
+      // while the draw was queued.
       ++stats_.draws_dropped;
       continue;
     }

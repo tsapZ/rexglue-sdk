@@ -498,11 +498,11 @@ class DrawPass {
                   DepthResolve* depth_resolve = nullptr,
                   std::vector<DrawTextureOp>* texture_ops = nullptr);
   // Records only the binds and dynamic state that differ from `state`. Waits for the pipeline if
-  // a creation thread is still making it. False if the pipeline could not be created (or was
-  // still being created after `max_wait_us`, which bounds the wait), in which case the draw is
-  // dropped without adding a command for it.
-  bool Record(VkCommandBuffer commands, VkExtent2D extent, DrawRenderState& state,
-              std::optional<uint64_t> max_wait_us = std::nullopt);
+  // a creation thread is still making it. kDropped if it could not be created, kDeferred if it is
+  // still being created at the `max_wait_us` deadline; no command is added for either.
+  enum class RecordResult : uint8_t { kRecorded, kDeferred, kDropped };
+  RecordResult Record(VkCommandBuffer commands, VkExtent2D extent, DrawRenderState& state,
+                      std::optional<uint64_t> max_wait_us = std::nullopt);
   // The time this pass blocked on its pipeline since the previous call; the command processor
   // adds it to the pipeline statistics.
   uint64_t TakePipelineWaitNs() { return std::exchange(pipeline_wait_ns_, 0); }

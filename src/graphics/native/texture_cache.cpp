@@ -225,13 +225,7 @@ void NativeTextureCache::InvalidateRawFetchEntries(
   if (erased.empty()) {
     return;
   }
-  for (auto& slot : raw_fetch_cache_) {
-    if (slot.epoch == cache_epoch_ && (slot.kind == RawFetchKind::kCached ||
-                                       slot.kind == RawFetchKind::kResolvedDependent) &&
-        RawFetchSlotBackedByEntry(slot, erased)) {
-      slot.epoch = 0;
-    }
-  }
+  InvalidateRawFetchSlotsForEntries(raw_fetch_cache_, cache_epoch_, erased);
 }
 
 bool NativeTextureCache::ReadTextures(const SpirvShader& shader, bool vertex, DrawInput& input,
@@ -454,10 +448,9 @@ bool NativeTextureCache::ReadTextures(const SpirvShader& shader, bool vertex, Dr
         fast.cached_view = populated.cached_view;
         fast.fallback_view = VK_NULL_HANDLE;
         fast.resolution_scaled = populated.resolution_scaled;
-      } else if (dependent.cached_entry != nullptr &&
-                 CanUseResolvedDependentFastSlot(populated.upload_cached,
-                                                 dependent.cached_entry->texture->uploaded,
-                                                 populated.cached_view != VK_NULL_HANDLE)) {
+      } else if (dependent.cached_entry != nullptr && !populated.upload_cached &&
+                 dependent.cached_entry->texture->uploaded &&
+                 populated.cached_view != VK_NULL_HANDLE) {
         fast.epoch = cache_epoch_;
         fast.dwords = raw_dwords;
         fast.binding_dimension = uint8_t(binding.dimension);
@@ -771,18 +764,7 @@ void NativeTextureCache::InvalidateResolvedFetchEntry(const CachedResolve* entry
   if (!entry) {
     return;
   }
-  for (auto& slot : raw_fetch_cache_) {
-    if (slot.epoch != cache_epoch_) {
-      continue;
-    }
-    if (slot.kind == RawFetchKind::kResolved && slot.resolved_entry == entry) {
-      slot.epoch = 0;
-    } else if (slot.kind == RawFetchKind::kResolvedDependent &&
-               RawFetchDependentReferencesResolve(slot.dependent_resolves.data(),
-                                                  slot.dependent_resolve_count, entry)) {
-      slot.epoch = 0;
-    }
-  }
+  InvalidateRawFetchSlotsForResolve(raw_fetch_cache_, cache_epoch_, entry);
 }
 
 void NativeTextureCache::NotifyResolveUpdated(const CachedResolve* entry, uint32_t guest_start,
@@ -790,16 +772,8 @@ void NativeTextureCache::NotifyResolveUpdated(const CachedResolve* entry, uint32
   if (resolved_cubes_.empty() && resolved_crops_.empty()) {
     return;
   }
-  for (auto& slot : raw_fetch_cache_) {
-    if (slot.epoch != cache_epoch_ || slot.kind != RawFetchKind::kResolvedDependent) {
-      continue;
-    }
-    if (RawFetchDependentTouchesResolve(slot.dependent_resolves.data(),
-                                        slot.dependent_resolve_count, entry, slot.guest_ranges,
-                                        guest_start, guest_length)) {
-      slot.epoch = 0;
-    }
-  }
+  InvalidateRawFetchSlotsForResolveUpdate(raw_fetch_cache_, cache_epoch_, entry, guest_start,
+                                          guest_length);
 }
 
 void NativeTextureCache::InvalidateWrittenRanges(std::span<const PhysicalRange> ranges,
@@ -1283,7 +1257,8 @@ bool NativeTextureCache::ReadTexture(const SlotSubresourceCache& slot_info, Draw
       texture.host_swizzle = MakeHostTextureSwizzle(fetch.swizzle, channel_count, *face_swap);
       texture.swizzle =
           MakeTextureComponentMappingFromHostSwizzle(texture.host_swizzle, use_view_swizzle);
-      const ResolvedCubeKey cube_key{address, scaled_width, scaled_height, texture.format};
+      const ResolvedCubeKey cube_key{address, scaled_width, scaled_height, texture.format,
+                                     face_stride};
       VkImageCreateInfo image{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
       image.flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
       image.imageType = VK_IMAGE_TYPE_2D;
@@ -1332,6 +1307,11 @@ bool NativeTextureCache::ReadTexture(const SlotSubresourceCache& slot_info, Draw
           }
         }
         if (needs_upload) {
+          auto cached_entry = resolved_cubes_.find(cube_key);
+          if (cached_entry != resolved_cubes_.end()) {
+            const std::array<const CachedTextureEntry*, 1> erased{&cached_entry->second};
+            InvalidateRawFetchEntries(erased);
+          }
           for (uint32_t f = 0; f < kTextureCubeArrayLayers; ++f) {
             texture.resolved_cube_faces[f] = KeepImageAlive(faces[f]);
           }
@@ -1412,6 +1392,11 @@ bool NativeTextureCache::ReadTexture(const SlotSubresourceCache& slot_info, Draw
           }
         }
         if (needs_upload) {
+          auto cached_entry = resolved_crops_.find(pack_key);
+          if (cached_entry != resolved_crops_.end()) {
+            const std::array<const CachedTextureEntry*, 1> erased{&cached_entry->second};
+            InvalidateRawFetchEntries(erased);
+          }
           texture.depth_pack_source = KeepImageAlive(resolved->second.image);
           texture.depth_pack_float =
               resolved->second.depth_format == xenos::DepthRenderTargetFormat::kD24FS8;
@@ -1502,6 +1487,11 @@ bool NativeTextureCache::ReadTexture(const SlotSubresourceCache& slot_info, Draw
           }
         }
         if (needs_upload) {
+          auto cached_entry = resolved_crops_.find(crop_key);
+          if (cached_entry != resolved_crops_.end()) {
+            const std::array<const CachedTextureEntry*, 1> erased{&cached_entry->second};
+            InvalidateRawFetchEntries(erased);
+          }
           texture.crop_source = KeepImageAlive(resolved->second.image);
           texture.resolved_crop_version = resolved->second.version;
         }

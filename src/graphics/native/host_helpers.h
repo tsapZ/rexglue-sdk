@@ -702,22 +702,70 @@ constexpr bool RawFetchDependentTouchesResolve(const Resolve* const* resolves,
          RawFetchSlotOverlapsRange(guest_ranges, start, length);
 }
 
-// Whether a slot into a resolved cube or crop map points at `entry`, so it can
-// be cleared before that map entry is erased.
-template <typename Slot, typename EntryRange>
-constexpr bool RawFetchSlotBackedByEntry(const Slot& slot, EntryRange&& erased) {
-  for (const auto* entry : erased) {
-    if (slot.cached_entry == entry) {
-      return true;
+// Clears the live (epoch-matching) slots backed by any of `erased`, so no slot
+// is left pointing into a cached cube or crop entry that is about to be erased.
+// Slots without a cached entry (resolved images and fallbacks) never match.
+template <typename SlotRange, typename EntryRange>
+constexpr size_t InvalidateRawFetchSlotsForEntries(SlotRange&& slots, uint64_t epoch,
+                                                   EntryRange&& erased) {
+  size_t cleared = 0;
+  for (auto& slot : slots) {
+    if (slot.epoch != epoch) {
+      continue;
+    }
+    for (const auto* entry : erased) {
+      if (slot.cached_entry == entry) {
+        slot.epoch = 0;
+        ++cleared;
+        break;
+      }
     }
   }
-  return false;
+  return cleared;
 }
 
-// A resolved cube or crop fast slot is only usable once the draw that queued
-// its copy has uploaded the cached image.
-constexpr bool CanUseResolvedDependentFastSlot(bool upload_cached, bool uploaded, bool has_view) {
-  return !upload_cached && uploaded && has_view;
+// Clears the live slots that sample `entry` directly or were assembled from it,
+// as when the resolve is about to be erased.
+template <typename SlotRange, typename Resolve>
+constexpr size_t InvalidateRawFetchSlotsForResolve(SlotRange&& slots, uint64_t epoch,
+                                                   const Resolve* entry) {
+  if (!entry) {
+    return 0;
+  }
+  size_t cleared = 0;
+  for (auto& slot : slots) {
+    if (slot.epoch != epoch) {
+      continue;
+    }
+    if (slot.resolved_entry == entry ||
+        RawFetchDependentReferencesResolve(slot.dependent_resolves.data(),
+                                           slot.dependent_resolve_count, entry)) {
+      slot.epoch = 0;
+      ++cleared;
+    }
+  }
+  return cleared;
+}
+
+// Clears the live dependent slots that copied `entry` or its guest range, so a
+// resolve re-published in place re-uploads the cube or crop it backs.
+template <typename SlotRange, typename Resolve>
+constexpr size_t InvalidateRawFetchSlotsForResolveUpdate(SlotRange&& slots, uint64_t epoch,
+                                                         const Resolve* entry, uint32_t start,
+                                                         uint32_t length) {
+  size_t cleared = 0;
+  for (auto& slot : slots) {
+    if (slot.epoch != epoch || !slot.dependent_resolve_count) {
+      continue;
+    }
+    if (RawFetchDependentTouchesResolve(slot.dependent_resolves.data(),
+                                        slot.dependent_resolve_count, entry, slot.guest_ranges,
+                                        start, length)) {
+      slot.epoch = 0;
+      ++cleared;
+    }
+  }
+  return cleared;
 }
 
 // Clears the epoch of every slot whose backing guest memory overlaps
