@@ -93,6 +93,10 @@ class NativeTextureCache {
   void InvalidateResolvedFetchEntries(uint32_t start, uint32_t length);
   // Clears the raw-fetch slots backed by `entry`, which is about to be erased.
   void InvalidateResolvedFetchEntry(const CachedResolve* entry);
+  // Clears dependent fast-cache slots that copied `entry` or its guest range, so a resolve
+  // re-published in place re-uploads the cube or crop it backs.
+  void NotifyResolveUpdated(const CachedResolve* entry, uint32_t guest_start,
+                            uint32_t guest_length);
   // Invalidates both caches in a single walk for sorted, coalesced write ranges.
   // Guest writes: `ranges` (sorted and coalesced) invalidate decoded textures; `writes` erase
   // the resolves they overlap that were armed before them.
@@ -157,12 +161,23 @@ class NativeTextureCache {
   // ReadTextures' per-slot fetch decode, reused between calls (GPU worker thread only).
   std::array<SlotSubresourceCache, xenos::kTextureFetchConstantCount> slot_cache_scratch_{};
 
+  // A resolved cube or crop assembled from one or more cached resolves, when the
+  // cached image is already uploaded and can be sampled directly on later draws.
+  struct ResolvedDependentInfo {
+    CachedTextureEntry* cached_entry = nullptr;
+    std::array<CachedResolve*, kTextureCubeArrayLayers> resolves{};
+    uint8_t resolve_count = 0;
+    uint32_t guest_start = 0;
+    uint32_t guest_length = 0;
+  };
+
   // signed_variant: the texels for signed components, for formats whose
   // unpacking depends on the sign.
   bool ReadTexture(const SlotSubresourceCache& slot_info, DrawTexture& texture, bool signed_variant,
                    ui::vulkan::VulkanUploadBufferPool* uploads = nullptr, uint64_t submission = 0,
                    CachedTextureEntry** cached_entry_out = nullptr,
-                   CachedResolve** resolved_entry_out = nullptr);
+                   CachedResolve** resolved_entry_out = nullptr,
+                   ResolvedDependentInfo* dependent_out = nullptr);
   void InvalidateRawFetchEntries(std::span<const CachedTextureEntry* const> erased);
   CachedTexture* KeepTextureAlive(const std::shared_ptr<CachedTexture>& texture) const {
     if (texture && keep_alive_texture_ && texture->last_keepalive_submission != clock_.next) {
@@ -269,7 +284,7 @@ class NativeTextureCache {
     uint64_t* last_use = nullptr;
   };
   static constexpr size_t kRawFetchCacheSize = 1024;
-  enum class RawFetchKind : uint8_t { kCached, kResolved, kFallback };
+  enum class RawFetchKind : uint8_t { kCached, kResolved, kResolvedDependent, kFallback };
   struct RawFetchCacheEntry {
     uint64_t epoch = 0;
     std::array<uint32_t, 6> dwords{};
@@ -292,6 +307,9 @@ class NativeTextureCache {
     VkComponentMapping swizzle{};
     CachedTextureEntry* cached_entry = nullptr;
     CachedResolve* resolved_entry = nullptr;
+    // The resolves a kResolvedDependent entry was assembled from: six cube faces or one crop.
+    std::array<CachedResolve*, kTextureCubeArrayLayers> dependent_resolves{};
+    uint8_t dependent_resolve_count = 0;
     VkImageView cached_view = VK_NULL_HANDLE;
     VkImageView fallback_view = VK_NULL_HANDLE;
     bool resolution_scaled = false;

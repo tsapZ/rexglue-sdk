@@ -113,6 +113,36 @@ bool PendingPipeline::Wait(VkPipeline& pipeline, uint64_t& wait_ns) {
   return created;
 }
 
+bool PendingPipeline::WaitFor(VkPipeline& pipeline, uint64_t& wait_ns, uint64_t max_wait_us) {
+  // Warm cache hit: the state is final after Complete, so read it without the mutex.
+  const State fast = state_.load(std::memory_order_acquire);
+  if (fast == State::kDone || fast == State::kFailed) {
+    wait_ns = 0;
+    pipeline = (fast == State::kDone) ? pipeline_handle_ : VK_NULL_HANDLE;
+    return fast == State::kDone;
+  }
+  // The budget is already spent: report not ready without locking or reading the clock, so the
+  // job is never affected.
+  if (max_wait_us == 0) {
+    wait_ns = 0;
+    pipeline = VK_NULL_HANDLE;
+    return false;
+  }
+  const auto start = std::chrono::steady_clock::now();
+  const auto deadline = start + std::chrono::microseconds(max_wait_us);
+  std::unique_lock<std::mutex> lock(mutex_);
+  done_cond_.wait_until(lock, deadline, [this]() {
+    const State state = state_.load(std::memory_order_relaxed);
+    return state == State::kDone || state == State::kFailed;
+  });
+  wait_ns = uint64_t(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start)
+          .count());
+  const bool created = state_.load(std::memory_order_relaxed) == State::kDone;
+  pipeline = created ? pipeline_handle_ : VK_NULL_HANDLE;
+  return created;
+}
+
 bool PendingPipeline::Failed() const {
   return state_.load(std::memory_order_acquire) == State::kFailed;
 }

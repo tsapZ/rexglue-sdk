@@ -34,6 +34,11 @@ REXCVAR_DEFINE_INT32(native_pipeline_creation_threads, -1, "GPU/Native",
                      "half the logical processors, at most 8; 0 creates them synchronously)")
     .range(-1, 32)
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_INT32(pipeline_wait_budget_ms, 4, "GPU",
+                     "With async shader compilation: how long per frame draws may wait for a "
+                     "pipeline still being created before they are skipped (0 = skip at once)")
+    .range(0, 50)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DECLARE(bool, present_use_actual_aspect);
 REXCVAR_DECLARE(bool, readback_memexport_fast);
 REXCVAR_DECLARE(std::string, resolution);
@@ -482,6 +487,7 @@ void NativeCommandProcessor::FrameStats::Add(const FrameStats& other) {
   pipeline_max_us = std::max(pipeline_max_us, other.pipeline_max_us);
   pipeline_job_us += other.pipeline_job_us;
   draws_dropped += other.draws_dropped;
+  draws_deferred += other.draws_deferred;
 }
 
 void NativeCommandProcessor::RefreshDebugStatsEnabled() {
@@ -503,7 +509,7 @@ void NativeCommandProcessor::LogFrameStats(const FrameStats& stats, uint64_t fra
       "fence_blocks={} fence_wait_ms={} record_ms={} resolve_captures={} "
       "draw_ms={} swap_ms={} watch_faults={} watch_fault_pages={} watch_arms={} "
       "watch_arm_pages={} pipelines_new={} pipeline_ms={} pipeline_max_ms={} "
-      "pipeline_jobs_ms={} draws_dropped={}",
+      "pipeline_jobs_ms={} draws_dropped={} draws_deferred={}",
       frame, stats.render_passes, stats.recorded_draws, stats.inline_resolves,
       stats.separate_resolves, stats.compute_color_resolves, stats.depth_resolves,
       stats.dont_care_color, stats.dont_care_depth, stats.load_clear_folded, stats.hoist_blocked,
@@ -511,7 +517,8 @@ void NativeCommandProcessor::LogFrameStats(const FrameStats& stats, uint64_t fra
       stats.record_us / 1000, stats.resolve_captures,
       stats.draw_us / 1000, stats.swap_us / 1000, stats.watch_faults, stats.watch_fault_pages,
       stats.watch_arms, stats.watch_arm_pages, stats.pipelines_created, stats.pipeline_us / 1000,
-      stats.pipeline_max_us / 1000, stats.pipeline_job_us / 1000, stats.draws_dropped);
+      stats.pipeline_max_us / 1000, stats.pipeline_job_us / 1000, stats.draws_dropped,
+      stats.draws_deferred);
 }
 
 void NativeCommandProcessor::DestroyCachedPipelines() {
@@ -598,6 +605,7 @@ void NativeCommandProcessor::ShutdownContext() {
   }
   pipeline_count_ = 0;
   saved_pipeline_count_ = 0;
+  pipeline_wait_used_us_ = 0;
   color_resolve_.reset();
   depth_resolve_.reset();
   output_gamma_.reset();
@@ -740,22 +748,72 @@ bool WritePipelineCacheFile(const std::filesystem::path& path,
   return true;
 }
 
+// Reads the pipeline cache straight into a file buffer: the header sits in front of the data
+// Vulkan writes, so the payload is never copied a second time.
+std::vector<uint8_t> ReadPipelineCacheFile(VkDevice device, VkPipelineCache pipeline_cache,
+                                           PFN_vkGetPipelineCacheData get_pipeline_cache_data,
+                                           uint32_t vendor_id, uint32_t device_id,
+                                           const std::array<uint8_t, VK_UUID_SIZE>& cache_uuid) {
+  size_t size = 0;
+  if (get_pipeline_cache_data(device, pipeline_cache, &size, nullptr) != VK_SUCCESS || !size) {
+    return {};
+  }
+  std::vector<uint8_t> bytes(sizeof(PipelineCacheFileHeader) + size);
+  if (get_pipeline_cache_data(device, pipeline_cache, &size,
+                              bytes.data() + sizeof(PipelineCacheFileHeader)) != VK_SUCCESS ||
+      !size) {
+    return {};
+  }
+  bytes.resize(sizeof(PipelineCacheFileHeader) + size);
+  const auto header = MakePipelineCacheFileHeader(
+      vendor_id, device_id, cache_uuid,
+      std::span<const uint8_t>(bytes.data() + sizeof(PipelineCacheFileHeader), size));
+  std::memcpy(bytes.data(), &header, sizeof(header));
+  return bytes;
+}
+
 }  // namespace
 
-void NativeCommandProcessor::SavePipelineCache(bool background) {
-  // The exclusive side keeps vkGetPipelineCacheData from running while a pipeline is created with
-  // the cache; creation jobs take the shared side, so they still run concurrently with each
-  // other. A job that starts after the data was copied is saved next time. A background save
-  // never waits for running creation jobs (the GPU worker would stall on them): it tries again
-  // later.
-  std::unique_lock<std::shared_timed_mutex> lock(pipeline_cache_mutex_, std::defer_lock);
-  if (background) {
-    if (!lock.try_lock()) {
-      return;
-    }
-  } else {
-    lock.lock();
+void NativeCommandProcessor::WritePipelineCacheLocked(
+    std::unique_lock<std::shared_timed_mutex>& cache_lock, bool check_saved) {
+  if (!vulkan_device_ || pipeline_cache_path_.empty() || pipeline_cache_ == VK_NULL_HANDLE ||
+      !get_pipeline_cache_data_) {
+    return;
   }
+  // Taken first: pipelines created while the data is read are saved next time.
+  const size_t pipeline_count = pipeline_count_.load(std::memory_order_acquire);
+  if (check_saved && pipeline_count <= saved_pipeline_count_.load(std::memory_order_acquire)) {
+    return;
+  }
+  const auto& properties = vulkan_device_->properties();
+  auto bytes = ReadPipelineCacheFile(vulkan_device_->device(), pipeline_cache_,
+                                     get_pipeline_cache_data_, properties.vendorID,
+                                     properties.deviceID, GetPipelineCacheUuid(*vulkan_device_));
+  if (bytes.empty()) {
+    return;
+  }
+  const auto path = pipeline_cache_path_;
+  // A file name per write: a background write and a later one never share a temporary file.
+  auto temporary = path;
+  temporary += fmt::format(".{}.tmp", pipeline_cache_write_count_++);
+  // Writes finish in the order their data was taken: a write that finds a newer one done skips.
+  // The cache lock is released first so creation never waits for the disk.
+  const uint64_t sequence = ++pipeline_cache_data_sequence_;
+  cache_lock.unlock();
+  std::lock_guard<std::mutex> file_lock(pipeline_cache_file_mutex_);
+  if (sequence <= pipeline_cache_written_sequence_) {
+    return;
+  }
+  if (WritePipelineCacheFile(path, temporary, bytes)) {
+    pipeline_cache_written_sequence_ = sequence;
+    saved_pipeline_count_.store(pipeline_count, std::memory_order_release);
+  }
+}
+
+void NativeCommandProcessor::SavePipelineCache(bool background) {
+  // A background write takes the cache mutex itself, so join it before taking that mutex. The
+  // writer mutex is never taken by the task, so waiting on it cannot deadlock with the task.
+  std::unique_lock<std::mutex> writer_lock(pipeline_cache_writer_mutex_);
   if (pipeline_cache_writer_.valid()) {
     if (background &&
         pipeline_cache_writer_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
@@ -763,65 +821,44 @@ void NativeCommandProcessor::SavePipelineCache(bool background) {
     }
     pipeline_cache_writer_.get();
   }
-  if (!vulkan_device_ || pipeline_cache_path_.empty() || pipeline_cache_ == VK_NULL_HANDLE ||
-      !get_pipeline_cache_data_) {
-    return;
-  }
-  const VkDevice device = vulkan_device_->device();
-  // Taken first: pipelines created while the data is copied are saved next time.
-  const size_t pipeline_count = pipeline_count_.load(std::memory_order_acquire);
-  size_t size = 0;
-  if (get_pipeline_cache_data_(device, pipeline_cache_, &size, nullptr) != VK_SUCCESS || !size) {
-    return;
-  }
-  std::vector<uint8_t> data(size);
-  if (get_pipeline_cache_data_(device, pipeline_cache_, &size, data.data()) != VK_SUCCESS) {
-    return;
-  }
-  data.resize(size);
-  const auto& properties = vulkan_device_->properties();
-  const auto header = MakePipelineCacheFileHeader(properties.vendorID, properties.deviceID,
-                                                  GetPipelineCacheUuid(*vulkan_device_), data);
-  std::vector<uint8_t> bytes(sizeof(header) + data.size());
-  std::memcpy(bytes.data(), &header, sizeof(header));
-  std::memcpy(bytes.data() + sizeof(header), data.data(), data.size());
-  const auto path = pipeline_cache_path_;
-  // A file name per write: a background write and a later one never share a temporary file.
-  auto temporary = path;
-  temporary += fmt::format(".{}.tmp", pipeline_cache_write_count_++);
-  // Writes finish in the order their data was taken: a write that finds a newer one done skips.
-  const uint64_t sequence = ++pipeline_cache_data_sequence_;
-  auto write = [this, path, temporary, bytes = std::move(bytes), pipeline_count, sequence] {
-    std::lock_guard<std::mutex> file_lock(pipeline_cache_file_mutex_);
-    if (sequence <= pipeline_cache_written_sequence_) {
+  if (background) {
+    // Only the GPU worker calls the background path and updates these handles, so skip launching
+    // a thread when no shader storage file is configured.
+    if (!vulkan_device_ || pipeline_cache_path_.empty() || pipeline_cache_ == VK_NULL_HANDLE ||
+        !get_pipeline_cache_data_) {
       return;
     }
-    if (WritePipelineCacheFile(path, temporary, bytes)) {
-      pipeline_cache_written_sequence_ = sequence;
-      saved_pipeline_count_.store(pipeline_count, std::memory_order_release);
-    }
-  };
-  if (background) {
-    pipeline_cache_writer_ = std::async(std::launch::async, std::move(write));
+    // The read, header and file write all run on another thread, so the GPU worker returns
+    // immediately. A pipeline creation holding the cache makes the task skip this swap instead
+    // of making the worker or the creation wait.
+    pipeline_cache_writer_ = std::async(std::launch::async, [this] {
+      std::unique_lock<std::shared_timed_mutex> cache_lock(pipeline_cache_mutex_, std::try_to_lock);
+      if (!cache_lock.owns_lock()) {
+        return;
+      }
+      WritePipelineCacheLocked(cache_lock, true);
+    });
     return;
   }
-  lock.unlock();
-  write();
+  // Synchronous: the background write is joined, so the data can be read and written here.
+  std::unique_lock<std::shared_timed_mutex> cache_lock(pipeline_cache_mutex_);
+  WritePipelineCacheLocked(cache_lock, false);
 }
 
 void NativeCommandProcessor::FlushShaderStorage() {
-  std::unique_lock<std::shared_timed_mutex> lock(pipeline_cache_mutex_,
-                                                 std::chrono::milliseconds(250));
-  if (!lock.owns_lock() || !vulkan_device_ || pipeline_cache_path_.empty() ||
-      pipeline_cache_ == VK_NULL_HANDLE || !get_pipeline_cache_data_) {
+  // Called before std::_Exit, which skips ShutdownContext: an in-flight background write must be
+  // joined here or it could be killed mid-file. The task takes pipeline_cache_mutex_ itself and
+  // never pipeline_cache_writer_mutex_, so holding the writer mutex across the join is safe.
+  std::lock_guard<std::mutex> writer_lock(pipeline_cache_writer_mutex_);
+  if (pipeline_cache_writer_.valid()) {
+    pipeline_cache_writer_.get();
+  }
+  std::unique_lock<std::shared_timed_mutex> cache_lock(pipeline_cache_mutex_,
+                                                       std::chrono::milliseconds(250));
+  if (!cache_lock.owns_lock()) {
     return;
   }
-  if (pipeline_count_.load(std::memory_order_acquire) <=
-      saved_pipeline_count_.load(std::memory_order_acquire)) {
-    return;
-  }
-  lock.unlock();
-  SavePipelineCache();
+  WritePipelineCacheLocked(cache_lock, true);
 }
 
 void NativeCommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
@@ -1044,6 +1081,9 @@ void NativeCommandProcessor::DrainMemoryInvalidations() {
   for (const auto& write : writes) {
     invalidations.emplace_back(write.start, write.length);
   }
+  // Coalescing first lets every invalidated cache walk the union of the written
+  // bytes once per batch instead of once per write.
+  CoalescePhysicalRanges(invalidations);
   for (const auto& [start, length] : invalidations) {
     if (index_cache_) {
       index_cache_->Invalidate(start, length);
@@ -1136,9 +1176,8 @@ void NativeCommandProcessor::DrainMemoryInvalidations() {
     }
     InvalidateSharedVertices(start, length);
   }
-  // Keep the other caches' notification order. The texture cache only needs
-  // the union of written bytes and can process it once before the next draw.
-  CoalescePhysicalRanges(invalidations);
+  // The texture cache keeps the per-write sequence numbers so a write that was
+  // armed before a resolve cannot erase it; only the ranges were coalesced.
   texture_cache_->InvalidateWrittenRanges(invalidations, writes);
   // Keep the scratch capacity, but drop the drained entries before it is swapped into the pending
   // list again.
@@ -1240,6 +1279,7 @@ void NativeCommandProcessor::ClearCachesKeepingPipelines(bool keep_pipelines) {
   target_cache_->Clear();
   view_purger_.context = &draw_bindings_;
   InvalidateConstantState();
+  pipeline_wait_used_us_ = 0;
 }
 
 bool NativeCommandProcessor::EnsureSharedVertexRange(uint32_t address, uint32_t size) {
@@ -2976,6 +3016,11 @@ bool NativeCommandProcessor::IssueCopy() {
   auto& published = resolved_images()
                         .insert_or_assign(dest_resolve_address, std::move(resolve_entry))
                         .first->second;
+  if (same_resolve_slot) {
+    // A resolve re-published in place keeps its slot but bumps its version, so
+    // dependent cube and crop fast slots must re-upload from the new texels.
+    texture_cache_->NotifyResolveUpdated(&published, guest_start, guest_length);
+  }
   {
     // Write callbacks run under the global critical region. Publishing the resolved pages,
     // numbering the resolve and arming the watch under it orders every guest write before or
@@ -4261,15 +4306,32 @@ bool NativeCommandProcessor::RecordDraws(std::span<const FrameCommand> commands,
   vk.vkCmdBeginRendering(command_buffer_, &rendering);
   DrawRenderState state;
   uint32_t recorded_draws = 0;
+  // Bound how long this frame's draws may block on pipelines still being created.
+  const bool wait_budget = REXCVAR_GET(async_shader_compilation) && pipeline_creation_;
+  const uint64_t budget_us =
+      wait_budget ? uint64_t(REXCVAR_GET(pipeline_wait_budget_ms)) * 1000 : 0;
   for (const auto& command : commands) {
     auto& pass = pending_passes_[std::get<QueuedDraw>(command).pass_index];
-    const bool recorded = pass.Record(command_buffer_, attachment_extent, state);
+    std::optional<uint64_t> max_wait_us;
+    if (wait_budget) {
+      max_wait_us = pipeline_wait_used_us_ < budget_us ? budget_us - pipeline_wait_used_us_ : 0;
+    }
+    const DrawPass::RecordResult result =
+        pass.Record(command_buffer_, attachment_extent, state, max_wait_us);
     // Record waits for the pipeline if a creation thread is still making it; that block is what
     // pipeline_ms measures, whether or not the draw could be recorded.
     const uint64_t wait_us = pass.TakePipelineWaitNs() / 1000;
     stats_.pipeline_us += wait_us;
     stats_.pipeline_max_us = std::max(stats_.pipeline_max_us, wait_us);
-    if (!recorded) {
+    if (wait_budget) {
+      pipeline_wait_used_us_ += wait_us;
+    }
+    if (result == DrawPass::RecordResult::kDeferred) {
+      // Its pipeline was still being created at the deadline; it may be recorded by a later pass.
+      ++stats_.draws_deferred;
+      continue;
+    }
+    if (result == DrawPass::RecordResult::kDropped) {
       // Its pipeline could not be created, so the draw is dropped as when the pipeline failed
       // while the draw was queued.
       ++stats_.draws_dropped;
@@ -4639,12 +4701,16 @@ void NativeCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t width,
   }
   const size_t created_pipelines = pipeline_count_.load(std::memory_order_acquire);
   const size_t saved_pipelines = saved_pipeline_count_.load(std::memory_order_acquire);
-  if (created_pipelines > saved_pipelines &&
+  if (pipelines_.unreported.empty() && created_pipelines > saved_pipelines &&
       (guest_frame_count() >= last_pipeline_created_swap_ + 120 ||
        created_pipelines - saved_pipelines >= 128)) {
     // On another thread: the GPU worker does not wait for the file in the middle of a frame.
+    // Wait for a quiet frame: creation jobs still queued or running would only make the write
+    // take the cache lock again later.
     SavePipelineCache(true);
   }
+  // A new frame gets the whole pipeline_wait_budget_ms again.
+  pipeline_wait_used_us_ = 0;
   if (!frame_timing_.is_open()) {
     return;
   }
