@@ -1,0 +1,222 @@
+#pragma once
+
+#include <array>
+#include <atomic>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <shared_mutex>
+#include <unordered_map>
+#include <vector>
+
+#include <vulkan/vulkan_core.h>
+
+#include <rex/thread.h>
+
+#include "draw_input.h"
+
+namespace rex::ui::vulkan {
+class VulkanDevice;
+}
+
+namespace rex::graphics::native {
+
+// One graphics pipeline being created. Every structure VkGraphicsPipelineCreateInfo points at is
+// owned by the job, and the shader binaries are copied out of the shader storage, so a creation
+// thread never reads anything the recording thread can change. The state below `invalid` is
+// written once before the job is pushed, and the creation result is published through Complete.
+struct PendingPipeline {
+  explicit PendingPipeline(DrawPipelineKey key);
+  PendingPipeline(const PendingPipeline&) = delete;
+  PendingPipeline& operator=(const PendingPipeline&) = delete;
+
+  // Pipeline state taken from the draw and never changed after the job is pushed.
+  const DrawPipelineKey key;
+  VkDevice device = VK_NULL_HANDLE;
+  VkPipelineCache pipeline_cache = VK_NULL_HANDLE;
+  VkPipelineLayout layout = VK_NULL_HANDLE;
+  // Modules are made per job, as they were when creation was synchronous: a shared module would
+  // be destroyed while a recorded command buffer can still refer to it.
+  std::vector<uint8_t> vs_code;
+  std::vector<uint8_t> ps_code;
+  std::array<VkPipelineShaderStageCreateInfo, 2> stages{{
+      {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT,
+       VK_NULL_HANDLE, "main"},
+      {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
+       VK_SHADER_STAGE_FRAGMENT_BIT, VK_NULL_HANDLE, "main"},
+  }};
+  uint32_t stage_count = 1;
+  VkPipelineVertexInputStateCreateInfo vertex_input{
+      VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+  VkPipelineInputAssemblyStateCreateInfo assembly{
+      VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+  VkPipelineViewportStateCreateInfo viewport{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+  VkPipelineRasterizationStateCreateInfo raster{
+      VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+  VkPipelineMultisampleStateCreateInfo multisample{
+      VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+  VkPipelineDepthStencilStateCreateInfo depth_stencil{
+      VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+  VkPipelineColorBlendStateCreateInfo blend{
+      VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+  std::array<VkPipelineColorBlendAttachmentState, xenos::kMaxColorRenderTargets> attachments{};
+  std::array<VkDynamicState, 7> dynamic_states{};
+  VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+  VkPipelineRenderingCreateInfo rendering{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+  std::array<VkFormat, xenos::kMaxColorRenderTargets> color_formats{};
+  VkGraphicsPipelineCreateInfo pipeline{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+  // How many earlier jobs for this key failed (see kMaxPipelineAttempts).
+  uint32_t attempt = 0;
+  // Frame serial of the attempt above; a retry waits for a later frame so the attempts are spread
+  // out instead of all being spent in the frame that first saw the failure.
+  uint64_t attempt_frame = 0;
+
+  // Creation. Begin is called by the creation thread (or by the recording thread in synchronous
+  // mode); Complete publishes the result and wakes every waiter.
+  void Begin();
+  void Complete(VkPipeline pipeline, bool failed, uint64_t creation_ns);
+  // Blocks until Complete; false if the pipeline could not be created.
+  bool Wait(VkPipeline& pipeline, uint64_t& wait_ns);
+  // Whether creation finished and failed; false while it is queued or running.
+  bool Failed() const;
+  // Whether a failed job may be replaced by its next attempt at this frame: only on a frame after
+  // the attempt was made in, and only below kMaxPipelineAttempts.
+  bool CanRetryAtFrame(uint64_t frame_serial) const;
+  // The pipeline handle, valid after Wait or after the creation queue's WaitAll.
+  VkPipeline pipeline_handle() const { return pipeline_handle_; }
+  // Takes this job's creation time once, after it finished.
+  bool TakeStats(uint64_t& creation_ns, bool& created);
+
+ private:
+  enum class State : uint8_t { kQueued, kRunning, kDone, kFailed };
+  mutable std::mutex mutex_;
+  std::condition_variable done_cond_;
+  // Read without the mutex once the result is published, so a warm cache hit does not lock.
+  std::atomic<State> state_{State::kQueued};
+  VkPipeline pipeline_handle_ = VK_NULL_HANDLE;
+  uint64_t creation_ns_ = 0;
+  bool stats_taken_ = false;
+  // Checked before the mutex by the statistics pass, which visits every cached pipeline.
+  std::atomic<bool> stats_pending_{false};
+};
+
+// Creations of one pipeline key tried before its failure is kept for the rest of the cache's life:
+// a failure can be transient (memory pressure), but a pipeline the driver rejects must not be
+// created again for every draw.
+constexpr uint32_t kMaxPipelineAttempts = 3;
+
+// The pipeline cache: keyed by everything that makes a distinct VkPipeline. Entries are never
+// removed before a clear (a creation thread, or a recorded draw, may still need one); a failed
+// entry keeps its key. The queue owns the job while it is being created, and a DrawPass points
+// into the map only until the map is cleared, after which the passes using it have already been
+// destroyed.
+struct DrawPipelines {
+  static constexpr size_t kFastCacheSize = 64;
+  struct FastSlot {
+    uint64_t epoch = 0;
+    DrawPipelineKey key{};
+    PendingPipeline* pipeline = nullptr;
+  };
+  using Map =
+      std::unordered_map<DrawPipelineKey, std::shared_ptr<PendingPipeline>, DrawPipelineKeyHash>;
+  Map map;
+  // Failed jobs replaced by a new attempt. Passes queued before the replacement may still point
+  // at them, so they live until the cache is cleared.
+  std::vector<std::shared_ptr<PendingPipeline>> retired;
+  // Jobs whose statistics were not taken yet: the stats pass visits only these, not the whole cache.
+  // They point into `map` or `retired`, which keep them alive until clear().
+  std::vector<PendingPipeline*> unreported;
+  uint64_t fast_epoch_ = 1;
+  std::array<FastSlot, kFastCacheSize> fast_cache_{};
+
+  PendingPipeline* FindOrNull(const DrawPipelineKey& key) {
+    const size_t idx = DrawPipelineKeyHash{}(key) & (kFastCacheSize - 1);
+    auto& slot = fast_cache_[idx];
+    if (slot.epoch == fast_epoch_ && slot.key == key) {
+      return slot.pipeline;
+    }
+    if (auto it = map.find(key); it != map.end()) {
+      slot = {fast_epoch_, key, it->second.get()};
+      return it->second.get();
+    }
+    return nullptr;
+  }
+  PendingPipeline* Insert(const DrawPipelineKey& key, std::shared_ptr<PendingPipeline> pipeline) {
+    auto [it, inserted_new] = map.emplace(key, std::move(pipeline));
+    PendingPipeline* const inserted = it->second.get();
+    if (inserted_new) {
+      unreported.push_back(inserted);
+    }
+    fast_cache_[DrawPipelineKeyHash{}(key) & (kFastCacheSize - 1)] = {fast_epoch_, key, inserted};
+    return inserted;
+  }
+  // Replaces a failed entry with a new attempt; the failed job moves to `retired`.
+  PendingPipeline* Replace(const DrawPipelineKey& key, std::shared_ptr<PendingPipeline> pipeline) {
+    auto& entry = map[key];
+    if (entry) {
+      retired.push_back(std::move(entry));
+    }
+    entry = std::move(pipeline);
+    PendingPipeline* const inserted = entry.get();
+    unreported.push_back(inserted);
+    fast_cache_[DrawPipelineKeyHash{}(key) & (kFastCacheSize - 1)] = {fast_epoch_, key, inserted};
+    return inserted;
+  }
+  size_t size() const { return map.size(); }
+  void clear() {
+    map.clear();
+    retired.clear();
+    unreported.clear();
+    ++fast_epoch_;
+  }
+  auto begin() { return map.begin(); }
+  auto end() { return map.end(); }
+  auto begin() const { return map.begin(); }
+  auto end() const { return map.end(); }
+};
+
+// Creates the job's shader modules and pipeline from its own state, taking the shared side of the
+// pipeline cache mutex for vkCreateGraphicsPipelines (or no lock if none is supplied). Called by
+// a creation thread, or by the recording thread when no creation threads exist.
+void CreatePendingPipelineJob(const ui::vulkan::VulkanDevice& vulkan_device, PendingPipeline& job,
+                              std::shared_timed_mutex* pipeline_cache_mutex);
+
+// A small pool of threads creating graphics pipelines. Jobs are independent; a job is run by
+// exactly one thread, so creation calls never wait for each other. WaitAll only waits for the
+// jobs it has accepted, and the destructor drains them before returning.
+class PipelineCreationQueue {
+ public:
+  // Called with a job taken from the queue. Jobs must call PendingPipeline::Complete exactly
+  // once; an exception is reported as a failed pipeline.
+  using Creator = std::function<void(PendingPipeline&)>;
+
+  PipelineCreationQueue(size_t thread_count, Creator creator);
+  ~PipelineCreationQueue();
+  PipelineCreationQueue(const PipelineCreationQueue&) = delete;
+  PipelineCreationQueue& operator=(const PipelineCreationQueue&) = delete;
+
+  // The number of threads that were actually started (0 if the platform refused all of them).
+  size_t thread_count() const { return threads_.size(); }
+
+  void Push(std::shared_ptr<PendingPipeline> job);
+  // Blocks until no job is queued or running.
+  void WaitAll();
+
+ private:
+  void Run();
+
+  Creator creator_;
+  std::vector<std::unique_ptr<rex::thread::Thread>> threads_;
+  std::mutex mutex_;
+  std::condition_variable cond_;
+  std::condition_variable idle_cond_;
+  std::deque<std::shared_ptr<PendingPipeline>> jobs_;
+  size_t running_ = 0;
+  bool stopping_ = false;
+};
+
+}  // namespace rex::graphics::native

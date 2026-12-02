@@ -4,30 +4,39 @@
 # Runtime-loaded via rex::system::LoadGpuPlugin; consumers never link this
 # target. The Xenos format layer is compiled into rexcore.
 
-set(REXGPU_XENOS_SOURCES
-    plugin_main.cpp
-
-    # Core GPU types
+# Only the shared Xenos/shader/texture units that rexgpu-native actually uses:
+# excluding plugin_main.cpp plus unused Xenos emulation modules (render target
+# cache, primitive processor, shader interpreter, draw extent estimator, packet
+# disassembler, sampler info, Xenos texture cache and shared memory: the CVars
+# both plugins read live in flags.cpp).
+set(REXGPU_NATIVE_BASE_SOURCES
     flags.cpp
     register_file.cpp
     registers.cpp
     pipeline/shader/shader.cpp
     format/ucode.cpp
-    sampler_info.cpp
-
-    # GPU system
     graphics_system.cpp
     command_processor.cpp
-    util/draw_extent_estimator.cpp
     util/draw.cpp
+    pipeline/shader/translator.cpp
+    pipeline/shader/translator_disasm.cpp
+)
+
+# rexgpu-xenos is rexgpu-native's shared units plus its own copy of plugin_main.cpp
+# and the Xenos-only emulation modules above.
+set(REXGPU_XENOS_SOURCES
+    plugin_main.cpp
+
+    ${REXGPU_NATIVE_BASE_SOURCES}
+
+    util/draw_extent_estimator.cpp
     packet_disassembler.cpp
     primitive_processor.cpp
     pipeline/render_target/cache.cpp
     shared_memory.cpp
     pipeline/texture/cache.cpp
     pipeline/shader/interpreter.cpp
-    pipeline/shader/translator.cpp
-    pipeline/shader/translator_disasm.cpp
+    sampler_info.cpp
 )
 
 # SPIR-V shader translation
@@ -156,5 +165,68 @@ if(REXGLUE_USE_D3D12)
         d3d12
         dxgi
         dxguid
+    )
+endif()
+
+# rexgpu-native: experimental from-scratch Vulkan renderer plugin.
+# Opt-in only: built with REXGLUE_BUILD_NATIVE_GPU=ON. Consumers stage it next to the host with
+# rexglue_configure_target(<target> GPU_PLUGINS native) and select it with
+# gpu_plugin=native; nothing links or stages it by default.
+if(REXGLUE_BUILD_NATIVE_GPU)
+    set(REXGPU_NATIVE_SOURCES
+        native/plugin_main.cpp
+        native/graphics_system.cpp
+        native/command_processor.cpp
+        native/color_image.cpp
+        native/color_resolve.cpp
+        native/depth_resolve.cpp
+        native/edram_transfer.cpp
+        native/draw_pass.cpp
+        native/index_cache.cpp
+        native/output_gamma.cpp
+        native/pipeline_creation.cpp
+        native/image_readback.cpp
+        native/shared_vertex_memory.cpp
+        native/target_cache.cpp
+        native/texture_cache.cpp
+        ${REXGPU_NATIVE_BASE_SOURCES}
+        ${REXGPU_XENOS_SPIRV_SOURCES}
+    )
+
+    add_library(rexgpu-native SHARED ${REXGPU_NATIVE_SOURCES})
+    add_library(rex::gpu-native ALIAS rexgpu-native)
+
+    set_target_properties(rexgpu-native PROPERTIES
+        EXPORT_NAME gpu-native
+        CXX_VISIBILITY_PRESET hidden
+        VISIBILITY_INLINES_HIDDEN ON
+    )
+
+    target_include_directories(rexgpu-native PRIVATE
+        ${REXGLUE_ROOT}/thirdparty/renderdoc
+        ${REXGLUE_ROOT}
+    )
+
+    target_compile_options(rexgpu-native PRIVATE -Wno-unused-variable)
+
+    rex_target_pch(rexgpu-native
+        <mutex>
+        <unordered_map>
+        <rex/math.h>
+        <rex/memory.h>
+        <rex/thread/mutex.h>
+        <rex/system/xmemory.h>
+        <rex/graphics/xenos.h>
+        <rex/graphics/registers.h>
+        <rex/graphics/format/ucode.h>
+        <rex/graphics/pipeline/shader/shader.h>
+    )
+
+    target_link_libraries(rexgpu-native PRIVATE
+        rexruntime
+        xxHash::xxhash
+        Vulkan::Headers
+        glslang::SPIRV
+        GPUOpen::VulkanMemoryAllocator
     )
 endif()
