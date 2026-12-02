@@ -81,6 +81,10 @@ struct PendingPipeline {
   void Complete(VkPipeline pipeline, bool failed, uint64_t creation_ns);
   // Blocks until Complete; false if the pipeline could not be created.
   bool Wait(VkPipeline& pipeline, uint64_t& wait_ns);
+  // Blocks until Complete or max_wait_us elapses; false on timeout (the job stays pending for a
+  // later call) or if the pipeline could not be created. A zero wait reports an already-complete
+  // job without reading the clock or locking.
+  bool WaitFor(VkPipeline& pipeline, uint64_t& wait_ns, uint64_t max_wait_us);
   // Whether creation finished and failed; false while it is queued or running.
   bool Failed() const;
   // Whether a failed job may be replaced by its next attempt at this frame: only on a frame after

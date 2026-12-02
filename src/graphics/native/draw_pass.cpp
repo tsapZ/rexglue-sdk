@@ -1450,20 +1450,29 @@ void RecordDrawTextureOp(const ui::vulkan::VulkanDevice& device, DepthResolve* d
                           0, nullptr, 1, &barrier);
 }
 
-VkPipeline DrawPass::ResolvePipeline() {
+VkPipeline DrawPass::ResolvePipeline(std::optional<uint64_t> max_wait_us) {
   if (pipeline_ != VK_NULL_HANDLE || !pending_pipeline_) {
     return pipeline_;
   }
+  // A memexport or EDRAM depth-clear draw has side effects that do not appear in the picture:
+  // never skip it on budget expiry, so wait unboundedly instead.
+  if (memexport_ || edram_depth_clear_color_) {
+    max_wait_us.reset();
+  }
   VkPipeline pipeline = VK_NULL_HANDLE;
   uint64_t wait_ns = 0;
-  if (pending_pipeline_->Wait(pipeline, wait_ns)) {
+  const bool created = max_wait_us
+                           ? pending_pipeline_->WaitFor(pipeline, wait_ns, *max_wait_us)
+                           : pending_pipeline_->Wait(pipeline, wait_ns);
+  if (created) {
     pipeline_ = pipeline;
   }
   pipeline_wait_ns_ += wait_ns;
   return pipeline_;
 }
 
-bool DrawPass::Record(VkCommandBuffer commands, VkExtent2D extent, DrawRenderState& state) {
+bool DrawPass::Record(VkCommandBuffer commands, VkExtent2D extent, DrawRenderState& state,
+                      std::optional<uint64_t> max_wait_us) {
   // Nothing of the draw lands on the target. Skipped without waiting for the pipeline, as when
   // Initialize returned before making it.
   const bool culled = !viewport_.xy_extent[0] || !viewport_.xy_extent[1] ||
@@ -1474,7 +1483,7 @@ bool DrawPass::Record(VkCommandBuffer commands, VkExtent2D extent, DrawRenderSta
   if (culled && !rasterizer_discard_ && !memexport_) {
     return true;
   }
-  if (!ResolvePipeline()) {
+  if (!ResolvePipeline(max_wait_us)) {
     return false;
   }
   const auto& vk = device_->functions();

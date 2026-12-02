@@ -279,6 +279,9 @@ class NativeCommandProcessor : public CommandProcessor {
   // are gone; its destructor drains the jobs it accepted before returning, and the cache and
   // bindings it reads are destroyed after this in ShutdownContext.
   std::unique_ptr<PipelineCreationQueue> pipeline_creation_;
+  // Pipeline wait time this frame's draws have used, bounded by pipeline_wait_budget_ms and reset
+  // after the frame is recorded.
+  uint64_t pipeline_wait_used_us_ = 0;
   // Pipelines created successfully and still cached. Written by the worker when it takes the
   // jobs' statistics (TakePipelineStats), read by FlushShaderStorage on the UI thread.
   std::atomic<size_t> pipeline_count_{0};

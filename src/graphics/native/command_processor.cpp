@@ -34,6 +34,11 @@ REXCVAR_DEFINE_INT32(native_pipeline_creation_threads, -1, "GPU/Native",
                      "half the logical processors, at most 8; 0 creates them synchronously)")
     .range(-1, 32)
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_INT32(pipeline_wait_budget_ms, 4, "GPU",
+                     "With async shader compilation: how long per frame draws may wait for a "
+                     "pipeline still being created before they are skipped (0 = skip at once)")
+    .range(0, 50)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DECLARE(bool, present_use_actual_aspect);
 REXCVAR_DECLARE(bool, readback_memexport_fast);
 REXCVAR_DECLARE(std::string, resolution);
@@ -598,6 +603,7 @@ void NativeCommandProcessor::ShutdownContext() {
   }
   pipeline_count_ = 0;
   saved_pipeline_count_ = 0;
+  pipeline_wait_used_us_ = 0;
   color_resolve_.reset();
   depth_resolve_.reset();
   output_gamma_.reset();
@@ -1240,6 +1246,7 @@ void NativeCommandProcessor::ClearCachesKeepingPipelines(bool keep_pipelines) {
   target_cache_->Clear();
   view_purger_.context = &draw_bindings_;
   InvalidateConstantState();
+  pipeline_wait_used_us_ = 0;
 }
 
 bool NativeCommandProcessor::EnsureSharedVertexRange(uint32_t address, uint32_t size) {
@@ -2582,11 +2589,14 @@ size_t NativeCommandProcessor::AddPendingPass(const DrawInput& input,
                                               const PreuploadedConstants* preuploaded_constants) {
   auto& pass = pending_passes_.emplace_back(*vulkan_device_, vma_allocator_);
   const uint32_t shared_count = uint32_t(1) << translator_->GetSharedMemoryStorageBufferCountLog2();
+  // Without async shader compilation the draw creates its pipeline on this thread, before Record.
+  PipelineCreationQueue* const pipeline_creation =
+      REXCVAR_GET(async_shader_compilation) ? pipeline_creation_.get() : nullptr;
   if (!pass.Initialize(input, index_binding, inline_indices, vertex, pixel, shared_count,
                        pipeline_cache_, pipelines_, draw_bindings_, *draw_uploads_, clock_.next,
                        clock_.retired, guest_frame_count() + 1,
                        DrawBindings::kPendingTextureSetSlot, shared_vertex_buffer,
-                       pipeline_creation_.get(), &pipeline_cache_mutex_, preuploaded_constants,
+                       pipeline_creation, &pipeline_cache_mutex_, preuploaded_constants,
                        depth_resolve_.get(), &pending_texture_ops_)) {
     pending_passes_.pop_back();
     return SIZE_MAX;
@@ -4261,17 +4271,28 @@ bool NativeCommandProcessor::RecordDraws(std::span<const FrameCommand> commands,
   vk.vkCmdBeginRendering(command_buffer_, &rendering);
   DrawRenderState state;
   uint32_t recorded_draws = 0;
+  // Bound how long this frame's draws may block on pipelines still being created.
+  const bool wait_budget = REXCVAR_GET(async_shader_compilation) && pipeline_creation_;
+  const uint64_t budget_us =
+      wait_budget ? uint64_t(REXCVAR_GET(pipeline_wait_budget_ms)) * 1000 : 0;
   for (const auto& command : commands) {
     auto& pass = pending_passes_[std::get<QueuedDraw>(command).pass_index];
-    const bool recorded = pass.Record(command_buffer_, attachment_extent, state);
+    std::optional<uint64_t> max_wait_us;
+    if (wait_budget) {
+      max_wait_us = pipeline_wait_used_us_ < budget_us ? budget_us - pipeline_wait_used_us_ : 0;
+    }
+    const bool recorded = pass.Record(command_buffer_, attachment_extent, state, max_wait_us);
     // Record waits for the pipeline if a creation thread is still making it; that block is what
     // pipeline_ms measures, whether or not the draw could be recorded.
     const uint64_t wait_us = pass.TakePipelineWaitNs() / 1000;
     stats_.pipeline_us += wait_us;
     stats_.pipeline_max_us = std::max(stats_.pipeline_max_us, wait_us);
+    if (wait_budget) {
+      pipeline_wait_used_us_ += wait_us;
+    }
     if (!recorded) {
-      // Its pipeline could not be created, so the draw is dropped as when the pipeline failed
-      // while the draw was queued.
+      // Its pipeline could not be created (or was still being created at the deadline), so the
+      // draw is dropped as when the pipeline failed while the draw was queued.
       ++stats_.draws_dropped;
       continue;
     }
@@ -4645,6 +4666,8 @@ void NativeCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t width,
     // On another thread: the GPU worker does not wait for the file in the middle of a frame.
     SavePipelineCache(true);
   }
+  // A new frame gets the whole pipeline_wait_budget_ms again.
+  pipeline_wait_used_us_ = 0;
   if (!frame_timing_.is_open()) {
     return;
   }

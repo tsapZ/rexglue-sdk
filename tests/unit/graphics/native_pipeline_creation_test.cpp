@@ -226,6 +226,51 @@ TEST_CASE("Native pipeline wait wakes every waiter", "[gpu][native]") {
   CHECK(succeeded.load() == 2);
 }
 
+TEST_CASE("Native pipeline wait-for succeeds immediately when already done", "[gpu][native]") {
+  native::PendingPipeline job(MakeKey(0x5100));
+  job.Begin();
+  job.Complete(FakePipeline(0x1357), false, 3);
+  VkPipeline pipeline = VK_NULL_HANDLE;
+  uint64_t wait_ns = 123;
+  // The result is final, so a zero wait still succeeds without reading the clock.
+  CHECK(job.WaitFor(pipeline, wait_ns, 0));
+  CHECK(pipeline == FakePipeline(0x1357));
+  CHECK(wait_ns == 0);
+}
+
+TEST_CASE("Native pipeline wait-for times out and succeeds once complete", "[gpu][native]") {
+  native::PendingPipeline job(MakeKey(0x5200));
+  job.Begin();
+  VkPipeline pipeline = FakePipeline(0x1);
+  uint64_t wait_ns = 123;
+  // A zero budget reports not ready without locking or reading the clock.
+  CHECK_FALSE(job.WaitFor(pipeline, wait_ns, 0));
+  CHECK(pipeline == VK_NULL_HANDLE);
+  CHECK(wait_ns == 0);
+  // A short non-zero timeout expires while the job is still in flight.
+  pipeline = FakePipeline(0x1);
+  CHECK_FALSE(job.WaitFor(pipeline, wait_ns, 1000));
+  CHECK(pipeline == VK_NULL_HANDLE);
+  // A timeout leaves the job running for a later frame, not failed.
+  CHECK_FALSE(job.Failed());
+  job.Complete(FakePipeline(0x2468), false, 4);
+  CHECK(job.WaitFor(pipeline, wait_ns, 0));
+  CHECK(pipeline == FakePipeline(0x2468));
+  CHECK(wait_ns == 0);
+}
+
+TEST_CASE("Native pipeline wait-for reports a failed job with a zero budget", "[gpu][native]") {
+  native::PendingPipeline job(MakeKey(0x5300));
+  job.Begin();
+  job.Complete(VK_NULL_HANDLE, true, 5);
+  VkPipeline pipeline = FakePipeline(0x1);
+  uint64_t wait_ns = 123;
+  CHECK_FALSE(job.WaitFor(pipeline, wait_ns, 0));
+  CHECK(pipeline == VK_NULL_HANDLE);
+  CHECK(wait_ns == 0);
+  CHECK(job.Failed());
+}
+
 TEST_CASE("Native pipeline stats are taken once", "[gpu][native]") {
   native::PendingPipeline job(MakeKey(0x6000));
   job.Begin();
