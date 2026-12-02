@@ -355,6 +355,72 @@ TEST_CASE("Native resolved cube cache keys and face versions control re-uploads"
   CHECK(native::ShouldUploadResolvedCube(true, v1, v2));
 }
 
+TEST_CASE("Native resolved cube fast slot populates only after the copy uploads",
+          "[gpu][native]") {
+  // The draw that re-resolved a face queues the cube copy and must take the
+  // slow path; once IssueDraw marks the cache uploaded, later draws hit it.
+  CHECK_FALSE(native::CanUseResolvedDependentFastSlot(true, false, true));
+  CHECK(native::CanUseResolvedDependentFastSlot(false, true, true));
+  // A cached image that never uploaded or has no view is never used directly.
+  CHECK_FALSE(native::CanUseResolvedDependentFastSlot(false, false, true));
+  CHECK_FALSE(native::CanUseResolvedDependentFastSlot(false, true, false));
+}
+
+TEST_CASE("Native resolve updates invalidate dependent fast slots", "[gpu][native]") {
+  int face_a = 0;
+  int face_b = 0;
+  int unrelated = 0;
+  const std::array<int*, 6> faces{&face_a, &face_b, &face_a, &face_b, &face_a, &face_b};
+  // Updating either backing face invalidates the cube copied from all six.
+  CHECK(native::RawFetchDependentReferencesResolve(faces.data(), 6, &face_a));
+  CHECK(native::RawFetchDependentReferencesResolve(faces.data(), 6, &face_b));
+  CHECK_FALSE(native::RawFetchDependentReferencesResolve(faces.data(), 6, &unrelated));
+
+  const std::array<int*, 1> crop{&face_a};
+  CHECK(native::RawFetchDependentReferencesResolve(crop.data(), 1, &face_a));
+  CHECK_FALSE(native::RawFetchDependentReferencesResolve(crop.data(), 1, &face_b));
+
+  // A resolve published at an overlapping guest address invalidates a cube
+  // whose pointer match is absent, while an unrelated address stays warm.
+  const native::RawFetchSlotGuestRanges cube_ranges{0x300000, 0x60000, 0, 0};
+  const native::RawFetchSlotGuestRanges no_ranges{};
+  int* const none[1] = {nullptr};
+  CHECK(native::RawFetchDependentTouchesResolve(none, 0, &unrelated, cube_ranges, 0x310000,
+                                                0x100));
+  CHECK_FALSE(native::RawFetchDependentTouchesResolve(none, 0, &unrelated, no_ranges, 0x310000,
+                                                      0x100));
+  CHECK_FALSE(native::RawFetchDependentTouchesResolve(none, 0, &unrelated, cube_ranges, 0x900000,
+                                                      0x100));
+}
+
+TEST_CASE("Native dependent fast slots clear before their cached entry is erased",
+          "[gpu][native]") {
+  struct Entry {
+    uint32_t address;
+  };
+  struct Slot {
+    uint64_t epoch;
+    const Entry* cached_entry;
+  };
+  const Entry cube{0x300000};
+  const Entry other{0x400000};
+  std::array<Slot, 3> slots{{{1, &cube}, {1, nullptr}, {1, &other}}};
+  const std::array<const Entry*, 1> erased{&cube};
+  CHECK(native::RawFetchSlotBackedByEntry(slots[0], erased));
+  CHECK_FALSE(native::RawFetchSlotBackedByEntry(slots[1], erased));
+  CHECK_FALSE(native::RawFetchSlotBackedByEntry(slots[2], erased));
+  // The cache clears the slots before the map entry goes, so no slot is left
+  // pointing into freed storage.
+  for (auto& slot : slots) {
+    if (native::RawFetchSlotBackedByEntry(slot, erased)) {
+      slot.epoch = 0;
+    }
+  }
+  CHECK(slots[0].epoch == 0);
+  CHECK(slots[1].epoch == 1);
+  CHECK(slots[2].epoch == 1);
+}
+
 TEST_CASE("Native resolve rectangles use multisample tile dimensions", "[gpu][native]") {
   draw_util::ResolveInfo copy{};
   copy.depth_edram_info.pitch_tiles = 4;

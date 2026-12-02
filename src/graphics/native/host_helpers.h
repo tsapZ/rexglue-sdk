@@ -678,6 +678,48 @@ constexpr bool RawFetchSlotOverlapsRange(const RawFetchSlotGuestRanges& slot, ui
          RangesOverlap(start, length, slot.mip_start, slot.mip_length);
 }
 
+// Whether a dependent fast-cache slot (a resolved cube or crop) references one
+// of the resolves it was copied from.
+template <typename Resolve>
+constexpr bool RawFetchDependentReferencesResolve(const Resolve* const* resolves,
+                                                  uint8_t resolve_count, const Resolve* entry) {
+  for (uint8_t i = 0; i < resolve_count; ++i) {
+    if (resolves[i] == entry) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// A resolve re-published in place invalidates a dependent slot that copied it,
+// either by pointer or because the published guest range overlaps.
+template <typename Resolve>
+constexpr bool RawFetchDependentTouchesResolve(const Resolve* const* resolves,
+                                               uint8_t resolve_count, const Resolve* entry,
+                                               const RawFetchSlotGuestRanges& guest_ranges,
+                                               uint32_t start, uint32_t length) {
+  return RawFetchDependentReferencesResolve(resolves, resolve_count, entry) ||
+         RawFetchSlotOverlapsRange(guest_ranges, start, length);
+}
+
+// Whether a slot into a resolved cube or crop map points at `entry`, so it can
+// be cleared before that map entry is erased.
+template <typename Slot, typename EntryRange>
+constexpr bool RawFetchSlotBackedByEntry(const Slot& slot, EntryRange&& erased) {
+  for (const auto* entry : erased) {
+    if (slot.cached_entry == entry) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// A resolved cube or crop fast slot is only usable once the draw that queued
+// its copy has uploaded the cached image.
+constexpr bool CanUseResolvedDependentFastSlot(bool upload_cached, bool uploaded, bool has_view) {
+  return !upload_cached && uploaded && has_view;
+}
+
 // Clears the epoch of every slot whose backing guest memory overlaps
 // [start, start + length), so only the slots a texture or resolve change affects
 // fall through to the slow path. Slots with no guest backing (fallbacks) never

@@ -1079,6 +1079,9 @@ void NativeCommandProcessor::DrainMemoryInvalidations() {
   for (const auto& write : writes) {
     invalidations.emplace_back(write.start, write.length);
   }
+  // Coalescing first lets every invalidated cache walk the union of the written
+  // bytes once per batch instead of once per write.
+  CoalescePhysicalRanges(invalidations);
   for (const auto& [start, length] : invalidations) {
     if (index_cache_) {
       index_cache_->Invalidate(start, length);
@@ -1171,9 +1174,8 @@ void NativeCommandProcessor::DrainMemoryInvalidations() {
     }
     InvalidateSharedVertices(start, length);
   }
-  // Keep the other caches' notification order. The texture cache only needs
-  // the union of written bytes and can process it once before the next draw.
-  CoalescePhysicalRanges(invalidations);
+  // The texture cache keeps the per-write sequence numbers so a write that was
+  // armed before a resolve cannot erase it; only the ranges were coalesced.
   texture_cache_->InvalidateWrittenRanges(invalidations, writes);
   // Keep the scratch capacity, but drop the drained entries before it is swapped into the pending
   // list again.
@@ -3015,6 +3017,11 @@ bool NativeCommandProcessor::IssueCopy() {
   auto& published = resolved_images()
                         .insert_or_assign(dest_resolve_address, std::move(resolve_entry))
                         .first->second;
+  if (same_resolve_slot) {
+    // A resolve re-published in place keeps its slot but bumps its version, so
+    // dependent cube and crop fast slots must re-upload from the new texels.
+    texture_cache_->NotifyResolveUpdated(&published, guest_start, guest_length);
+  }
   {
     // Write callbacks run under the global critical region. Publishing the resolved pages,
     // numbering the resolve and arming the watch under it orders every guest write before or
