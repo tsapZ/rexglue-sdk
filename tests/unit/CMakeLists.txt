@@ -3,6 +3,7 @@
 add_executable(unit_tests
     test_memory.cpp
     memory/heap_allocation_test.cpp
+    memory/copy_and_swap_test.cpp
     kernel/object_table_test.cpp
     kernel/noncontroller_test.cpp
     core/cvar_test.cpp
@@ -23,11 +24,28 @@ add_executable(unit_tests
     input/input_assignment_test.cpp
     graphics/shader_constant_overrides_test.cpp
     graphics/edram_layout_test.cpp
+    graphics/native_helpers_test.cpp
     codegen/codegen_writer_test.cpp
     codegen/output_partition_test.cpp
     codegen/output_stamp_test.cpp
     codegen/gapfill_split_test.cpp
 )
+
+# The native renderer's Vulkan format/swizzle/sampler helpers need the Vulkan headers, which exist
+# only with REXGLUE_USE_VULKAN (off by default on Windows). The Vulkan-free helpers are tested
+# unconditionally in graphics/native_helpers_test.cpp.
+if(REXGLUE_USE_VULKAN)
+    target_sources(unit_tests PRIVATE
+        graphics/native_draw_test.cpp
+        graphics/native_pipeline_creation_test.cpp
+        # The pipeline creation queue and job state are pure thread code. The Vulkan call itself
+        # only runs through the queue's creator callback.
+        ${PROJECT_SOURCE_DIR}/src/graphics/native/pipeline_creation.cpp
+    )
+    # renderdoc_app.h, through the Vulkan device header pipeline_creation.cpp includes; not
+    # installed on Windows.
+    target_include_directories(unit_tests PRIVATE ${PROJECT_SOURCE_DIR}/thirdparty/renderdoc)
+endif()
 
 target_sources(unit_tests PRIVATE
     ${PROJECT_SOURCE_DIR}/src/rexglue/ui/ui.cpp
@@ -84,3 +102,73 @@ catch_discover_tests(unit_tests
         LABELS "unit"
         TIMEOUT 60
 )
+
+# The rexgpu-native SPIR-V headers must match their shader sources. Runs only where both
+# shader compilers are installed; regenerate with scripts/build_native_shaders.py.
+find_program(REXGLUE_GLSLC glslc)
+find_program(REXGLUE_GLSLANG_VALIDATOR glslangValidator)
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(REXGLUE_GLSLC AND REXGLUE_GLSLANG_VALIDATOR AND Python3_Interpreter_FOUND)
+    add_test(NAME unit.native_shaders_up_to_date
+        COMMAND ${Python3_EXECUTABLE} -I ${REXGLUE_ROOT}/scripts/build_native_shaders.py
+                --check --root ${REXGLUE_ROOT})
+    set_tests_properties(unit.native_shaders_up_to_date PROPERTIES LABELS "unit" TIMEOUT 60)
+endif()
+
+# rexgpu-native units that need a Vulkan device (NativeTargetCache, ColorImage). The plugin
+# hides its symbols, so the units are compiled into their own test executable. A test skips
+# when no Vulkan device is available; where Mesa's lavapipe is installed, the tests run on it
+# so results do not depend on the host GPU. Built with the plugin (REXGLUE_BUILD_NATIVE_GPU).
+if(REXGLUE_BUILD_NATIVE_GPU)
+    add_executable(native_vulkan_tests
+        graphics/native_vulkan_test.cpp
+        ${PROJECT_SOURCE_DIR}/src/graphics/native/color_image.cpp
+        ${PROJECT_SOURCE_DIR}/src/graphics/native/target_cache.cpp
+        ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/shader.cpp
+    )
+    target_include_directories(native_vulkan_tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/include
+        ${PROJECT_SOURCE_DIR}/src
+        ${PROJECT_SOURCE_DIR}/src/graphics/native
+        # renderdoc_app.h, through the Vulkan headers of rex/ui; not installed on Windows.
+        ${PROJECT_SOURCE_DIR}/thirdparty/renderdoc
+        ${CMAKE_CURRENT_SOURCE_DIR}
+    )
+    target_link_libraries(native_vulkan_tests PRIVATE
+        rexruntime
+        xxHash::xxhash
+        Vulkan::Headers
+        glslang::SPIRV
+        GPUOpen::VulkanMemoryAllocator
+        Catch2::Catch2WithMain
+    )
+    target_compile_options(native_vulkan_tests PRIVATE
+        -UTRACY_ENABLE -UREXGLUE_ENABLE_PROFILING
+        -UREXGLUE_ENABLE_PERF_COUNTERS -UREXGLUE_PROFILE_GUEST_FUNCTIONS
+    )
+    set_target_properties(native_vulkan_tests PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY $<TARGET_FILE_DIR:rexruntime>
+    )
+    if(UNIX AND NOT APPLE)
+        set_target_properties(native_vulkan_tests PROPERTIES
+            INSTALL_RPATH "$ORIGIN"
+            BUILD_WITH_INSTALL_RPATH ON
+        )
+    endif()
+    set(REXGLUE_NATIVE_VULKAN_TEST_ENV "")
+    foreach(lvp_icd /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+                    /usr/share/vulkan/icd.d/lvp_icd.aarch64.json)
+        if(EXISTS ${lvp_icd} AND NOT REXGLUE_NATIVE_VULKAN_TEST_ENV)
+            set(REXGLUE_NATIVE_VULKAN_TEST_ENV "VK_DRIVER_FILES=${lvp_icd}")
+        endif()
+    endforeach()
+    # Labels: "unit" plus the test tags (gpu, native, vulkan), so `ctest -L vulkan` selects them.
+    catch_discover_tests(native_vulkan_tests
+        TEST_PREFIX "vulkan."
+        ADD_TAGS_AS_LABELS
+        PROPERTIES
+            LABELS "unit"
+            TIMEOUT 120
+            ENVIRONMENT "${REXGLUE_NATIVE_VULKAN_TEST_ENV}"
+    )
+endif()

@@ -162,6 +162,10 @@ function(rexglue_configure_target target_name)
         elseif(TARGET rex::gpu-${_plugin})
             # Installed SDK import.
             set(_plugin_target rex::gpu-${_plugin})
+        elseif(_plugin STREQUAL "native")
+            message(FATAL_ERROR
+                "rexglue_configure_target: GPU plugin 'native' is not built; configure the SDK "
+                "with REXGLUE_BUILD_NATIVE_GPU=ON")
         else()
             message(FATAL_ERROR
                 "rexglue_configure_target: unknown GPU plugin '${_plugin}' "
