@@ -418,6 +418,10 @@ void BuilderContext::emit_mid_asm_hook() {
     else if (midAsmHook->second.jumpAddress != 0)
       println("\tgoto loc_{:X};", midAsmHook->second.jumpAddress);
   }
+
+  // A hook is a call like any other (control_flow.cpp forgets the mode after one): its body can call title code or
+  // change the floating point mode, so the next instruction that needs a mode sets it again (upstream 43c2983d).
+  csrState = CSRState::Unknown;
 }
 
 //=============================================================================
