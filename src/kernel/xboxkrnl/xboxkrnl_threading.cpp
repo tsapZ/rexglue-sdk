@@ -38,6 +38,12 @@
 #include <rex/system/xtypes.h>
 #include <rex/thread/atomic.h>
 #include <rex/thread/mutex.h>
+#include <rex/cvar.h>
+#include <rex/thread.h>
+
+REXCVAR_DEFINE_BOOL(guest_yield_backoff, true, "Kernel",
+                    "A guest thread that keeps calling NtYieldExecution for more than a millisecond naps 0.2 ms per "
+                    "call instead of spinning a host core (Core of Light #136); false: always yield at once");
 
 namespace rex::kernel::xboxkrnl {
 using namespace rex::system;
@@ -389,8 +395,18 @@ u32 KeDelayExecutionThread_entry(u32 processor_mode, u32 alertable, mapped_u64 i
   return result;
 }
 
+// A guest thread that waits by calling NtYieldExecution in a loop (Spyro's Adventure's game thread polls for its next
+// frame's resources this way: sub_826360F8 -> sub_82635A80, three tries and one yield per round). On the Xbox 360 a
+// spinning hardware thread cost nothing; here SwitchToThread returns at once when no other thread is ready, so such a
+// wait ran a host core at full speed: 235 of 400 stack samples of SSA's Game Master at a 60 FPS cap were this loop, the
+// thread at 94 % of a core (Core of Light #136, a Steam Deck's fan at 5300 rpm at 60 FPS; 2026-12-03).
+// rex::thread::BackoffYield keeps the first millisecond of a wait a plain yield and naps after that.
 u32 NtYieldExecution_entry() {
-  rex::thread::MaybeYield();
+  if (REXCVAR_GET(guest_yield_backoff)) {
+    rex::thread::BackoffYield();
+  } else {
+    rex::thread::MaybeYield();
+  }
   return X_STATUS_SUCCESS;
 }
 
