@@ -120,25 +120,26 @@ void Sleep(std::chrono::microseconds duration);
 void Nap(std::chrono::microseconds duration);
 
 // A yield inside a guest's wait loop (NtYieldExecution; Core of Light #136, 2026-12-03: Spyro's Adventure's game
-// thread polled with a yield per round and ran a host core at 94 % at a 60 FPS cap). The first millisecond of a wait
-// yields as MaybeYield does, so short waits stay as quick; after that each call naps 0.2 ms. A gap of more than
-// 0.5 ms since the thread's last call starts a new wait.
+// thread polled with a yield per round and ran a host core at 94 % at a 60 FPS cap). Only a pure poll naps: the
+// guest's own time between two calls (from the end of one yield to the next call) is a few microseconds there, while
+// a loop that does real work between yields (a worker handing off, a spinlock taken again after some work) has more
+// than kNewWait and starts a new wait each time, so it only ever yields as MaybeYield does. A poll yields for its
+// first millisecond as before, so short waits stay as quick; after that each call naps 0.2 ms.
 inline void BackoffYield() {
   using Clock = std::chrono::steady_clock;
-  constexpr auto kNewWait = std::chrono::microseconds(500);
+  constexpr auto kNewWait = std::chrono::microseconds(50);
   constexpr auto kYieldOnly = std::chrono::milliseconds(1);
   constexpr auto kNap = std::chrono::microseconds(200);
   static thread_local Clock::time_point start{};
   static thread_local Clock::time_point last{};
   const Clock::time_point now = Clock::now();
   if (now - last > kNewWait) start = now;
-  last = now;
   if (now - start < kYieldOnly) {
     MaybeYield();
-    return;
+  } else {
+    Nap(kNap);
   }
-  Nap(kNap);
-  last = Clock::now();  // the nap isn't a gap: the next call goes on with this wait
+  last = Clock::now();  // the yield or nap itself isn't the guest's time
 }
 template <typename Rep, typename Period>
 void Sleep(std::chrono::duration<Rep, Period> duration) {
