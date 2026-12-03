@@ -213,6 +213,11 @@ void Sleep(std::chrono::microseconds duration) {
 // TODO(bwrsandman) Implement by allowing alert interrupts from IO operations
 thread_local bool alertable_state_ = false;
 bool DispatchCurrentThreadUserCallback();
+void Nap(std::chrono::microseconds duration) {
+  // nanosleep keeps microseconds here (no timer tick to round to).
+  Sleep(duration);
+}
+
 SleepResult AlertableSleep(std::chrono::microseconds duration) {
   alertable_state_ = true;
   auto deadline = std::chrono::steady_clock::now() + duration;
