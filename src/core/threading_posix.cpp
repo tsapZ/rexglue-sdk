@@ -210,6 +210,11 @@ void Sleep(std::chrono::microseconds duration) {
   } while (ret == -1 && errno == EINTR);
 }
 
+void Nap(std::chrono::microseconds duration) {
+  // nanosleep keeps microseconds here (no timer tick to round to).
+  Sleep(duration);
+}
+
 // TODO(bwrsandman) Implement by allowing alert interrupts from IO operations
 thread_local bool alertable_state_ = false;
 bool DispatchCurrentThreadUserCallback();

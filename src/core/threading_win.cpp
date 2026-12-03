@@ -101,6 +101,32 @@ void Sleep(std::chrono::microseconds duration) {
   }
 }
 
+void Nap(std::chrono::microseconds duration) {
+  // One timer per thread, made on its first nap and closed when the thread ends (Windows 10 1803+ has
+  // high-resolution waitable timers). Without one a nap is a yield, as before the back-off; a plain timer would wait a
+  // whole tick (up to 15.6 ms), too long for a game thread's wait.
+  struct NapTimer {
+    HANDLE handle =
+        CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    ~NapTimer() {
+      if (handle) CloseHandle(handle);
+    }
+  };
+  thread_local NapTimer timer;
+  LARGE_INTEGER due;
+  due.QuadPart = -static_cast<LONGLONG>(duration.count()) * 10;  // relative, in 100 ns units
+  if (timer.handle && SetWaitableTimerEx(timer.handle, &due, 0, nullptr, nullptr, nullptr, 0)) {
+    WaitForSingleObject(timer.handle, INFINITE);
+    return;
+  }
+  static std::atomic<bool> told{false};
+  if (!told.exchange(true)) {
+    spdlog::warn("No high-resolution waitable timer (error 0x{:08X}): guest wait loops yield instead of napping",
+                 GetLastError());
+  }
+  MaybeYield();
+}
+
 SleepResult AlertableSleep(std::chrono::microseconds duration) {
   if (SleepEx(static_cast<DWORD>(duration.count() / 1000), TRUE) == WAIT_IO_COMPLETION) {
     return SleepResult::kAlerted;
