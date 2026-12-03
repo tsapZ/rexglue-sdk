@@ -402,10 +402,44 @@ u32 KeDelayExecutionThread_entry(u32 processor_mode, u32 alertable, mapped_u64 i
 // thread at 94 % of a core (Core of Light #136, a Steam Deck's fan at 5300 rpm at 60 FPS; 2026-12-03).
 // rex::thread::BackoffYield keeps the first millisecond of a wait a plain yield and naps after that.
 u32 NtYieldExecution_entry() {
+  // TEMP DIAG (test/yield-gap-diag only, never shipped): per thread, the guest's own time between two calls (end of
+  // one yield to the next call) in buckets, every 5 s, to pick BackoffYield's kNewWait.
+  using DiagClock = std::chrono::steady_clock;
+  struct GapDiag {
+    DiagClock::time_point last_end{};
+    DiagClock::time_point window{};
+    uint64_t buckets[9] = {};
+    uint64_t yield_us = 0;
+  };
+  static thread_local GapDiag diag;
+  const DiagClock::time_point call = DiagClock::now();
+  if (diag.window == DiagClock::time_point{}) diag.window = call;
+  if (diag.last_end != DiagClock::time_point{}) {
+    const auto gap = std::chrono::duration_cast<std::chrono::microseconds>(call - diag.last_end).count();
+    static constexpr long long kEdges[8] = {2, 5, 10, 20, 50, 100, 500, 1000};
+    int b = 0;
+    while (b < 8 && gap >= kEdges[b]) ++b;
+    ++diag.buckets[b];
+  }
   if (REXCVAR_GET(guest_yield_backoff)) {
     rex::thread::BackoffYield();
   } else {
     rex::thread::MaybeYield();
+  }
+  diag.last_end = DiagClock::now();
+  diag.yield_us += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(diag.last_end - call).count());
+  if (diag.last_end - diag.window >= std::chrono::seconds(5)) {
+    const auto* t = rex::system::XThread::GetCurrentThread();
+    uint64_t n = 0;
+    for (uint64_t c : diag.buckets) n += c;
+    REXKRNL_WARN(
+        "YIELD GAP DIAG thread {:08X}: {} calls, in yield {} ms; gaps us <2 {} | <5 {} | <10 {} | <20 {} | <50 {} | "
+        "<100 {} | <500 {} | <1000 {} | more {}",
+        t ? t->thread_id() : 0u, n, diag.yield_us / 1000, diag.buckets[0], diag.buckets[1], diag.buckets[2],
+        diag.buckets[3], diag.buckets[4], diag.buckets[5], diag.buckets[6], diag.buckets[7], diag.buckets[8]);
+    diag = GapDiag{};
+    diag.window = DiagClock::now();
+    diag.last_end = diag.window;
   }
   return X_STATUS_SUCCESS;
 }
