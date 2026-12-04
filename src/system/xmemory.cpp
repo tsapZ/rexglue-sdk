@@ -10,6 +10,7 @@
  */
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <utility>
 
@@ -2070,14 +2071,39 @@ bool PhysicalHeap::Decommit(uint32_t address, uint32_t size) {
   return BaseHeap::Decommit(address, size);
 }
 
+namespace heaprace {
+namespace {
+std::atomic<ReleaseWindowHook> release_window_hook{nullptr};
+std::atomic<void*> release_window_hook_context{nullptr};
+}  // namespace
+
+void SetReleaseWindowHook(ReleaseWindowHook hook, void* context) {
+  release_window_hook_context.store(context, std::memory_order_relaxed);
+  release_window_hook.store(hook, std::memory_order_release);
+}
+
+void CallReleaseWindowHook() {
+  ReleaseWindowHook hook = release_window_hook.load(std::memory_order_acquire);
+  if (hook) {
+    hook(release_window_hook_context.load(std::memory_order_relaxed));
+  }
+}
+}  // namespace heaprace
+
 bool PhysicalHeap::Release(uint32_t base_address, uint32_t* out_region_size) {
+  // A guest MmFreePhysicalMemory must be atomic against MmAllocatePhysicalMemoryEx
+  // on other threads. The parent (physical) release and this view's page-table
+  // release used to be two separately locked steps, with the invalidation
+  // callbacks in between. An Alloc in that window got the freed physical pages
+  // and pinned them in this view, and the late view release then wiped the new
+  // allocation. Alloc/AllocFixed/AllocRange hold heap_mutex_ across the parent
+  // alloc and the view pin, so hold it across both releases here too. The
+  // callbacks now run first, while the range is still allocated in both heaps
+  // (nobody can be handed these pages yet and the page table is still valid for
+  // the unprotect pass), and outside heap_mutex_ as before.
   auto global_lock = global_critical_region_.Acquire();
 
   uint32_t parent_base_address = GetPhysicalAddress(base_address);
-  if (!parent_heap_->Release(parent_base_address, out_region_size)) {
-    REXSYS_ERROR("PhysicalHeap::Release failed due to parent heap failure");
-    return false;
-  }
 
   // Must invalidate here because the range being released may be reused in
   // another mapping of physical memory - but callback flags are set in each
@@ -2087,10 +2113,30 @@ bool PhysicalHeap::Release(uint32_t base_address, uint32_t* out_region_size) {
   // state of the allocator as of February 24th, 2020). If memory is invalidated
   // in Alloc instead, Alloc won't be aware of callbacks enabled in other heaps,
   // thus callback handlers will keep considering this range valid forever.
+  // As before, no callbacks for a double/bogus free: only when the parent holds
+  // a region starting here (what parent_heap_->Release below checks).
+  HeapAllocationInfo parent_info;
   uint32_t region_size;
-  if (QuerySize(base_address, &region_size)) {
+  if (parent_heap_->QueryRegionInfo(parent_base_address, &parent_info) && parent_info.state &&
+      parent_info.allocation_base == (parent_base_address & ~(parent_heap_->page_size() - 1)) &&
+      QuerySize(base_address, &region_size) && region_size) {
     TriggerCallbacks(std::move(global_lock), base_address, region_size, true, true);
   }
+  // TriggerCallbacks drops the global lock it was given; drop it in the other
+  // case too, so the locks below are exactly PhysicalHeap::Alloc's.
+  if (global_lock.owns_lock()) {
+    global_lock.unlock();
+  }
+
+  // Same order as PhysicalHeap::Alloc: [reconcile] -> heap_mutex_ -> parent.
+  auto reconcile_lock = AcquireHostPageReconcileLock();
+  std::lock_guard<std::recursive_mutex> heap_lock(heap_mutex_);
+
+  if (!parent_heap_->Release(parent_base_address, out_region_size)) {
+    REXSYS_ERROR("PhysicalHeap::Release failed due to parent heap failure");
+    return false;
+  }
+  heaprace::CallReleaseWindowHook();
 
   return BaseHeap::Release(base_address, out_region_size);
 }
