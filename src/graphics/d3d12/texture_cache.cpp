@@ -3125,6 +3125,8 @@ bool D3D12TextureCache::DumpOrReplaceTexture(D3D12Texture& texture, uint64_t* pr
   if (patch_size && HasTexturePatch(hash)) {
     job.patch_source = std::move(linear);
     job.hash = hash;
+    job.patched = true;
+    job.generation = patch_generation_;
   } else {
     if (replace_dir.empty() || family == kFamily8888) return false;
     const auto& index = ReplacementIndex();
@@ -3260,6 +3262,8 @@ bool D3D12TextureCache::MakeReplacement(const ReplacementJob& job, ReplacementRe
   out.upload->Unmap(0, nullptr);
   out.key = job.key;
   out.hash = job.hash;
+  out.patched = job.patched;
+  out.generation = job.generation;
   out.name = job.name;
   out.guest_width = job.width;
   out.guest_height = job.height;
@@ -3339,8 +3343,8 @@ void D3D12TextureCache::ReplacementWorker() {
 // replacement and loads again, so the patch runs once more with what it draws now; a texture whose
 // patch gave nothing before is looked at again too. The replacement's resources are retired like
 // those of a texture the guest wrote other data into (frames under way may still read them); a
-// replacement still being made for the old request is dropped when it comes (its hash is no longer
-// the checked one). Both levels load again: the fresh resource RevertReplacement makes is empty.
+// patch still being drawn for the old request is dropped when it comes (ApplyReadyReplacements
+// compares its generation). Both levels load again: the fresh resource RevertReplacement makes is empty.
 void D3D12TextureCache::RefreshPatchedTextures() {
   const uint32_t generation = TexturePatchGeneration();
   if (generation == patch_generation_) return;
@@ -3382,6 +3386,9 @@ void D3D12TextureCache::ApplyReadyReplacements() {
     if (texture.replaced_mip_levels()) continue;
     // The guest may have put other data into the texture since the file was queued.
     if (!texture.checked_hash_valid || texture.checked_hash != result.hash) continue;
+    // A patch drawn before a RefreshTexturePatches: its texture was queued again since, for the
+    // same guest data (same hash), and this older picture would win.
+    if (result.patched && result.generation != patch_generation_) continue;
     ApplyReplacement(texture, result, true);
     applied = true;
   }

@@ -360,6 +360,9 @@ class D3D12TextureCache final : public TextureCache {
     int family = -1;
     uint32_t width = 0, height = 0;
     std::string name;
+    // A patch's: RefreshTexturePatches' count when it was queued (an older one is dropped).
+    bool patched = false;
+    uint32_t generation = 0;
   };
   struct ReplacementResult {
     TextureKey key;
@@ -370,6 +373,8 @@ class D3D12TextureCache final : public TextureCache {
     uint64_t make_us = 0;
     // The hash of the guest data this was made for (a texture may get other data meanwhile).
     uint64_t hash = 0;
+    bool patched = false;
+    uint32_t generation = 0;
   };
   bool MakeReplacement(const ReplacementJob& job, ReplacementResult& out) const;
   void ApplyReplacement(D3D12Texture& texture, ReplacementResult& result, bool in_use);
