@@ -833,6 +833,39 @@ void TextureCache::Texture::WatchCallback(
   }
 }
 
+void TextureCache::Texture::MarkOutdated(
+    [[maybe_unused]] const std::unique_lock<std::recursive_mutex>& global_lock) {
+  // A watch left behind would call back into this texture after it's gone; the destructor only
+  // removes the ones it still knows.
+  if (base_watch_handle_) {
+    texture_cache().shared_memory().UnwatchMemoryRange(base_watch_handle_);
+    base_watch_handle_ = nullptr;
+  }
+  if (mips_watch_handle_) {
+    texture_cache().shared_memory().UnwatchMemoryRange(mips_watch_handle_);
+    mips_watch_handle_ = nullptr;
+  }
+  uint32_t mask = 0;
+  if (GetGuestBaseSize()) {
+    base_outdated_ = true;
+    mask |= kOutdatedBitBase;
+  }
+  if (GetGuestMipsSize()) {
+    mips_outdated_ = true;
+    mask |= kOutdatedBitMips;
+  }
+  outdated_mask_.fetch_or(mask, std::memory_order_release);
+  texture_cache_.texture_became_outdated_.store(true, std::memory_order_release);
+}
+
+void TextureCache::ForEachTexture(const std::function<void(Texture&)>& visit) {
+  for (auto& entry : textures_) visit(*entry.second);
+}
+
+void TextureCache::MarkTextureOutdated(Texture& texture) {
+  texture.MarkOutdated(global_critical_region_.Acquire());
+}
+
 void TextureCache::ForEachTextureAtBasePage(uint32_t base_page,
                                             const std::function<void(Texture&)>& visit) {
   auto range = textures_by_base_page_.equal_range(base_page);

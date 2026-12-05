@@ -377,6 +377,9 @@ class D3D12TextureCache final : public TextureCache {
   void QueueReplacement(ReplacementJob job);
   void ReplacementWorker();
   void ApplyReadyReplacements();
+  // RefreshTexturePatches (texture_patch.h): each request once, at the start of a frame.
+  void RefreshPatchedTextures();
+  uint32_t patch_generation_ = 0;
   void StopReplacementWorkers();
   std::mutex replacement_mutex_;
   std::condition_variable replacement_wake_;

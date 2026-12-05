@@ -24,6 +24,12 @@ using TexturePatch = bool (*)(uint64_t hash, uint32_t width, uint32_t height, co
 void RegisterTexturePatch(uint64_t hash, uint32_t width, uint32_t height, TexturePatch fn,
                           void* user);
 void ClearTexturePatches();
+// Every texture a patch was looked for loads again at the texture cache's next frame, so its patch
+// runs once more (button prompts that follow the controller used last draw another style then).
+// Any thread. A texture whose patch gave nothing before gets one now if it gives one.
+void RefreshTexturePatches();
+// Counts RefreshTexturePatches' requests; the texture cache compares it once a frame.
+uint32_t TexturePatchGeneration();
 // Without any, the texture cache skips this entirely.
 bool HasTexturePatches();
 bool HasTexturePatchSize(uint32_t width, uint32_t height);

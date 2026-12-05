@@ -787,6 +787,7 @@ void D3D12TextureCache::BeginSubmission(uint64_t new_submission_index) {
 void D3D12TextureCache::BeginFrame() {
   TextureCache::BeginFrame();
   ReleaseRetiredReplacements();
+  RefreshPatchedTextures();
   ApplyReadyReplacements();
 
   std::memset(unsupported_format_features_used_, 0, sizeof(unsupported_format_features_used_));
@@ -3332,6 +3333,36 @@ void D3D12TextureCache::ReplacementWorker() {
       replacement_results_ready_.store(true, std::memory_order_relaxed);
     }
   }
+}
+
+// RefreshTexturePatches: every texture a patch was looked for (its checked hash has one) drops its
+// replacement and loads again, so the patch runs once more with what it draws now; a texture whose
+// patch gave nothing before is looked at again too. The replacement's resources are retired like
+// those of a texture the guest wrote other data into (frames under way may still read them); a
+// replacement still being made for the old request is dropped when it comes (its hash is no longer
+// the checked one). Both levels load again: the fresh resource RevertReplacement makes is empty.
+void D3D12TextureCache::RefreshPatchedTextures() {
+  const uint32_t generation = TexturePatchGeneration();
+  if (generation == patch_generation_) return;
+  patch_generation_ = generation;
+  const uint64_t submission = command_processor_.GetCurrentSubmission();
+  size_t count = 0;
+  ForEachTexture([&](Texture& found) {
+    D3D12Texture& texture = static_cast<D3D12Texture&>(found);
+    if (!texture.checked_hash_valid || !HasTexturePatch(texture.checked_hash)) return;
+    if (texture.replaced_mip_levels()) {
+      std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> retired;
+      if (!texture.RevertReplacement(retired)) return;  // keeps the old picture rather than none
+      for (auto& resource : retired) retired_replacements_.emplace_back(submission, std::move(resource));
+    }
+    texture.files_checked = false;
+    texture.checked_hash_valid = false;
+    MarkTextureOutdated(texture);
+    ++count;
+  });
+  // The bindings hold descriptors of the old resources.
+  if (count) ResetTextureBindings();
+  REXGPU_INFO("Texture patches: {} texture(s) load again for their patches", count);
 }
 
 void D3D12TextureCache::ApplyReadyReplacements() {
