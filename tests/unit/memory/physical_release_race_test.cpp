@@ -54,16 +54,19 @@ struct CallbackCtx {
   bool b_ok = false;
   bool joined = false;
   int calls = 0;
+  // Kept here, not in the callback: a std::async future's destructor waits for its thread, so a
+  // deadlocked Alloc would hang the whole run there instead of failing `joined` (code review).
+  std::future<bool> alloc{};
 };
 
 std::pair<uint32_t, uint32_t> InjectAllocCallback(void* context, uint32_t physical_address_start,
                                                   uint32_t length, bool /*exact_range*/) {
   auto& c = *static_cast<CallbackCtx*>(context);
   if (c.calls++ == 0) {
-    auto f = std::async(std::launch::async,
-                        [&c] { return c.heap->Alloc(kSize, 4096, kAT, kRW, true, &c.b); });
-    c.joined = f.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
-    c.b_ok = c.joined && f.get();
+    c.alloc = std::async(std::launch::async,
+                         [&c] { return c.heap->Alloc(kSize, 4096, kAT, kRW, true, &c.b); });
+    c.joined = c.alloc.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+    c.b_ok = c.joined && c.alloc.get();
   }
   return {physical_address_start, length};
 }
@@ -84,8 +87,9 @@ void InjectAllocWindow(void* context) {
                          [&c] { return c.heap->Alloc(kSize, 4096, kAT, kRW, true, &c.b); });
     // Old code: nothing blocks the Alloc, it is done within microseconds. Fixed code: it waits for
     // heap_mutex_, which this thread holds until Release returns, so it can never finish here.
+    // 300 ms is still far above the old code's microseconds, and every passing run waits it out.
     c.finished_in_window =
-        c.alloc.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+        c.alloc.wait_for(std::chrono::milliseconds(300)) == std::future_status::ready;
   }
 }
 
@@ -95,7 +99,8 @@ TEST_CASE("PhysicalHeap::Release is atomic against an Alloc from an invalidation
           "[memory][physical][heaprace]") {
   if (rex::memory::page_size() > 4096) {
     // The fixed Release holds the global lock while calling back; Alloc takes it too on
-    // small-page hosts, so the injected Alloc would only time out there. Case 2 covers them.
+    // large-page hosts (host page > 4 KB: AcquireHostPageReconcileLock), so the injected Alloc
+    // would only time out there. Case 2 covers them.
     SKIP("host pages larger than 4 KB");
   }
   auto& memory = GetTestMemory();
