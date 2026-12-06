@@ -8,6 +8,7 @@
 
 #include <rex/platform.h>
 #include <rex/thread.h>
+#include <rex/thread/spin_pause.h>
 
 static_assert(REX_PLATFORM_WIN32, "This file is Windows-only");
 
@@ -91,6 +92,31 @@ void MaybeYield() {
 
 void SyncMemory() {
   MemoryBarrier();
+}
+
+// The cctpl back-off's Windows nap (spin_pause.h). A high-resolution waitable timer (Windows 10 1803
+// and later) sleeps one tick, about 0.5 ms, whatever shorter time is asked; a normal one or Sleep(1)
+// would take up to 15.6 ms. One timer per thread, made at the first nap. Without one: a yield, as
+// before.
+void GuestSpinNap() {
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+  struct NapTimer {
+    HANDLE handle = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                           TIMER_ALL_ACCESS);
+    ~NapTimer() {
+      if (handle) CloseHandle(handle);
+    }
+  };
+  static thread_local NapTimer timer;
+  LARGE_INTEGER due;
+  due.QuadPart = -500;  // 50 us from now, in 100 ns units; the timer rounds up to its tick
+  if (!timer.handle || !SetWaitableTimer(timer.handle, &due, 0, nullptr, nullptr, FALSE)) {
+    SwitchToThread();
+    return;
+  }
+  WaitForSingleObject(timer.handle, INFINITE);
 }
 
 void Sleep(std::chrono::microseconds duration) {

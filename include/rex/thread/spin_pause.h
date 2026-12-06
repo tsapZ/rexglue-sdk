@@ -9,9 +9,11 @@
 // A wait is the same cctpl reached again and again, with no pause of more than 50 us between two
 // steps and most of the time spent stepping. Its first 20 us only hint the CPU (a short wait stays
 // as fast as before); then the thread yields, and on POSIX a wait past 200 us sleeps 50 us per step.
-// Windows only yields (SwitchToThread): that helps only when other threads wait for the core, since
-// a timed sleep there lasts 1 to 15.6 ms depending on the timer resolution, far longer than these
-// waits are meant to be.
+// On Windows a yield (SwitchToThread) returns at once when no other thread wants the core, so the
+// wait still burns it (97 % of a core in a test, 2026-12-06), and Sleep(1) lasts up to 15.6 ms. A
+// wait past 1 ms there naps on a high-resolution waitable timer instead (GuestSpinNap): no CPU, but
+// its tick is about 0.5 ms (a 50, 100 or 250 us request all took ~535 us), so it may wake up to
+// 0.5 ms after the fence passed, which only a wait that already took 1 ms gets.
 //
 // Why the same site and the time spent stepping (a code review and a measurement in Spyro's
 // Adventure, 2026-12-06): its spinlock runs a delay with eight cctpl before every attempt, even an
@@ -52,6 +54,11 @@ inline void CpuRelaxHint() {
 #endif
 }
 
+#if defined(_WIN32)
+// One tick of a high-resolution waitable timer (threading_win.cpp); a yield where there is none.
+void GuestSpinNap();
+#endif
+
 // site: the guest address of the cctpl.
 inline void GuestSpinPause(uint32_t site) {
   using Clock = std::chrono::steady_clock;
@@ -83,7 +90,12 @@ inline void GuestSpinPause(uint32_t site) {
     return;
   }
 #if defined(_WIN32)
-  std::this_thread::yield();
+  constexpr Clock::duration kNapAfter = std::chrono::milliseconds(1);
+  if (waited < kNapAfter) {
+    std::this_thread::yield();
+  } else {
+    GuestSpinNap();
+  }
 #else
   constexpr Clock::duration kSleepAfter = std::chrono::microseconds(200);
   if (waited < kSleepAfter) {
