@@ -9,9 +9,12 @@ set(GENERATED_SOURCES
 {% if has_dll_modules and not is_dll %}    {{ cmake_var("CMAKE_CURRENT_LIST_DIR") }}/module_registry.cpp
 {% endif %}{% for file in recomp_files %}    {{ cmake_var("CMAKE_CURRENT_LIST_DIR") }}/{{ file }}
 {% endfor %})
-
+{% if not is_dll %}
 # The headers codegen writes, declared as its outputs too so a rewritten one
-# reaches the precompiled header and every object that includes it.
+# reaches the precompiled header and every object that includes it. Only the
+# entrypoint's: dll_targets.cmake includes each DLL module's sources.cmake and
+# keeps only GENERATED_SOURCES as it was.
 set(GENERATED_HEADERS
 {% for file in header_files %}    {{ cmake_var("CMAKE_CURRENT_LIST_DIR") }}/{{ file }}
 {% endfor %})
+{% endif %}
