@@ -223,6 +223,11 @@ bool ManifestConfig::WriteSdkVersionStamp(const std::filesystem::path& path,
   }
 
   if (stamp_idx) {
+    // Already right: the file stays as it is. A rewrite made it newer than the codegen's output, and the manifest
+    // is a dependency of the codegen command, so every build ran the codegen again (and git saw a change).
+    std::string_view current = lines[*stamp_idx];
+    if (!current.empty() && current.back() == '\r') current.remove_suffix(1);  // a CRLF file read on Linux
+    if (current == stamp_line) return true;
     lines[*stamp_idx] = stamp_line;
   } else if (project_header_idx) {
     lines.insert(lines.begin() + *project_header_idx + 1, stamp_line);
