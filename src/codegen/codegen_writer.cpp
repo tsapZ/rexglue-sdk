@@ -314,6 +314,18 @@ bool CodegenWriter::write(bool force) {
     for (size_t i = 0; i < buckets.size(); ++i) {
       recompFiles.push_back(fmt::format("{}_recomp.{}.cpp", projectName, i));
     }
+    // The headers written above, for the codegen step's outputs: a header the build doesn't know it
+    // makes is stat'ed once as the build starts, so a rewrite (a pch_h.inja change) left the old
+    // precompiled header in use and every recompiled file failed, and a changed header with
+    // unchanged sources would have left their objects stale.
+    auto& headerFiles = tmplData["header_files"];
+    headerFiles = nlohmann::json::array();
+    for (const char* kind : {"pch", "funcs", "init"}) {
+      headerFiles.push_back(fmt::format("{}_{}.h", projectName, kind));
+    }
+    for (size_t i = 0; i < buckets.size(); ++i) {
+      headerFiles.push_back(fmt::format("{}_funcs.{}.h", projectName, i));
+    }
     out = renderWithJson(registry, "codegen/sources_cmake", tmplData);
     SaveCurrentOutData("sources.cmake");
   }
