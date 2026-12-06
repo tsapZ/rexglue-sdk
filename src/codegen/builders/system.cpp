@@ -58,8 +58,9 @@ bool build_cctpl(BuilderContext& ctx) {
   // Xenon "thread priority low": guest code lowers it inside spin-wait delays so the core's other
   // hardware thread gets the cycles. Recompiled, such a wait ran a host core at full speed for as
   // long as it lasted; REX_SPIN_PAUSE (rex/thread/spin_pause.h) hints the CPU on a short wait and
-  // gives the core away on a long one (Core of Light #136: a Steam Deck's fan at full speed).
-  ctx.println("\tREX_SPIN_PAUSE();");
+  // gives the core away on a long one (Core of Light #136: a Steam Deck's fan at full speed). The
+  // cctpl's own address tells one wait (the same cctpl again and again) from separate ones.
+  ctx.println("\tREX_SPIN_PAUSE(0x{:08X});", ctx.base);
   return true;
 }
 
