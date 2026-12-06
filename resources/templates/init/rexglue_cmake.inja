@@ -57,6 +57,8 @@ endif()
 if(EXISTS "{{ cmake_var("CMAKE_CURRENT_SOURCE_DIR") }}/{{ entrypoint_out_dir }}/sources.cmake")
     include({{ entrypoint_out_dir }}/sources.cmake)
     set(REXGLUE_ENTRYPOINT_GENERATED_SOURCES {{ cmake_var("GENERATED_SOURCES") }})
+    # Empty with a sources.cmake from an SDK before the list: the outputs stay as they were.
+    set(REXGLUE_ENTRYPOINT_GENERATED_HEADERS {{ cmake_var("GENERATED_HEADERS") }})
     set(REXGLUE_ENTRYPOINT_INCLUDE_DIR "{{ cmake_var("CMAKE_CURRENT_SOURCE_DIR") }}/{{ entrypoint_out_dir }}")
 
     # Carried on the sources so they hold for whichever target compiles them.
@@ -116,10 +118,13 @@ endmacro()
 # Listing the sources as outputs orders any target that compiles them after
 # codegen, including one a project assembles itself rather than taking the
 # library rexglue_setup_target() builds. The stamp comes first: the DEPFILE
-# names it.
+# names it. The headers are outputs too: one the build doesn't know it makes is
+# looked at once as the build starts, so a rewritten precompiled header base was
+# never compiled anew and the recompiled files failed against the old one.
 add_custom_command(
     OUTPUT "{{ cmake_var("CMAKE_CURRENT_SOURCE_DIR") }}/{{ entrypoint_out_dir }}/codegen.build.stamp"
            {{ cmake_var("REXGLUE_ENTRYPOINT_GENERATED_SOURCES") }}
+           {{ cmake_var("REXGLUE_ENTRYPOINT_GENERATED_HEADERS") }}
     COMMAND $<TARGET_FILE:rex::rexglue> codegen {{ cmake_var("CMAKE_CURRENT_SOURCE_DIR") }}/{{ names.snake_case }}_manifest.toml
     DEPFILE "{{ cmake_var("CMAKE_CURRENT_SOURCE_DIR") }}/{{ entrypoint_out_dir }}/codegen.d"
     WORKING_DIRECTORY {{ cmake_var("CMAKE_CURRENT_SOURCE_DIR") }}
