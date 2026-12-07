@@ -10,6 +10,7 @@
  */
 
 #include <algorithm>
+#include <cctype>
 #include <cstdarg>
 #include <cstring>
 #include <set>
@@ -21,6 +22,9 @@
 #include <rex/graphics/pipeline/shader/translator.h>
 #include <rex/logging.h>
 #include <rex/math.h>
+
+REXCVAR_DECLARE(bool, draw_resolution_scaled_pixel_position_centered);
+REXCVAR_DECLARE(std::string, draw_resolution_scaled_pixel_position_corner_shaders);
 
 namespace rex::graphics {
 
@@ -599,6 +603,38 @@ ShaderTranslator::~ShaderTranslator() = default;
 void ShaderTranslator::Reset() {
   errors_.clear();
   std::memset(&previous_vfetch_full_, 0, sizeof(previous_vfetch_full_));
+}
+
+bool ShaderTranslator::PixelPositionCentered() const {
+  if (!REXCVAR_GET(draw_resolution_scaled_pixel_position_centered)) {
+    return false;
+  }
+  const std::string list = REXCVAR_GET(draw_resolution_scaled_pixel_position_corner_shaders);
+  const uint64_t hash = current_shader().ucode_data_hash();
+  size_t i = 0;
+  while (i < list.size()) {
+    // One hex number per entry; anything else separates entries, and an optional 0x is skipped.
+    while (i < list.size() && !std::isxdigit(static_cast<unsigned char>(list[i]))) {
+      ++i;
+    }
+    if (i + 1 < list.size() && list[i] == '0' && (list[i + 1] == 'x' || list[i + 1] == 'X')) {
+      i += 2;
+    }
+    uint64_t value = 0;
+    size_t digits = 0;
+    while (i < list.size() && std::isxdigit(static_cast<unsigned char>(list[i]))) {
+      const char c = list[i++];
+      value = (value << 4) | uint64_t(c <= '9' ? c - '0' : (c | 0x20) - 'a' + 10);
+      ++digits;
+    }
+    if (digits && value == hash) {
+      REXGPU_INFO("Shader {:016X}: pixel position at host pixel corners "
+                  "(draw_resolution_scaled_pixel_position_corner_shaders)",
+                  hash);
+      return false;
+    }
+  }
+  return true;
 }
 
 bool ShaderTranslator::TranslateAnalyzedShader(Shader::Translation& translation) {

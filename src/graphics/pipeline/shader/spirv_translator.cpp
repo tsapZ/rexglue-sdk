@@ -3211,6 +3211,10 @@ void SpirvShaderTranslator::StartFragmentShaderInMain() {
     // that adds the D3D9 half texel then reads a host pixel off: SSARecomp #40's ghost outline, on Vulkan
     // still (Core of Light #76). The first host pixel lands a little below 0 and is clamped: the sign
     // bits carry flags below.
+    // Per shader, as in dxbc_translator.cpp: draw_resolution_scaled_pixel_position_corner_shaders keeps the
+    // corner for passes that floor the position into a table index (Core of Light #205). Asked once, on the
+    // first scaled axis (a listed shader logs a line).
+    int centered = -1;
     auto unscale = [&](spv::Id position, uint32_t scale) -> spv::Id {
       if (scale <= 1) {
         return position;
@@ -3218,7 +3222,10 @@ void SpirvShaderTranslator::StartFragmentShaderInMain() {
       const float inverse = 1.0f / float(scale);
       position = builder_->createNoContractionBinOp(spv::OpFMul, type_float_, position,
                                                     builder_->makeFloatConstant(inverse));
-      if (REXCVAR_GET(draw_resolution_scaled_pixel_position_centered)) {
+      if (centered < 0) {
+        centered = PixelPositionCentered() ? 1 : 0;
+      }
+      if (centered) {
         position = builder_->createNoContractionBinOp(spv::OpFAdd, type_float_, position,
                                                       builder_->makeFloatConstant(0.5f * inverse - 0.5f));
         position = builder_->createBinBuiltinCall(type_float_, ext_inst_glsl_std_450_, GLSLstd450FMax,

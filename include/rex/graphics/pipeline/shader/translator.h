@@ -56,6 +56,12 @@ class ShaderTranslator {
   // modification bits.
   virtual uint32_t GetModificationRegisterCount() const { return xenos::kMaxShaderTempRegisters; }
 
+  // Whether a resolution-scaled pixel position is each host pixel's centre in guest pixels
+  // (draw_resolution_scaled_pixel_position_centered), not its corner: the option, unless the current
+  // shader is in draw_resolution_scaled_pixel_position_corner_shaders (flags.cpp). For both
+  // translators, so D3D12 and Vulkan read the same position.
+  bool PixelPositionCentered() const;
+
   // True if the current shader is a vertex shader.
   bool is_vertex_shader() const { return current_shader().type() == xenos::ShaderType::kVertex; }
   // True if the current shader is a pixel shader.

@@ -667,7 +667,9 @@ void DxbcShaderTranslator::StartPixelShader() {
       // Revert resolution scale - after truncating, so if the pixel position
       // is passed to tfetch (assuming the game doesn't round it by itself),
       // it will be sampled with higher resolution too.
-      if (REXCVAR_GET(draw_resolution_scaled_pixel_position_centered)) {
+      // Per shader (PixelPositionCentered): draw_resolution_scaled_pixel_position_corner_shaders keeps
+      // the corner for passes that floor the position into a table index (Core of Light #205).
+      if (PixelPositionCentered()) {
         // Each host pixel's centre in guest pixels, (i + 0.5) / scale - 0.5, so the host pixels of a
         // guest pixel average to its position. Its corner, i / scale, lay a quarter guest pixel
         // right of and below the centre at scale 2 (a third at 3): a pass that turns the position
