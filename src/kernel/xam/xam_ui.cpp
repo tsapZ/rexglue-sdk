@@ -52,8 +52,8 @@ using namespace rex::system;
 // We deliberately delay the XN_SYS_UI = false notification to give games time
 // to create a listener (if they're insane enough do this).
 
-extern std::atomic<int> xam_dialogs_shown_;
-// xam_input.cpp: the game's input is held from a dialog's first frame on and settled after it closes.
+// xam_input.cpp: they count the open dialogs (xam_dialogs_shown_); the game's input is held from a dialog's first
+// frame on and settled after it closes.
 void XamInputDialogOpened();
 void XamInputDialogClosed(bool shown);
 
@@ -90,9 +90,8 @@ X_RESULT xeXamDispatchDialog(T* dialog, std::function<X_RESULT(T*)> close_callba
     rex::thread::Fence fence;
     rex::ui::WindowedAppContext* app_context = REX_KERNEL_STATE()->emulator()->app_context();
     if (app_context) {
-      // Counted, and the game's input held, before the UI thread shows it: from the dialog's first frame on
-      // (xam_input.cpp, HideInputDuringDialog).
-      ++xam_dialogs_shown_;
+      // Counted (xam_dialogs_shown_), and the game's input held, before the UI thread shows it: from the dialog's
+      // first frame on (xam_input.cpp, HideInputDuringDialog).
       XamInputDialogOpened();
       const bool shown =
           app_context->CallInUIThreadSynchronous([&dialog, &fence]() { dialog->Then(&fence); });
@@ -102,7 +101,6 @@ X_RESULT xeXamDispatchDialog(T* dialog, std::function<X_RESULT(T*)> close_callba
         delete dialog;
       }
       XamInputDialogClosed(shown);
-      --xam_dialogs_shown_;
     } else {
       delete dialog;
     }
@@ -142,7 +140,6 @@ X_RESULT xeXamDispatchDialogEx(T* dialog,
     rex::thread::Fence fence;
     if (app_context) {
       // Counted, and the game's input held, before the UI thread shows it (see xeXamDispatchDialog).
-      ++xam_dialogs_shown_;
       XamInputDialogOpened();
       const bool shown =
           app_context->CallInUIThreadSynchronous([&dialog, &fence]() { dialog->Then(&fence); });
@@ -152,7 +149,6 @@ X_RESULT xeXamDispatchDialogEx(T* dialog,
         delete dialog;
       }
       XamInputDialogClosed(shown);
-      --xam_dialogs_shown_;
     } else {
       delete dialog;
     }

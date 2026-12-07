@@ -117,14 +117,21 @@ u32 XamInputGetCapabilitiesEx_entry(u32 unk, u32 user_index, u32 flags,
 //   key-up.
 // xam_ui.cpp calls XamInputDialogOpened / XamInputDialogClosed around each dialog, so this also holds when the game's
 // input thread is the one waiting on the dialog.
+extern std::atomic<int> xam_dialogs_shown_;  // xam_module.cpp; counted by XamInputDialogOpened / Closed
 namespace {
+// Reads per call: the keyboard driver's queue has no limit, so a drain goes on until it is empty (this many at most).
+constexpr int kMaxKeystrokesRead = 1 << 16;
 std::atomic<uint16_t> held_over_dialog[4] = {};
-// The packet numbers the game gets: the real one + an offset, so the one held during a dialog (the last before it
-// + 1) and the ones after it always differ.
-std::atomic<uint32_t> packet_returned[4] = {};
-std::atomic<uint32_t> packet_in_dialog[4] = {};
-std::atomic<uint32_t> packet_offset[4] = {};
-std::atomic<bool> packet_held[4] = {};
+// The packet numbers the game gets (under packet_mutex): the real one + an offset, so the one held during a dialog
+// (the last before it + 1) and the ones after it always differ.
+struct PacketState {
+  std::mutex mutex;
+  uint32_t returned = 0;
+  uint32_t in_dialog = 0;
+  uint32_t offset = 0;
+  bool held = false;
+};
+PacketState packets[4];
 // Under keystroke_mutex, per player, as bits of the pad keys VK_PAD_A 0x5800 .. 0x583F: the keys the game saw go down
 // and not yet up, the keys down at a dialog's end, and the key-ups a drain took for keys the game saw go down.
 std::mutex keystroke_mutex;
@@ -136,25 +143,31 @@ void HideInputDuringDialog(uint32_t user, X_INPUT_STATE& state) {
   if (user >= 4) {
     return;
   }
+  PacketState& p = packets[user];
   if (xeXamIsUIActive()) {
     held_over_dialog[user].store(0xFFFF);
     state.gamepad = rex::input::X_INPUT_GAMEPAD{};
     // One new packet for the neutral state, then no change: a game that skips repeated packets still sees the
     // release, and one that watches the number for activity sees none.
-    if (!packet_held[user].exchange(true)) {
-      packet_in_dialog[user].store(packet_returned[user].load() + 1);
+    std::lock_guard lock(p.mutex);
+    if (!p.held) {
+      p.held = true;
+      p.in_dialog = p.returned + 1;
     }
-    state.packet_number = packet_in_dialog[user].load();
+    state.packet_number = p.in_dialog;
     return;
   }
-  const uint32_t real_packet = state.packet_number;
-  if (packet_held[user].exchange(false)) {
-    // The first packet after a dialog is new to the game, whatever the real number did meanwhile.
-    packet_offset[user].store(packet_in_dialog[user].load() + 1 - real_packet);
+  {
+    std::lock_guard lock(p.mutex);
+    const uint32_t real_packet = state.packet_number;
+    if (p.held) {
+      // The first packet after a dialog is new to the game, whatever the real number did meanwhile.
+      p.held = false;
+      p.offset = p.in_dialog + 1 - real_packet;
+    }
+    p.returned = real_packet + p.offset;
+    state.packet_number = p.returned;
   }
-  const uint32_t packet = real_packet + packet_offset[user].load();
-  packet_returned[user].store(packet);
-  state.packet_number = packet;
   const uint16_t buttons = state.gamepad.buttons;
   // A released button is free again.
   const uint16_t held = uint16_t(held_over_dialog[user].fetch_and(buttons) & buttons);
@@ -228,7 +241,7 @@ X_RESULT ReadKeystroke(bool any, uint32_t user, uint32_t flags, X_INPUT_KEYSTROK
   if (xeXamIsUIActive()) {
     // EMPTY for a player who is there, DEVICE_NOT_CONNECTED as before for one who isn't.
     X_RESULT none = X_ERROR_EMPTY;
-    for (int i = 0; i < 256; ++i) {
+    for (int i = 0; i < kMaxKeystrokesRead; ++i) {
       const X_RESULT result = read(out);
       if (result != X_ERROR_SUCCESS) {
         if (i == 0) {
@@ -258,7 +271,7 @@ X_RESULT ReadKeystroke(bool any, uint32_t user, uint32_t flags, X_INPUT_KEYSTROK
       return X_ERROR_SUCCESS;
     }
   }
-  for (int i = 0; i < 256; ++i) {
+  for (int i = 0; i < kMaxKeystrokesRead; ++i) {
     const X_RESULT result = read(out);
     if (result != X_ERROR_SUCCESS || PassKey(*out)) {
       return result;
@@ -269,32 +282,44 @@ X_RESULT ReadKeystroke(bool any, uint32_t user, uint32_t flags, X_INPUT_KEYSTROK
 }
 }  // namespace
 
-// From xam_ui.cpp's dialog dispatch, right before a dialog is shown and right after it closed (still counted, so a
-// keystroke read meanwhile drops too). shown = false: the UI thread never showed it, nothing to settle.
+// From xam_ui.cpp's dialog dispatch, right before a dialog is shown and right after it closed. They count the open
+// dialogs (xam_dialogs_shown_, xeXamIsUIActive) themselves, under keystroke_mutex: only the first dialog opening and
+// the last one closing settle the input, and a keystroke read waits until a close is settled. Opening marks every
+// player's held buttons: the dialog takes the controller, so a button held through it counts again only when pressed
+// anew (also when the game's input thread is the one waiting on the dialog and never polls during it).
+// shown = false: the UI thread never showed the dialog; nothing held over it.
 void XamInputDialogOpened() {
-  for (auto& held : held_over_dialog) {
-    held.store(0xFFFF);
+  std::lock_guard lock(keystroke_mutex);
+  if (xam_dialogs_shown_.fetch_add(1) == 0) {
+    for (auto& held : held_over_dialog) {
+      held.store(0xFFFF);
+    }
   }
 }
 
 void XamInputDialogClosed(bool shown) {
-  if (!shown) {
-    for (auto& held : held_over_dialog) {
-      held.store(0);
-    }
-    return;
-  }
-  // Every player's queue drained here, at the close, not at the game's next read: a press after the close counts.
   auto* is = input_system();
   std::lock_guard lock(keystroke_mutex);
-  X_INPUT_KEYSTROKE key{};
-  for (uint32_t u = 0; u < 4; ++u) {
-    for (int i = 0; i < 256 && is->GetKeystroke(u, XINPUT_FLAG_GAMEPAD, &key) == X_ERROR_SUCCESS; ++i) {
-      if (TakeDroppedKey(key)) {
-        key_ups_owed[key.user_index] |= PadKeyBit(key);
+  if (xam_dialogs_shown_.load() == 1) {
+    if (!shown) {
+      for (uint32_t u = 0; u < 4; ++u) {
+        held_over_dialog[u].store(0);
+        keys_held_over_dialog[u] = 0;
+      }
+    } else {
+      // Every player's queue drained here, at the close, not at the game's next read: a press after the close counts.
+      X_INPUT_KEYSTROKE key{};
+      for (uint32_t u = 0; u < 4; ++u) {
+        for (int i = 0; i < kMaxKeystrokesRead && is->GetKeystroke(u, XINPUT_FLAG_GAMEPAD, &key) == X_ERROR_SUCCESS;
+             ++i) {
+          if (TakeDroppedKey(key)) {
+            key_ups_owed[key.user_index] |= PadKeyBit(key);
+          }
+        }
       }
     }
   }
+  xam_dialogs_shown_.fetch_sub(1);
 }
 
 // https://msdn.microsoft.com/en-us/library/windows/desktop/microsoft.directx_sdk.reference.xinputgetstate(v=vs.85).aspx
