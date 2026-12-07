@@ -10,6 +10,7 @@
  */
 
 #include <atomic>
+#include <chrono>
 #include <mutex>
 
 #include <rex/input/input.h>
@@ -122,6 +123,18 @@ namespace {
 // Reads per call: the keyboard driver's queue has no limit, so a drain goes on until it is empty (this many at most).
 constexpr int kMaxKeystrokesRead = 1 << 16;
 std::atomic<uint16_t> held_over_dialog[4] = {};
+// The time (steady clock, ms) by which a player's first poll after a dialog must come for held_over_dialog to count:
+// a player first polled later (player 2 pressing A to join a minute after) has nothing held over any more. 0 = none.
+std::atomic<int64_t> held_settle_by[4] = {};
+constexpr int64_t kHeldSettleMs = 500;
+// What XamInputDialogOpened found, put back by a XamInputDialogClosed(false) (a dialog never shown).
+uint16_t held_before_dialog[4] = {};
+uint64_t keys_held_before_dialog[4] = {};
+
+int64_t SteadyMs() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
 // The packet numbers the game gets (under packet_mutex): the real one + an offset, so the one held during a dialog
 // (the last before it + 1) and the ones after it always differ.
 struct PacketState {
@@ -145,7 +158,7 @@ void HideInputDuringDialog(uint32_t user, X_INPUT_STATE& state) {
   }
   PacketState& p = packets[user];
   if (xeXamIsUIActive()) {
-    held_over_dialog[user].store(0xFFFF);
+    // (held_over_dialog was set by XamInputDialogOpened.)
     state.gamepad = rex::input::X_INPUT_GAMEPAD{};
     // One new packet for the neutral state, then no change: a game that skips repeated packets still sees the
     // release, and one that watches the number for activity sees none.
@@ -167,6 +180,10 @@ void HideInputDuringDialog(uint32_t user, X_INPUT_STATE& state) {
     }
     p.returned = real_packet + p.offset;
     state.packet_number = p.returned;
+  }
+  const int64_t settle_by = held_settle_by[user].exchange(0);
+  if (settle_by && SteadyMs() > settle_by) {
+    held_over_dialog[user].store(0);  // first polled long after the close: a button down now is a new press
   }
   const uint16_t buttons = state.gamepad.buttons;
   // A released button is free again.
@@ -273,7 +290,13 @@ X_RESULT ReadKeystroke(bool any, uint32_t user, uint32_t flags, X_INPUT_KEYSTROK
   }
   for (int i = 0; i < kMaxKeystrokesRead; ++i) {
     const X_RESULT result = read(out);
-    if (result != X_ERROR_SUCCESS || PassKey(*out)) {
+    if (result == X_ERROR_SUCCESS && PassKey(*out)) {
+      return result;
+    }
+    if (result != X_ERROR_SUCCESS) {
+      if (i > 0) {
+        *out = X_INPUT_KEYSTROKE{};  // not the key dropped before
+      }
       return result;
     }
   }
@@ -286,13 +309,15 @@ X_RESULT ReadKeystroke(bool any, uint32_t user, uint32_t flags, X_INPUT_KEYSTROK
 // dialogs (xam_dialogs_shown_, xeXamIsUIActive) themselves, under keystroke_mutex: only the first dialog opening and
 // the last one closing settle the input, and a keystroke read waits until a close is settled. Opening marks every
 // player's held buttons: the dialog takes the controller, so a button held through it counts again only when pressed
-// anew (also when the game's input thread is the one waiting on the dialog and never polls during it).
-// shown = false: the UI thread never showed the dialog; nothing held over it.
+// anew (also when the game's input thread is the one waiting on the dialog and never polls during it), if the player
+// is polled within kHeldSettleMs of the close. The count goes up before the UI thread shows the dialog, so for a
+// dialog it fails to show the game sees a moment of neutral input. shown = false: the marks as before the dialog.
 void XamInputDialogOpened() {
   std::lock_guard lock(keystroke_mutex);
   if (xam_dialogs_shown_.fetch_add(1) == 0) {
-    for (auto& held : held_over_dialog) {
-      held.store(0xFFFF);
+    for (uint32_t u = 0; u < 4; ++u) {
+      held_before_dialog[u] = held_over_dialog[u].exchange(0xFFFF);
+      keys_held_before_dialog[u] = keys_held_over_dialog[u];
     }
   }
 }
@@ -303,10 +328,14 @@ void XamInputDialogClosed(bool shown) {
   if (xam_dialogs_shown_.load() == 1) {
     if (!shown) {
       for (uint32_t u = 0; u < 4; ++u) {
-        held_over_dialog[u].store(0);
-        keys_held_over_dialog[u] = 0;
+        held_over_dialog[u].store(held_before_dialog[u]);
+        keys_held_over_dialog[u] = keys_held_before_dialog[u];
       }
     } else {
+      const int64_t settle_by = SteadyMs() + kHeldSettleMs;
+      for (auto& by : held_settle_by) {
+        by.store(settle_by);
+      }
       // Every player's queue drained here, at the close, not at the game's next read: a press after the close counts.
       X_INPUT_KEYSTROKE key{};
       for (uint32_t u = 0; u < 4; ++u) {
