@@ -5124,7 +5124,8 @@ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(uint64_t await_su
 }
 
 // The frames that began and the CPU's blocking waits for the GPU over a window, logged 30 s and 2 min after the first
-// frame, then every 10 min, 8 lines at most (Core of Light #136: Spyro's Adventure at ~30 FPS on Linux / RADV and the
+// frame, then every 10 min for the whole run (until Core of Light #206 8 lines at most, and a lag 80 minutes into a
+// session had no numbers; Core of Light #136: Spyro's Adventure at ~30 FPS on Linux / RADV and the
 // Steam Deck while Windows ran it at over 200; the log couldn't say whether the GPU was the limit). A wait near the
 // whole frame time means the GPU is the limit; a small one, something on the CPU side.
 void VulkanCommandProcessor::LogGpuWait() {
@@ -5136,7 +5137,6 @@ void VulkanCommandProcessor::LogGpuWait() {
     gpu_wait_frames_ = 0;
     return;
   }
-  if (gpu_wait_reports_ >= 8) return;
   const int64_t window_us = gpu_wait_reports_ == 0 ? 30000000 : gpu_wait_reports_ == 1 ? 90000000 : 600000000;
   const int64_t span_us = now_us - gpu_wait_since_us_;
   if (span_us < window_us || gpu_wait_frames_ == 0) return;

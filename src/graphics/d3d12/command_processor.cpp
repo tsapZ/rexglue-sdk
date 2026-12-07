@@ -3579,7 +3579,8 @@ void D3D12CommandProcessor::LogDeviceRemovalDiagnostics(ID3D12Device* device, HR
 }
 
 // The frames that began and the CPU's blocking waits for the GPU over a window, logged 30 s and 2 min after the first
-// frame, then every 10 min, 8 lines at most; the Vulkan backend's LogGpuWait does the same (Core of Light #136). A
+// frame, then every 10 min for the whole run; the Vulkan backend's LogGpuWait does the same (Core of Light #136; until
+// #206 it stopped after 8 lines, and a Trap Team lag 80 minutes into a session had no numbers). A
 // wait near the whole frame time means the GPU is the limit; a small one, something on the CPU side.
 void D3D12CommandProcessor::LogGpuWait() {
   const int64_t now_us =
@@ -3590,7 +3591,6 @@ void D3D12CommandProcessor::LogGpuWait() {
     gpu_wait_frames_ = 0;
     return;
   }
-  if (gpu_wait_reports_ >= 8) return;
   const int64_t window_us = gpu_wait_reports_ == 0 ? 30000000 : gpu_wait_reports_ == 1 ? 90000000 : 600000000;
   const int64_t span_us = now_us - gpu_wait_since_us_;
   if (span_us < window_us || gpu_wait_frames_ == 0) return;
