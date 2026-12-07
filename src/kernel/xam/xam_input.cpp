@@ -103,6 +103,32 @@ u32 XamInputGetCapabilitiesEx_entry(u32 unk, u32 user_index, u32 flags,
   return is->GetCapabilities(actual_user_index, flags, caps);
 }
 
+// While a system dialog is open (the on-screen keyboard, a message box: xeXamIsUIActive) the title gets neutral
+// input, as on a 360, where the dialog has the controller. Core of Light #210: Spyro's Adventure's rename opens the
+// keyboard dialog, and the letters typed into it also reached the game as buttons (the keyboard plays a pad): the
+// game left its rename screen under the open dialog and froze. Buttons still held when the dialog closes stay
+// hidden until released, so the key or button that closed it doesn't also press the game's next screen.
+namespace {
+std::atomic<uint16_t> held_over_dialog[4] = {};
+
+void HideInputDuringDialog(uint32_t user, rex::input::X_INPUT_GAMEPAD& pad) {
+  if (user >= 4) {
+    return;
+  }
+  if (xeXamIsUIActive()) {
+    held_over_dialog[user].store(0xFFFF);
+    pad = rex::input::X_INPUT_GAMEPAD{};
+    return;
+  }
+  const uint16_t buttons = pad.buttons;
+  const uint16_t held = uint16_t(held_over_dialog[user].load() & buttons);  // a released button is free again
+  held_over_dialog[user].store(held);
+  if (held) {
+    pad.buttons = uint16_t(buttons & ~held);
+  }
+}
+}  // namespace
+
 // https://msdn.microsoft.com/en-us/library/windows/desktop/microsoft.directx_sdk.reference.xinputgetstate(v=vs.85).aspx
 u32 XamInputGetState_entry(u32 user_index, u32 flags, ppc_ptr_t<X_INPUT_STATE> input_state) {
   // Games call this with a NULL state ptr, probably as a query.
@@ -124,7 +150,11 @@ u32 XamInputGetState_entry(u32 user_index, u32 flags, ppc_ptr_t<X_INPUT_STATE> i
   }
 
   auto* is = input_system();
-  return is->GetState(actual_user_index, input_state);
+  const X_RESULT result = is->GetState(actual_user_index, input_state);
+  if (result == X_ERROR_SUCCESS && input_state) {
+    HideInputDuringDialog(actual_user_index, input_state->gamepad);
+  }
+  return result;
 }
 
 // https://msdn.microsoft.com/en-us/library/windows/desktop/microsoft.directx_sdk.reference.xinputsetstate(v=vs.85).aspx
@@ -164,10 +194,14 @@ u32 XamInputGetKeystroke_entry(u32 user_index, u32 flags, ppc_ptr_t<X_INPUT_KEYS
   }
 
   auto* is = input_system();
-  if ((user_index & 0xFF) == 0xFF || (flags & XINPUT_FLAG_ANY_USER)) {
-    return is->GetKeystrokeAnyUser(flags, keystroke);
+  const X_RESULT result = ((user_index & 0xFF) == 0xFF || (flags & XINPUT_FLAG_ANY_USER))
+                              ? is->GetKeystrokeAnyUser(flags, keystroke)
+                              : is->GetKeystroke(user_index, flags, keystroke);
+  // Read and dropped while a system dialog has the controller (see HideInputDuringDialog).
+  if (XSUCCEEDED(result) && xeXamIsUIActive()) {
+    return X_ERROR_EMPTY;
   }
-  return is->GetKeystroke(user_index, flags, keystroke);
+  return result;
 }
 
 // Same as non-ex, just takes a pointer to user index.
@@ -187,6 +221,10 @@ u32 XamInputGetKeystrokeEx_entry(mapped_u32 user_index_ptr, u32 flags,
   auto result = ((user_index & 0xFF) == 0xFF || (flags & XINPUT_FLAG_ANY_USER))
                     ? is->GetKeystrokeAnyUser(flags, keystroke)
                     : is->GetKeystroke(user_index, flags, keystroke);
+  // Read and dropped while a system dialog has the controller (see HideInputDuringDialog).
+  if (XSUCCEEDED(result) && xeXamIsUIActive()) {
+    return X_ERROR_EMPTY;
+  }
   if (XSUCCEEDED(result)) {
     *user_index_ptr = keystroke->user_index;
   }
