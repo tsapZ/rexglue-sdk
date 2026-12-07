@@ -24,6 +24,7 @@
 
 #include <SPIRV/GlslangToSpv.h>
 #include <glslang/Public/ShaderLang.h>
+#include <rex/thread/wait_stats.h>
 #include <rex/assert.h>
 #include <rex/cvar.h>
 #include <rex/dbg.h>
@@ -5135,6 +5136,7 @@ void VulkanCommandProcessor::LogGpuWait() {
     gpu_wait_since_us_ = now_us;
     gpu_wait_us_ = 0;
     gpu_wait_frames_ = 0;
+    rex::thread::LogWaitStats(0);  // the baseline: the wait counts from the first frame on
     return;
   }
   const int64_t window_us = gpu_wait_reports_ == 0 ? 30000000 : gpu_wait_reports_ == 1 ? 90000000 : 600000000;
@@ -5145,6 +5147,8 @@ void VulkanCommandProcessor::LogGpuWait() {
   REXGPU_INFO("Vulkan: {:.1f} FPS over {:.0f} s, {:.2f} ms per frame, of it {:.2f} ms waiting for the GPU ({:.0f} %)",
               gpu_wait_frames_ * 1000000.0 / double(span_us), span_us / 1000000.0, frame_ms, wait_ms,
               frame_ms > 0 ? 100.0 * wait_ms / frame_ms : 0.0);
+  // Which threads spent that window in the guest's wait loops, and how (Core of Light #136).
+  rex::thread::LogWaitStats(span_us / 1000000.0);
   ++gpu_wait_reports_;
   gpu_wait_since_us_ = now_us;
   gpu_wait_us_ = 0;

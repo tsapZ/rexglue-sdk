@@ -20,6 +20,7 @@ add_library(rexcore OBJECT
     threading.cpp
     timer_queue.cpp
     utf8.cpp
+    wait_stats.cpp
     vec128.cpp
 )
 add_library(rex::core ALIAS rexcore)
