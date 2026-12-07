@@ -97,35 +97,29 @@ void SyncMemory() {
 // The cctpl back-off's Windows nap (spin_pause.h): Nap's high-resolution waitable timer (Windows 10
 // 1803 and later) sleeps one tick, about 0.5 ms, whatever shorter time is asked; a normal one or
 // Sleep(1) would take up to 15.6 ms. Nap keeps one timer per thread and yields where there is none
-// (saying so once). Under Wine / Proton that timer may wait a whole host tick (1 ms or more), which a game thread's
-// wait can't take every step: the first naps are timed, and if they take more than 1 ms on average the back-off yields
-// instead, as before it (saying so once).
+// (saying so once). Under Wine / Proton the timer's tick is Wine's, not measured: there the back-off yields, as
+// before it and as next42 shipped (ntdll exports wine_get_version only under Wine; Linux players have the Linux
+// build, whose back-off sleeps 50 us).
+namespace {
+bool RunningUnderWine() {
+  static const bool wine = [] {
+    const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    const bool found = ntdll && GetProcAddress(ntdll, "wine_get_version") != nullptr;
+    if (found) {
+      spdlog::info("Running under Wine: guest wait loops yield instead of napping");
+    }
+    return found;
+  }();
+  return wine;
+}
+}  // namespace
+
 void GuestSpinNap() {
-  constexpr int kTimedNaps = 16;
-  static std::atomic<int> verdict{0};  // 0 still timing, 1 naps are short, 2 naps are too long: yield
-  static std::atomic<int> timed{0};
-  static std::atomic<int64_t> timed_us{0};
-  const int v = verdict.load(std::memory_order_relaxed);
-  if (v == 2) {
+  if (RunningUnderWine()) {
     MaybeYield();
     return;
   }
-  if (v == 1) {
-    Nap(std::chrono::microseconds(50));
-    return;
-  }
-  const auto start = std::chrono::steady_clock::now();
   Nap(std::chrono::microseconds(50));
-  timed_us.fetch_add(
-      std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count());
-  if (timed.fetch_add(1) + 1 == kTimedNaps) {
-    // (A nap another thread is timing meanwhile may be in the sum or not: an estimate, which is all this needs.)
-    const int64_t average_us = timed_us.load() / kTimedNaps;
-    if (average_us > 1000) {
-      spdlog::warn("Guest wait naps take {} us on average: guest wait loops yield instead of napping", average_us);
-    }
-    verdict.store(average_us > 1000 ? 2 : 1);
-  }
 }
 
 void Sleep(std::chrono::microseconds duration) {

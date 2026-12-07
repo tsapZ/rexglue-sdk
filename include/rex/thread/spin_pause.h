@@ -55,7 +55,8 @@ inline void CpuRelaxHint() {
 }
 
 #if defined(_WIN32)
-// One tick of a high-resolution waitable timer (threading_win.cpp); a yield where there is none.
+// One tick of a high-resolution waitable timer (threading_win.cpp); a yield where there is none and
+// under Wine / Proton (whose timer tick isn't measured).
 void GuestSpinNap();
 #endif
 
