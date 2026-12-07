@@ -53,6 +53,9 @@ using namespace rex::system;
 // to create a listener (if they're insane enough do this).
 
 extern std::atomic<int> xam_dialogs_shown_;
+// xam_input.cpp: the game's input is held from a dialog's first frame on and settled after it closes.
+void XamInputDialogOpened();
+void XamInputDialogClosed();
 
 class XamDialog : public rex::ui::ImGuiDialog {
  public:
@@ -81,21 +84,26 @@ X_RESULT xeXamDispatchDialog(T* dialog, std::function<X_RESULT(T*)> close_callba
     REX_KERNEL_STATE()->BroadcastNotification(0x9, true);
   };
   auto run = [dialog, close_callback]() -> X_RESULT {
-    X_RESULT result;
+    X_RESULT result = X_ERROR_FUNCTION_FAILED;  // when there is nothing to show it on
     dialog->set_close_callback(
         [&dialog, &result, &close_callback]() { result = close_callback(dialog); });
     rex::thread::Fence fence;
     rex::ui::WindowedAppContext* app_context = REX_KERNEL_STATE()->emulator()->app_context();
-    // Counted before the UI thread shows it, so the game's input is held from the dialog's first frame on
-    // (xam_input.cpp, HideInputDuringDialog).
-    ++xam_dialogs_shown_;
-    if (app_context &&
-        app_context->CallInUIThreadSynchronous([&dialog, &fence]() { dialog->Then(&fence); })) {
-      fence.Wait();
+    if (app_context) {
+      // Counted, and the game's input held, before the UI thread shows it: from the dialog's first frame on
+      // (xam_input.cpp, HideInputDuringDialog).
+      ++xam_dialogs_shown_;
+      XamInputDialogOpened();
+      if (app_context->CallInUIThreadSynchronous([&dialog, &fence]() { dialog->Then(&fence); })) {
+        fence.Wait();
+      } else {
+        delete dialog;
+      }
+      XamInputDialogClosed();
+      --xam_dialogs_shown_;
     } else {
       delete dialog;
     }
-    --xam_dialogs_shown_;
     // dialog should be deleted at this point!
     return result;
   };
@@ -125,20 +133,25 @@ X_RESULT xeXamDispatchDialogEx(T* dialog,
   };
   auto run = [dialog, close_callback](uint32_t& extended_error, uint32_t& length) -> X_RESULT {
     rex::ui::WindowedAppContext* app_context = REX_KERNEL_STATE()->emulator()->app_context();
-    X_RESULT result;
+    X_RESULT result = X_ERROR_FUNCTION_FAILED;  // when there is nothing to show it on
     dialog->set_close_callback([&dialog, &result, &extended_error, &length, &close_callback]() {
       result = close_callback(dialog, extended_error, length);
     });
     rex::thread::Fence fence;
-    // Counted before the UI thread shows it (see xeXamDispatchDialog).
-    ++xam_dialogs_shown_;
-    if (app_context &&
-        app_context->CallInUIThreadSynchronous([&dialog, &fence]() { dialog->Then(&fence); })) {
-      fence.Wait();
+    if (app_context) {
+      // Counted, and the game's input held, before the UI thread shows it (see xeXamDispatchDialog).
+      ++xam_dialogs_shown_;
+      XamInputDialogOpened();
+      if (app_context->CallInUIThreadSynchronous([&dialog, &fence]() { dialog->Then(&fence); })) {
+        fence.Wait();
+      } else {
+        delete dialog;
+      }
+      XamInputDialogClosed();
+      --xam_dialogs_shown_;
     } else {
       delete dialog;
     }
-    --xam_dialogs_shown_;
     // dialog should be deleted at this point!
     return result;
   };
@@ -149,7 +162,7 @@ X_RESULT xeXamDispatchDialogEx(T* dialog,
   };
   if (!overlapped) {
     pre();
-    uint32_t extended_error, length;
+    uint32_t extended_error = 0, length = 0;
     auto result = run(extended_error, length);
     post();
     // TODO(gibbed): do something with extended_error/length?
@@ -196,7 +209,7 @@ X_RESULT xeXamDispatchHeadlessEx(std::function<X_RESULT(uint32_t&, uint32_t&)> r
   };
   if (!overlapped) {
     pre();
-    uint32_t extended_error, length;
+    uint32_t extended_error = 0, length = 0;
     auto result = run_callback(extended_error, length);
     post();
     // TODO(gibbed): do something with extended_error/length?

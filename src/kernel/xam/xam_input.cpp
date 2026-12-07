@@ -9,8 +9,8 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
-#include <algorithm>
 #include <atomic>
+#include <mutex>
 
 #include <rex/input/input.h>
 #include <rex/input/input_system.h>
@@ -107,43 +107,37 @@ u32 XamInputGetCapabilitiesEx_entry(u32 unk, u32 user_index, u32 flags,
 // While a system dialog is open (the on-screen keyboard, a message box: xeXamIsUIActive) the title gets neutral
 // input, as on a 360, where the dialog has the controller. Core of Light #210: Spyro's Adventure's rename opens the
 // keyboard dialog, and the letters typed into it also reached the game as buttons (the keyboard plays a pad): the
-// game left its rename screen under the open dialog and froze. Buttons still held when the dialog closes stay
-// hidden until released (triggers and sticks come back at once), so the key or button that closed it doesn't also
-// press the game's next screen. Keystrokes: everything queued during the dialog is dropped (the keyboard driver
-// queues every key, so a game that reads no keystrokes while the dialog is open would get the typed letters as pad
-// keys afterwards), and a pad key down at its end is dropped until its key-up.
+// game left its rename screen under the open dialog and froze.
+// - XamInputGetState: a neutral pad with one fixed packet number during the dialog; buttons held when it closes stay
+//   hidden until released (triggers and sticks come back at once), so the key or button that closed it doesn't also
+//   press the game's next screen.
+// - Keystrokes: nothing during the dialog but the key-up of a pad key the game saw go down; when it closes, every
+//   player's queue is drained once (the keyboard driver queues every key, so a game that read no keystrokes during the
+//   dialog got the typed letters as pad keys after it), and a pad key down at the dialog's end is dropped until its
+//   key-up.
+// xam_ui.cpp calls XamInputDialogOpened / XamInputDialogClosed around each dialog, so this also holds when the game's
+// input thread is the one waiting on the dialog.
 namespace {
 std::atomic<uint16_t> held_over_dialog[4] = {};
 std::atomic<uint32_t> packet_before_dialog[4] = {};
-// A dialog seen open by any input call counts one generation; each keystroke caller (players 1-4, 5 = any player)
-// drains its queue once after a generation ends.
-std::atomic<uint32_t> dialog_generation{0};
-std::atomic<bool> dialog_seen_open{false};
-std::atomic<uint32_t> keystrokes_drained[5] = {};
-// The pad keys (VK_PAD_A 0x5800 .. VK_PAD_RTHUMB_DOWNLEFT 0x5837) down during or at the end of a dialog, per player.
-std::atomic<uint64_t> keys_held_over_dialog[4] = {};
-
-bool DialogOpen() {
-  const bool open = xeXamIsUIActive();
-  if (open) {
-    if (!dialog_seen_open.exchange(true)) {
-      dialog_generation.fetch_add(1);
-    }
-  } else {
-    dialog_seen_open.store(false);
-  }
-  return open;
-}
+std::atomic<bool> drain_after_dialog{false};
+// Under keystroke_mutex, per player, as bits of the pad keys VK_PAD_A 0x5800 .. 0x583F: the keys the game saw go down
+// and not yet up, the keys down at a dialog's end, and the key-ups a drain took for keys the game saw go down.
+std::mutex keystroke_mutex;
+uint64_t keys_game_has_down[4] = {};
+uint64_t keys_held_over_dialog[4] = {};
+uint64_t key_ups_owed[4] = {};
 
 void HideInputDuringDialog(uint32_t user, X_INPUT_STATE& state) {
   if (user >= 4) {
     return;
   }
-  if (DialogOpen()) {
+  if (xeXamIsUIActive()) {
     held_over_dialog[user].store(0xFFFF);
     state.gamepad = rex::input::X_INPUT_GAMEPAD{};
-    // The packet number stays too: a game that watches it for activity sees none in the dialog.
-    state.packet_number = packet_before_dialog[user].load();
+    // One new packet for the neutral state, then no change: a game that skips repeated packets still sees the
+    // release, and one that watches the number for activity sees none.
+    state.packet_number = packet_before_dialog[user].load() + 1;
     return;
   }
   packet_before_dialog[user].store(state.packet_number);
@@ -160,58 +154,104 @@ uint64_t PadKeyBit(const X_INPUT_KEYSTROKE& key) {
   return (vk >= 0x5800 && vk < 0x5840) ? (uint64_t(1) << (vk - 0x5800)) : 0;
 }
 
-void NoteDroppedKey(const X_INPUT_KEYSTROKE& key) {
-  const uint64_t bit = PadKeyBit(key);
-  if (!bit || key.user_index >= 4) {
-    return;
-  }
-  if (uint16_t(key.flags) & rex::input::X_INPUT_KEYSTROKE_KEYUP) {
-    keys_held_over_dialog[key.user_index].fetch_and(~bit);
-  } else {
-    keys_held_over_dialog[key.user_index].fetch_or(bit);
-  }
+bool IsKeyUp(const X_INPUT_KEYSTROKE& key) {
+  return (uint16_t(key.flags) & rex::input::X_INPUT_KEYSTROKE_KEYUP) != 0;
 }
 
-// A key held over the dialog: its down and repeats are dropped, its key-up ends that.
-bool HeldOverDialog(const X_INPUT_KEYSTROKE& key) {
+// A keystroke read during a dialog or by the drain after it (keystroke_mutex held). True for the key-up of a key the
+// game saw go down: that one goes to the game after all (during the dialog at once, after a drain as an owed key-up).
+bool TakeDroppedKey(const X_INPUT_KEYSTROKE& key) {
   const uint64_t bit = PadKeyBit(key);
-  if (!bit || key.user_index >= 4 || !(keys_held_over_dialog[key.user_index].load() & bit)) {
+  if (!bit || key.user_index >= 4) {
     return false;
   }
-  if (uint16_t(key.flags) & rex::input::X_INPUT_KEYSTROKE_KEYUP) {
-    keys_held_over_dialog[key.user_index].fetch_and(~bit);
+  const uint32_t user = key.user_index;
+  if (IsKeyUp(key)) {
+    keys_held_over_dialog[user] &= ~bit;
+    if (keys_game_has_down[user] & bit) {
+      keys_game_has_down[user] &= ~bit;
+      return true;
+    }
+  } else {
+    keys_held_over_dialog[user] |= bit;
+  }
+  return false;
+}
+
+// A keystroke the game is about to get (keystroke_mutex held): false for one dropped as held over a dialog.
+bool PassKey(const X_INPUT_KEYSTROKE& key) {
+  const uint64_t bit = PadKeyBit(key);
+  if (!bit || key.user_index >= 4) {
+    return true;
+  }
+  const uint32_t user = key.user_index;
+  if (keys_held_over_dialog[user] & bit) {
+    if (IsKeyUp(key)) {
+      keys_held_over_dialog[user] &= ~bit;
+    }
+    return false;
+  }
+  if (IsKeyUp(key)) {
+    keys_game_has_down[user] &= ~bit;
+  } else {
+    keys_game_has_down[user] |= bit;
   }
   return true;
 }
 
-// read(X_INPUT_KEYSTROKE*) is the caller's own InputSystem read (one player or any player); slot 0-3 / 4 for any.
-template <typename Read>
-X_RESULT ReadKeystroke(uint32_t slot, X_INPUT_KEYSTROKE* out, Read read) {
-  const bool open = DialogOpen();
-  const uint32_t generation = dialog_generation.load();
-  if (open || keystrokes_drained[slot].load() != generation) {
+// The read behind XamInputGetKeystroke(Ex): any player or one, with the caller's flags.
+X_RESULT ReadKeystroke(bool any, uint32_t user, uint32_t flags, X_INPUT_KEYSTROKE* out) {
+  auto* is = input_system();
+  auto read = [is, any, user, flags](X_INPUT_KEYSTROKE* key) {
+    return any ? is->GetKeystrokeAnyUser(flags, key) : is->GetKeystroke(user, flags, key);
+  };
+  std::lock_guard lock(keystroke_mutex);
+  if (xeXamIsUIActive()) {
     // EMPTY for a player who is there, DEVICE_NOT_CONNECTED as before for one who isn't.
     X_RESULT none = X_ERROR_EMPTY;
-    X_INPUT_KEYSTROKE key{};
     for (int i = 0; i < 256; ++i) {
-      const X_RESULT result = read(&key);
+      const X_RESULT result = read(out);
       if (result != X_ERROR_SUCCESS) {
         if (i == 0) {
           none = result;
         }
         break;
       }
-      NoteDroppedKey(key);
-    }
-    if (!open) {
-      keystrokes_drained[slot].store(generation);
+      if (TakeDroppedKey(*out)) {
+        return X_ERROR_SUCCESS;
+      }
     }
     *out = X_INPUT_KEYSTROKE{};
     return none;
   }
+  if (drain_after_dialog.exchange(false)) {
+    X_INPUT_KEYSTROKE key{};
+    for (uint32_t u = 0; u < 4; ++u) {
+      for (int i = 0; i < 256 && is->GetKeystroke(u, flags, &key) == X_ERROR_SUCCESS; ++i) {
+        if (TakeDroppedKey(key)) {
+          key_ups_owed[key.user_index] |= PadKeyBit(key);
+        }
+      }
+    }
+  }
+  // An owed key-up goes out first.
+  for (uint32_t u = 0; u < 4; ++u) {
+    if ((any || u == user) && key_ups_owed[u]) {
+      uint32_t index = 0;
+      while (!((key_ups_owed[u] >> index) & 1)) {
+        ++index;
+      }
+      key_ups_owed[u] &= ~(uint64_t(1) << index);
+      *out = X_INPUT_KEYSTROKE{};
+      out->virtual_key = uint16_t(0x5800 + index);
+      out->flags = uint16_t(rex::input::X_INPUT_KEYSTROKE_KEYUP);
+      out->user_index = uint8_t(u);
+      return X_ERROR_SUCCESS;
+    }
+  }
   for (int i = 0; i < 256; ++i) {
     const X_RESULT result = read(out);
-    if (result != X_ERROR_SUCCESS || !HeldOverDialog(*out)) {
+    if (result != X_ERROR_SUCCESS || PassKey(*out)) {
       return result;
     }
   }
@@ -219,6 +259,17 @@ X_RESULT ReadKeystroke(uint32_t slot, X_INPUT_KEYSTROKE* out, Read read) {
   return X_ERROR_EMPTY;
 }
 }  // namespace
+
+// From xam_ui.cpp's dialog dispatch, right before a dialog is shown and right after it closed.
+void XamInputDialogOpened() {
+  for (auto& held : held_over_dialog) {
+    held.store(0xFFFF);
+  }
+}
+
+void XamInputDialogClosed() {
+  drain_after_dialog.store(true);
+}
 
 // https://msdn.microsoft.com/en-us/library/windows/desktop/microsoft.directx_sdk.reference.xinputgetstate(v=vs.85).aspx
 u32 XamInputGetState_entry(u32 user_index, u32 flags, ppc_ptr_t<X_INPUT_STATE> input_state) {
@@ -284,14 +335,9 @@ u32 XamInputGetKeystroke_entry(u32 user_index, u32 flags, ppc_ptr_t<X_INPUT_KEYS
     return X_ERROR_DEVICE_NOT_CONNECTED;
   }
 
-  auto* is = input_system();
   const bool any = (user_index & 0xFF) == 0xFF || (flags & XINPUT_FLAG_ANY_USER);
-  // Through ReadKeystroke: nothing while a system dialog has the controller (see HideInputDuringDialog).
-  return ReadKeystroke(any ? 4u : std::min<uint32_t>(user_index & 0xFF, 4u), keystroke,
-                       [is, any, user_index, flags](X_INPUT_KEYSTROKE* key) {
-                         return any ? is->GetKeystrokeAnyUser(flags, key)
-                                    : is->GetKeystroke(user_index, flags, key);
-                       });
+  // Nothing while a system dialog has the controller (see HideInputDuringDialog).
+  return ReadKeystroke(any, user_index, flags, keystroke);
 }
 
 // Same as non-ex, just takes a pointer to user index.
@@ -307,14 +353,9 @@ u32 XamInputGetKeystrokeEx_entry(mapped_u32 user_index_ptr, u32 flags,
   }
 
   uint32_t user_index = *user_index_ptr;
-  auto* is = input_system();
   const bool any = (user_index & 0xFF) == 0xFF || (flags & XINPUT_FLAG_ANY_USER);
-  // Through ReadKeystroke: nothing while a system dialog has the controller (see HideInputDuringDialog).
-  const X_RESULT result = ReadKeystroke(any ? 4u : std::min<uint32_t>(user_index & 0xFF, 4u), keystroke,
-                                        [is, any, user_index, flags](X_INPUT_KEYSTROKE* key) {
-                                          return any ? is->GetKeystrokeAnyUser(flags, key)
-                                                     : is->GetKeystroke(user_index, flags, key);
-                                        });
+  // Nothing while a system dialog has the controller (see HideInputDuringDialog).
+  const X_RESULT result = ReadKeystroke(any, user_index, flags, keystroke);
   // Only a real keystroke names its player: X_ERROR_EMPTY / DEVICE_NOT_CONNECTED pass XSUCCEEDED (plain Win32
   // values), and the user index used to be set from whatever the buffer held then.
   if (result == X_ERROR_SUCCESS) {
