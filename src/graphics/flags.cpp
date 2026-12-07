@@ -37,6 +37,18 @@ REXCVAR_DEFINE_BOOL(draw_resolution_scaled_pixel_position_centered, false, "GPU/
                     "With resolution scaling, the pixel position a shader reads is each host "
                     "pixel's centre in guest pixels, for passes that add the D3D9 half texel "
                     "(false: its corner)");
+// Pixel shaders that keep the corner, i / scale, while the centre is on: a shader that turns the
+// position into a table index, floor(position / n), wants every host pixel inside its own guest
+// pixel, as at scale 1. The centre, (i + 0.5) / scale - 0.5, puts the first host pixel of guest
+// pixel m at m - 0.25 at scale 2, so floor() gave it the previous index. Imaginators draws its
+// colour table that way (32 slices of 32 pixels by floor(x / 32), shader 8A0564B1CC8C8A9B): at
+// scale 2 each slice's first host column held the previous slice's last value, and dark teal
+// colours, graded through that column, came out red in the creation screen (Core of Light
+// #205). The microcode hashes as the shader dumps name them (hex), separated by commas or spaces.
+REXCVAR_DEFINE_STRING(draw_resolution_scaled_pixel_position_corner_shaders, "", "GPU/Shader",
+                      "Pixel shaders (microcode hashes in hex) that read the pixel position as each "
+                      "host pixel's corner even with draw_resolution_scaled_pixel_position_centered")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_BOOL(use_fuzzy_alpha_epsilon, false, "GPU",
                     "Use approximate compare for alpha test values to prevent "
                     "flickering on NVIDIA graphics cards");
