@@ -28,7 +28,6 @@
 #include <rex/string/buffer.h>
 
 // dxbc_translator.cpp: the pixel position at resolution scale as each host pixel's centre.
-REXCVAR_DECLARE(bool, draw_resolution_scaled_pixel_position_centered);
 
 namespace rex::graphics {
 

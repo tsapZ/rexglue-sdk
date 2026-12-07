@@ -29,7 +29,6 @@ REXCVAR_DEFINE_BOOL(dxbc_switch, true, "GPU/Shader", "Use switch statements in D
 REXCVAR_DEFINE_BOOL(dxbc_source_map, false, "GPU/Shader", "Generate source maps for DXBC");
 
 // (defined in graphics/flags.cpp: the SPIR-V translator reads it too)
-REXCVAR_DECLARE(bool, draw_resolution_scaled_pixel_position_centered);
 
 namespace rex::graphics {
 using namespace ucode;

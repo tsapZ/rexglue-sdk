@@ -10,9 +10,10 @@
  */
 
 #include <algorithm>
-#include <cctype>
 #include <cstdarg>
+#include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <set>
 #include <string>
 #include <utility>
@@ -611,30 +612,41 @@ bool ShaderTranslator::PixelPositionCentered() const {
   }
   const std::string list = REXCVAR_GET(draw_resolution_scaled_pixel_position_corner_shaders);
   const uint64_t hash = current_shader().ucode_data_hash();
-  size_t i = 0;
-  while (i < list.size()) {
-    // One hex number per entry; anything else separates entries, and an optional 0x is skipped.
-    while (i < list.size() && !std::isxdigit(static_cast<unsigned char>(list[i]))) {
-      ++i;
+  // Entries split at ',', ';' or ' ' as in draw_resolution_guest_grid_shaders; an entry counts only
+  // when it is a whole hex number of at most 16 digits (after an optional 0x), so a typo can't
+  // match another shader by overflowing or by stopping at a stray letter.
+  bool listed = false;
+  size_t start = 0;
+  while (!listed && start < list.size()) {
+    size_t end = list.find_first_of(",; ", start);
+    if (end == std::string::npos) {
+      end = list.size();
     }
-    if (i + 1 < list.size() && list[i] == '0' && (list[i + 1] == 'x' || list[i + 1] == 'X')) {
-      i += 2;
+    std::string item = list.substr(start, end - start);
+    if (item.size() > 2 && item[0] == '0' && (item[1] == 'x' || item[1] == 'X')) {
+      item.erase(0, 2);
     }
-    uint64_t value = 0;
-    size_t digits = 0;
-    while (i < list.size() && std::isxdigit(static_cast<unsigned char>(list[i]))) {
-      const char c = list[i++];
-      value = (value << 4) | uint64_t(c <= '9' ? c - '0' : (c | 0x20) - 'a' + 10);
-      ++digits;
+    if (!item.empty() && item.size() <= 16 &&
+        item.find_first_not_of("0123456789abcdefABCDEF") == std::string::npos) {
+      listed = std::strtoull(item.c_str(), nullptr, 16) == hash;
     }
-    if (digits && value == hash) {
+    start = end + 1;
+  }
+  if (!listed) {
+    return true;
+  }
+  // Once per shader: each modification (and each backend) translates it again.
+  static std::mutex logged_mutex;
+  static std::set<uint64_t> logged;
+  {
+    std::lock_guard<std::mutex> lock(logged_mutex);
+    if (logged.insert(hash).second) {
       REXGPU_INFO("Shader {:016X}: pixel position at host pixel corners "
                   "(draw_resolution_scaled_pixel_position_corner_shaders)",
                   hash);
-      return false;
     }
   }
-  return true;
+  return false;
 }
 
 bool ShaderTranslator::TranslateAnalyzedShader(Shader::Translation& translation) {
