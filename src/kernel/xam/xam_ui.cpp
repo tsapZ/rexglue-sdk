@@ -55,7 +55,7 @@ using namespace rex::system;
 extern std::atomic<int> xam_dialogs_shown_;
 // xam_input.cpp: the game's input is held from a dialog's first frame on and settled after it closes.
 void XamInputDialogOpened();
-void XamInputDialogClosed();
+void XamInputDialogClosed(bool shown);
 
 class XamDialog : public rex::ui::ImGuiDialog {
  public:
@@ -94,12 +94,14 @@ X_RESULT xeXamDispatchDialog(T* dialog, std::function<X_RESULT(T*)> close_callba
       // (xam_input.cpp, HideInputDuringDialog).
       ++xam_dialogs_shown_;
       XamInputDialogOpened();
-      if (app_context->CallInUIThreadSynchronous([&dialog, &fence]() { dialog->Then(&fence); })) {
+      const bool shown =
+          app_context->CallInUIThreadSynchronous([&dialog, &fence]() { dialog->Then(&fence); });
+      if (shown) {
         fence.Wait();
       } else {
         delete dialog;
       }
-      XamInputDialogClosed();
+      XamInputDialogClosed(shown);
       --xam_dialogs_shown_;
     } else {
       delete dialog;
@@ -142,12 +144,14 @@ X_RESULT xeXamDispatchDialogEx(T* dialog,
       // Counted, and the game's input held, before the UI thread shows it (see xeXamDispatchDialog).
       ++xam_dialogs_shown_;
       XamInputDialogOpened();
-      if (app_context->CallInUIThreadSynchronous([&dialog, &fence]() { dialog->Then(&fence); })) {
+      const bool shown =
+          app_context->CallInUIThreadSynchronous([&dialog, &fence]() { dialog->Then(&fence); });
+      if (shown) {
         fence.Wait();
       } else {
         delete dialog;
       }
-      XamInputDialogClosed();
+      XamInputDialogClosed(shown);
       --xam_dialogs_shown_;
     } else {
       delete dialog;

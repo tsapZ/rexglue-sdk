@@ -119,8 +119,12 @@ u32 XamInputGetCapabilitiesEx_entry(u32 unk, u32 user_index, u32 flags,
 // input thread is the one waiting on the dialog.
 namespace {
 std::atomic<uint16_t> held_over_dialog[4] = {};
-std::atomic<uint32_t> packet_before_dialog[4] = {};
-std::atomic<bool> drain_after_dialog{false};
+// The packet numbers the game gets: the real one + an offset, so the one held during a dialog (the last before it
+// + 1) and the ones after it always differ.
+std::atomic<uint32_t> packet_returned[4] = {};
+std::atomic<uint32_t> packet_in_dialog[4] = {};
+std::atomic<uint32_t> packet_offset[4] = {};
+std::atomic<bool> packet_held[4] = {};
 // Under keystroke_mutex, per player, as bits of the pad keys VK_PAD_A 0x5800 .. 0x583F: the keys the game saw go down
 // and not yet up, the keys down at a dialog's end, and the key-ups a drain took for keys the game saw go down.
 std::mutex keystroke_mutex;
@@ -137,10 +141,20 @@ void HideInputDuringDialog(uint32_t user, X_INPUT_STATE& state) {
     state.gamepad = rex::input::X_INPUT_GAMEPAD{};
     // One new packet for the neutral state, then no change: a game that skips repeated packets still sees the
     // release, and one that watches the number for activity sees none.
-    state.packet_number = packet_before_dialog[user].load() + 1;
+    if (!packet_held[user].exchange(true)) {
+      packet_in_dialog[user].store(packet_returned[user].load() + 1);
+    }
+    state.packet_number = packet_in_dialog[user].load();
     return;
   }
-  packet_before_dialog[user].store(state.packet_number);
+  const uint32_t real_packet = state.packet_number;
+  if (packet_held[user].exchange(false)) {
+    // The first packet after a dialog is new to the game, whatever the real number did meanwhile.
+    packet_offset[user].store(packet_in_dialog[user].load() + 1 - real_packet);
+  }
+  const uint32_t packet = real_packet + packet_offset[user].load();
+  packet_returned[user].store(packet);
+  state.packet_number = packet;
   const uint16_t buttons = state.gamepad.buttons;
   // A released button is free again.
   const uint16_t held = uint16_t(held_over_dialog[user].fetch_and(buttons) & buttons);
@@ -172,7 +186,8 @@ bool TakeDroppedKey(const X_INPUT_KEYSTROKE& key) {
       keys_game_has_down[user] &= ~bit;
       return true;
     }
-  } else {
+  } else if (!(keys_game_has_down[user] & bit)) {
+    // A key (or a repeat of one) the game already has down isn't held over: its key-up must reach the game.
     keys_held_over_dialog[user] |= bit;
   }
   return false;
@@ -186,10 +201,14 @@ bool PassKey(const X_INPUT_KEYSTROKE& key) {
   }
   const uint32_t user = key.user_index;
   if (keys_held_over_dialog[user] & bit) {
-    if (IsKeyUp(key)) {
-      keys_held_over_dialog[user] &= ~bit;
+    if (!IsKeyUp(key)) {
+      return false;
     }
-    return false;
+    keys_held_over_dialog[user] &= ~bit;
+    // The key-up of a key the game has down goes through all the same.
+    if (!(keys_game_has_down[user] & bit)) {
+      return false;
+    }
   }
   if (IsKeyUp(key)) {
     keys_game_has_down[user] &= ~bit;
@@ -224,17 +243,7 @@ X_RESULT ReadKeystroke(bool any, uint32_t user, uint32_t flags, X_INPUT_KEYSTROK
     *out = X_INPUT_KEYSTROKE{};
     return none;
   }
-  if (drain_after_dialog.exchange(false)) {
-    X_INPUT_KEYSTROKE key{};
-    for (uint32_t u = 0; u < 4; ++u) {
-      for (int i = 0; i < 256 && is->GetKeystroke(u, flags, &key) == X_ERROR_SUCCESS; ++i) {
-        if (TakeDroppedKey(key)) {
-          key_ups_owed[key.user_index] |= PadKeyBit(key);
-        }
-      }
-    }
-  }
-  // An owed key-up goes out first.
+  // An owed key-up (XamInputDialogClosed's drain) goes out first.
   for (uint32_t u = 0; u < 4; ++u) {
     if ((any || u == user) && key_ups_owed[u]) {
       uint32_t index = 0;
@@ -260,15 +269,32 @@ X_RESULT ReadKeystroke(bool any, uint32_t user, uint32_t flags, X_INPUT_KEYSTROK
 }
 }  // namespace
 
-// From xam_ui.cpp's dialog dispatch, right before a dialog is shown and right after it closed.
+// From xam_ui.cpp's dialog dispatch, right before a dialog is shown and right after it closed (still counted, so a
+// keystroke read meanwhile drops too). shown = false: the UI thread never showed it, nothing to settle.
 void XamInputDialogOpened() {
   for (auto& held : held_over_dialog) {
     held.store(0xFFFF);
   }
 }
 
-void XamInputDialogClosed() {
-  drain_after_dialog.store(true);
+void XamInputDialogClosed(bool shown) {
+  if (!shown) {
+    for (auto& held : held_over_dialog) {
+      held.store(0);
+    }
+    return;
+  }
+  // Every player's queue drained here, at the close, not at the game's next read: a press after the close counts.
+  auto* is = input_system();
+  std::lock_guard lock(keystroke_mutex);
+  X_INPUT_KEYSTROKE key{};
+  for (uint32_t u = 0; u < 4; ++u) {
+    for (int i = 0; i < 256 && is->GetKeystroke(u, XINPUT_FLAG_GAMEPAD, &key) == X_ERROR_SUCCESS; ++i) {
+      if (TakeDroppedKey(key)) {
+        key_ups_owed[key.user_index] |= PadKeyBit(key);
+      }
+    }
+  }
 }
 
 // https://msdn.microsoft.com/en-us/library/windows/desktop/microsoft.directx_sdk.reference.xinputgetstate(v=vs.85).aspx
