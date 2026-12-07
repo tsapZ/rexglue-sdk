@@ -30,6 +30,7 @@
 #include <rex/literals.h>
 #include <rex/platform.h>
 #include <rex/thread/timer_queue.h>
+#include <rex/thread/wait_stats.h>
 
 namespace rex::thread {
 
@@ -130,16 +131,23 @@ inline void BackoffYield() {
   constexpr auto kNewWait = std::chrono::microseconds(50);
   constexpr auto kYieldOnly = std::chrono::milliseconds(1);
   constexpr auto kNap = std::chrono::microseconds(200);
-  static thread_local Clock::time_point start{};
-  static thread_local Clock::time_point last{};
+  struct State {
+    Clock::time_point start{};
+    Clock::time_point last{};
+    WaitStats* stats = nullptr;  // this thread's counters for the log (wait_stats.h)
+  };
+  static thread_local State s;
+  if (!s.stats) s.stats = RegisterWaitStats();
   const Clock::time_point now = Clock::now();
-  if (now - last > kNewWait) start = now;
-  if (now - start < kYieldOnly) {
+  if (now - s.last > kNewWait) s.start = now;
+  if (now - s.start < kYieldOnly) {
     MaybeYield();
+    WaitStats::Add(s.stats->poll_yields, 1);
   } else {
     Nap(kNap);
+    WaitStats::Add(s.stats->poll_naps, 1);
   }
-  last = Clock::now();  // the yield or nap itself isn't the guest's time
+  s.last = Clock::now();  // the yield or nap itself isn't the guest's time
 }
 template <typename Rep, typename Period>
 void Sleep(std::chrono::duration<Rep, Period> duration) {

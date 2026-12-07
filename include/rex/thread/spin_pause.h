@@ -34,6 +34,8 @@
 #include <cstdint>
 #include <thread>
 
+#include <rex/thread/wait_stats.h>
+
 #if defined(_M_X64) || defined(__x86_64__) || defined(_M_IX86) || defined(__i386__)
 #include <immintrin.h>
 #elif defined(_MSC_VER) && defined(_M_ARM64)
@@ -73,16 +75,22 @@ inline void GuestSpinPause(uint32_t site) {
     Clock::time_point last{};
     Clock::time_point wait_start{};
     Clock::duration spinning{};  // time of the wait spent stepping, yielding or sleeping
+    WaitStats* stats = nullptr;  // this thread's counters for the log (wait_stats.h)
   };
   static thread_local State s;  // one thread_local: one TLS lookup per step
+  if (!s.stats) s.stats = RegisterWaitStats();
   const Clock::time_point now = Clock::now();
   const Clock::duration gap = now - s.last;
   if (site != s.site || gap > kWaitGap) {
     s.site = site;
     s.wait_start = now;
     s.spinning = Clock::duration::zero();
+    WaitStats::Add(s.stats->spin_waits, 1);
   } else if (gap < kTightGap) {
     s.spinning += gap;
+    WaitStats::Add(s.stats->spin_step_ns, std::chrono::duration_cast<std::chrono::nanoseconds>(gap).count());
+  } else {
+    WaitStats::Add(s.stats->spin_gap_ns, std::chrono::duration_cast<std::chrono::nanoseconds>(gap).count());
   }
   s.last = now;
   const Clock::duration waited = now - s.wait_start;
@@ -92,14 +100,16 @@ inline void GuestSpinPause(uint32_t site) {
   }
 #if defined(_WIN32)
   constexpr Clock::duration kNapAfter = std::chrono::milliseconds(1);
-  if (waited < kNapAfter) {
+  const bool sleep = waited >= kNapAfter;
+  if (!sleep) {
     std::this_thread::yield();
   } else {
     GuestSpinNap();
   }
 #else
   constexpr Clock::duration kSleepAfter = std::chrono::microseconds(200);
-  if (waited < kSleepAfter) {
+  const bool sleep = waited >= kSleepAfter;
+  if (!sleep) {
     std::this_thread::yield();
   } else {
     std::this_thread::sleep_for(std::chrono::microseconds(50));
@@ -108,6 +118,8 @@ inline void GuestSpinPause(uint32_t site) {
   const Clock::time_point after = Clock::now();
   s.spinning += after - now;
   s.last = after;
+  WaitStats::Add(sleep ? s.stats->spin_sleep_ns : s.stats->spin_yield_ns,
+                 std::chrono::duration_cast<std::chrono::nanoseconds>(after - now).count());
 }
 
 }  // namespace rex::thread
