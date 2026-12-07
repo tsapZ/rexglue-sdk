@@ -97,9 +97,35 @@ void SyncMemory() {
 // The cctpl back-off's Windows nap (spin_pause.h): Nap's high-resolution waitable timer (Windows 10
 // 1803 and later) sleeps one tick, about 0.5 ms, whatever shorter time is asked; a normal one or
 // Sleep(1) would take up to 15.6 ms. Nap keeps one timer per thread and yields where there is none
-// (saying so once).
+// (saying so once). Under Wine / Proton that timer may wait a whole host tick (1 ms or more), which a game thread's
+// wait can't take every step: the first naps are timed, and if they take more than 1 ms on average the back-off yields
+// instead, as before it (saying so once).
 void GuestSpinNap() {
+  constexpr int kTimedNaps = 16;
+  static std::atomic<int> verdict{0};  // 0 still timing, 1 naps are short, 2 naps are too long: yield
+  static std::atomic<int> timed{0};
+  static std::atomic<int64_t> timed_us{0};
+  const int v = verdict.load(std::memory_order_relaxed);
+  if (v == 2) {
+    MaybeYield();
+    return;
+  }
+  if (v == 1) {
+    Nap(std::chrono::microseconds(50));
+    return;
+  }
+  const auto start = std::chrono::steady_clock::now();
   Nap(std::chrono::microseconds(50));
+  timed_us.fetch_add(
+      std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count());
+  if (timed.fetch_add(1) + 1 == kTimedNaps) {
+    // (A nap another thread is timing meanwhile may be in the sum or not: an estimate, which is all this needs.)
+    const int64_t average_us = timed_us.load() / kTimedNaps;
+    if (average_us > 1000) {
+      spdlog::warn("Guest wait naps take {} us on average: guest wait loops yield instead of napping", average_us);
+    }
+    verdict.store(average_us > 1000 ? 2 : 1);
+  }
 }
 
 void Sleep(std::chrono::microseconds duration) {
@@ -117,6 +143,7 @@ void Nap(std::chrono::microseconds duration) {
   struct NapTimer {
     HANDLE handle =
         CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    DWORD create_error = handle ? 0 : GetLastError();
     ~NapTimer() {
       if (handle) CloseHandle(handle);
     }
@@ -124,14 +151,23 @@ void Nap(std::chrono::microseconds duration) {
   thread_local NapTimer timer;
   LARGE_INTEGER due;
   due.QuadPart = -static_cast<LONGLONG>(duration.count()) * 10;  // relative, in 100 ns units
-  if (timer.handle && SetWaitableTimerEx(timer.handle, &due, 0, nullptr, nullptr, nullptr, 0)) {
-    WaitForSingleObject(timer.handle, INFINITE);
-    return;
+  const char* failed = "CreateWaitableTimerExW";
+  DWORD error = timer.create_error;
+  if (timer.handle) {
+    if (!SetWaitableTimerEx(timer.handle, &due, 0, nullptr, nullptr, nullptr, 0)) {
+      failed = "SetWaitableTimerEx";
+      error = GetLastError();
+    } else if (WaitForSingleObject(timer.handle, INFINITE) == WAIT_OBJECT_0) {
+      return;
+    } else {
+      failed = "WaitForSingleObject";
+      error = GetLastError();
+    }
   }
   static std::atomic<bool> told{false};
   if (!told.exchange(true)) {
-    spdlog::warn("No high-resolution waitable timer (error 0x{:08X}): guest wait loops yield instead of napping",
-                 GetLastError());
+    spdlog::warn("High-resolution nap timer: {} failed (error 0x{:08X}): guest wait loops yield instead of napping",
+                 failed, error);
   }
   MaybeYield();
 }
