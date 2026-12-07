@@ -86,14 +86,16 @@ X_RESULT xeXamDispatchDialog(T* dialog, std::function<X_RESULT(T*)> close_callba
         [&dialog, &result, &close_callback]() { result = close_callback(dialog); });
     rex::thread::Fence fence;
     rex::ui::WindowedAppContext* app_context = REX_KERNEL_STATE()->emulator()->app_context();
+    // Counted before the UI thread shows it, so the game's input is held from the dialog's first frame on
+    // (xam_input.cpp, HideInputDuringDialog).
+    ++xam_dialogs_shown_;
     if (app_context &&
         app_context->CallInUIThreadSynchronous([&dialog, &fence]() { dialog->Then(&fence); })) {
-      ++xam_dialogs_shown_;
       fence.Wait();
-      --xam_dialogs_shown_;
     } else {
       delete dialog;
     }
+    --xam_dialogs_shown_;
     // dialog should be deleted at this point!
     return result;
   };
@@ -128,14 +130,15 @@ X_RESULT xeXamDispatchDialogEx(T* dialog,
       result = close_callback(dialog, extended_error, length);
     });
     rex::thread::Fence fence;
+    // Counted before the UI thread shows it (see xeXamDispatchDialog).
+    ++xam_dialogs_shown_;
     if (app_context &&
         app_context->CallInUIThreadSynchronous([&dialog, &fence]() { dialog->Then(&fence); })) {
-      ++xam_dialogs_shown_;
       fence.Wait();
-      --xam_dialogs_shown_;
     } else {
       delete dialog;
     }
+    --xam_dialogs_shown_;
     // dialog should be deleted at this point!
     return result;
   };
