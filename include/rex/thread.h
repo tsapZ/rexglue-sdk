@@ -139,15 +139,21 @@ inline void BackoffYield() {
   static thread_local State s;
   if (!s.stats) s.stats = RegisterWaitStats();
   const Clock::time_point now = Clock::now();
-  if (now - s.last > kNewWait) s.start = now;
-  if (now - s.start < kYieldOnly) {
+  const auto ns = [](Clock::duration d) { return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(d).count()); };
+  WaitStats::Add(s.stats->polls, 1);
+  if (now - s.last > kNewWait) {
+    s.start = now;
+  } else {
+    WaitStats::Add(s.stats->poll_gap_ns, ns(now - s.last));
+  }
+  const bool nap = now - s.start >= kYieldOnly;
+  if (!nap) {
     MaybeYield();
-    WaitStats::Add(s.stats->poll_yields, 1);
   } else {
     Nap(kNap);
-    WaitStats::Add(s.stats->poll_naps, 1);
   }
   s.last = Clock::now();  // the yield or nap itself isn't the guest's time
+  WaitStats::Add(nap ? s.stats->poll_nap_ns : s.stats->poll_yield_ns, ns(s.last - now));
 }
 template <typename Rep, typename Period>
 void Sleep(std::chrono::duration<Rep, Period> duration) {
