@@ -12,6 +12,7 @@
 // Disable warnings about unused parameters for kernel functions
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 
+#include <atomic>
 #include <cstring>
 
 #include <rex/assert.h>
@@ -42,6 +43,16 @@ uint32_t ToXdkProtectFlags(uint32_t protect) {
     result |= X_PAGE_WRITECOMBINE;
   }
   return result;
+}
+
+// A guest allocation that found no room used to return its failure without a word, so a game that then used the
+// null pointer looked like a game bug (Spyro's Adventure 2026-12-10: a crash on a worker thread right after a hub
+// load, under host memory pressure). The first few failures and every 100th after are logged; a game that probes
+// fixed addresses on purpose (base given) only adds a few lines.
+static bool ShouldLogAllocFailure(uint32_t& count) {
+  static std::atomic<uint32_t> failures{0};
+  count = ++failures;
+  return count <= 8 || count % 100 == 0;
 }
 
 uint32_t FromXdkProtectFlags(uint32_t protect) {
@@ -173,6 +184,12 @@ u32 NtAllocateVirtualMemory_entry(mapped_u32 base_addr_ptr, mapped_u32 region_si
   }
   if (!address) {
     // Failed - assume no memory available.
+    uint32_t count = 0;
+    if (ShouldLogAllocFailure(count)) {
+      REXKRNL_WARN("NtAllocateVirtualMemory: no room for {:#x} bytes ({} KB pages, base {:#x}, type {:#x}); "
+                   "guest allocation failure {}",
+                   adjusted_size, page_size / 1024, adjusted_base, uint32_t(alloc_type), count);
+    }
     return X_STATUS_NO_MEMORY;
   }
 
@@ -400,6 +417,12 @@ u32 MmAllocatePhysicalMemoryEx_entry(u32 flags, u32 region_size, u32 protect_bit
   if (!heap->AllocRange(heap_min_addr, heap_max_addr, adjusted_size, adjusted_alignment,
                         allocation_type, protect, top_down, &base_address)) {
     // Failed - assume no memory available.
+    uint32_t count = 0;
+    if (ShouldLogAllocFailure(count)) {
+      REXKRNL_WARN("MmAllocatePhysicalMemoryEx: no room for {:#x} bytes ({} KB pages, range {:#x}-{:#x}); "
+                   "guest allocation failure {}",
+                   adjusted_size, page_size / 1024, uint32_t(min_addr_range), uint32_t(max_addr_range), count);
+    }
     return 0;
   }
   REXKRNL_IMPORT_RESULT("MmAllocatePhysicalMemoryEx", "addr={:#x}", base_address);
