@@ -12,6 +12,9 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <mutex>
+#include <utility>
+#include <vector>
 
 #include <fmt/format.h>
 
@@ -52,6 +55,52 @@ const uint32_t XAPC::kDummyRundownRoutine;
 using namespace rex::literals;
 
 uint32_t next_xthread_id_ = 0;
+
+namespace {
+
+// Threads that ended on their own host thread (Exit(), or Terminate() from inside), each with that host thread. Exit()
+// keeps its object alive past ReleaseHandle() with a reference of its own, which a local object_ref would drop only by
+// unwinding: rex::thread::Thread::Exit() is ExitThread on Windows, which doesn't unwind, so every such thread object
+// stayed for good, with its host thread handle, its PCR and its thread state (Spyro's Adventure 2026-12-10: two per
+// level load, none ever destroyed). The reference goes here instead and is dropped once the host thread has ended.
+// Never destroyed itself, so no thread object goes after the kernel at process exit.
+struct ExitedThreads {
+  std::mutex lock;
+  std::vector<std::pair<object_ref<XThread>, rex::thread::Thread*>> held;
+};
+
+ExitedThreads& Exited() {
+  static auto* exited = new ExitedThreads();
+  return *exited;
+}
+
+void HoldUntilHostThreadEnds(object_ref<XThread> self, rex::thread::Thread* host) {
+  auto& exited = Exited();
+  std::lock_guard<std::mutex> guard(exited.lock);
+  exited.held.emplace_back(std::move(self), host);
+}
+
+// On the thread that creates the next one, never on an ending thread itself.
+void ReleaseEndedThreads() {
+  std::vector<object_ref<XThread>> ended;
+  {
+    auto& exited = Exited();
+    std::lock_guard<std::mutex> guard(exited.lock);
+    for (auto it = exited.held.begin(); it != exited.held.end();) {
+      // No host thread to ask: keep it, as before this list.
+      if (it->second &&
+          rex::thread::Wait(it->second, false, std::chrono::milliseconds(0)) == rex::thread::WaitResult::kSuccess) {
+        ended.push_back(std::move(it->first));
+        it = exited.held.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+  // `ended` lets go here, outside the lock: a thread object's destructor takes the kernel's own locks.
+}
+
+}  // namespace
 
 XThread::XThread(KernelState* kernel_state)
     : XObject(kernel_state, kObjectType), guest_thread_(true) {}
@@ -327,6 +376,8 @@ void XThread::FreeStack() {
 }
 
 X_STATUS XThread::Create() {
+  ReleaseEndedThreads();
+
   // Thread kernel object.
   if (!CreateNative<X_KTHREAD>()) {
     REXSYS_WARN("Unable to allocate thread object");
@@ -534,6 +585,7 @@ X_STATUS XThread::Exit(int exit_code) {
   PROFILE_THREAD_EXIT();
 
   running_ = false;
+  HoldUntilHostThreadEnds(std::move(self), thread_.get());
   ReleaseHandle();
 
   // NOTE: this does not return!
@@ -557,6 +609,7 @@ X_STATUS XThread::Terminate(int exit_code) {
     // the thread object before Thread::Exit() reaches pthread_exit().
     auto self = retain_object(this);
     FreeStack();
+    HoldUntilHostThreadEnds(std::move(self), thread_.get());
     ReleaseHandle();
     rex::thread::Thread::Exit(exit_code);
   } else {
