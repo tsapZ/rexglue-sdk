@@ -317,6 +317,10 @@ class XThread : public XObject {
   static uint32_t GetCurrentThreadHandle();
   static uint32_t GetCurrentThreadId();
 
+  // Lets go of the ended threads still waiting to be destroyed, without destroying them: for the
+  // kernel's teardown, after which their destructors would use a freed kernel.
+  static void ForgetEndedThreads();
+
   // If the title is terminating and this is a running guest thread, self-exits
   // via Exit(0) and DOES NOT RETURN. Called from the kernel wait primitives.
   static void CheckTitleTermination();

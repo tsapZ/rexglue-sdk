@@ -58,49 +58,88 @@ uint32_t next_xthread_id_ = 0;
 
 namespace {
 
-// Threads that ended on their own host thread (Exit(), or Terminate() from inside), each with that host thread. Exit()
-// keeps its object alive past ReleaseHandle() with a reference of its own, which a local object_ref would drop only by
-// unwinding: rex::thread::Thread::Exit() is ExitThread on Windows, which doesn't unwind, so every such thread object
-// stayed for good, with its host thread handle, its PCR and its thread state (Spyro's Adventure 2026-12-10: two per
-// level load, none ever destroyed). The reference goes here instead and is dropped once the host thread has ended.
-// Never destroyed itself, so no thread object goes after the kernel at process exit.
-struct ExitedThreads {
-  std::mutex lock;
-  std::vector<std::pair<object_ref<XThread>, rex::thread::Thread*>> held;
+// A thread that ended on its own host thread (Exit(), or Terminate() from inside it). Exit() keeps
+// its object alive past ReleaseHandle() with a reference of its own, which a local object_ref
+// drops only by unwinding; rex::thread::Thread::Exit() is ExitThread on Windows, which doesn't
+// unwind, so every such thread object stayed for good, with its host thread handle, its PCR and
+// its thread state (Spyro's Adventure 2026-12-10: two per level load, none ever destroyed). The
+// reference waits here instead until its host thread has ended, and one thread start more: on
+// POSIX the end is signalled just before pthread_exit, while the thread still unwinds.
+struct EndedThread {
+  object_ref<XThread> object;
+  rex::thread::Thread* host;
+  bool seen_ended;
 };
 
-ExitedThreads& Exited() {
-  static auto* exited = new ExitedThreads();
-  return *exited;
+struct EndedThreads {
+  std::mutex lock;
+  std::vector<EndedThread> held;
+};
+
+// Never destroyed, so no thread object goes after the kernel at process exit; emptied without
+// destroying anything when the kernel goes (XThread::ForgetEndedThreads).
+EndedThreads& Ended() {
+  static auto* ended = new EndedThreads();
+  return *ended;
 }
 
 void HoldUntilHostThreadEnds(object_ref<XThread> self, rex::thread::Thread* host) {
-  auto& exited = Exited();
-  std::lock_guard<std::mutex> guard(exited.lock);
-  exited.held.emplace_back(std::move(self), host);
+  auto& ended = Ended();
+  std::lock_guard<std::mutex> guard(ended.lock);
+  ended.held.push_back(EndedThread{std::move(self), host, false});
 }
 
-// On the thread that creates the next one, never on an ending thread itself.
+// On the thread that starts the next one: a thread object is no longer destroyed on its own
+// thread, which is why the ending thread undoes its host fiber itself (UndoMainFiber).
 void ReleaseEndedThreads() {
-  std::vector<object_ref<XThread>> ended;
+  std::vector<object_ref<XThread>> released;
   {
-    auto& exited = Exited();
-    std::lock_guard<std::mutex> guard(exited.lock);
-    for (auto it = exited.held.begin(); it != exited.held.end();) {
-      // No host thread to ask: keep it, as before this list.
-      if (it->second &&
-          rex::thread::Wait(it->second, false, std::chrono::milliseconds(0)) == rex::thread::WaitResult::kSuccess) {
-        ended.push_back(std::move(it->first));
-        it = exited.held.erase(it);
-      } else {
-        ++it;
+    auto& ended = Ended();
+    std::lock_guard<std::mutex> guard(ended.lock);
+    for (auto it = ended.held.begin(); it != ended.held.end();) {
+      if (it->seen_ended) {
+        released.push_back(std::move(it->object));
+        it = ended.held.erase(it);
+        continue;
       }
+      // No host thread to ask: kept, as before this list.
+      if (it->host && rex::thread::Wait(it->host, false, std::chrono::milliseconds(0)) ==
+                          rex::thread::WaitResult::kSuccess) {
+        it->seen_ended = true;
+      }
+      ++it;
     }
   }
-  // `ended` lets go here, outside the lock: a thread object's destructor takes the kernel's own locks.
+  // `released` lets go here, outside the lock: a thread object's destructor takes kernel locks.
+}
+
+// On the ending thread, right before its host thread ends. Fiber::Destroy() of a thread fiber
+// converts the CALLING thread back, so the host fiber made in Execute() is undone here, where it
+// belongs. Left to the kernel's fiber list when the guest registered it as its own fiber
+// (ConvertThreadToFiber without ConvertFiberToThread), as a guest fiber then may be running.
+void UndoMainFiber(XThread* thread) {
+  auto* fiber = thread->main_fiber();
+  if (!fiber) {
+    return;
+  }
+  thread->set_main_fiber(nullptr);
+  const uint32_t guest_fiber = thread->guest_object<X_KTHREAD>()->fiber_ptr;
+  if (!guest_fiber && rex::thread::Fiber::Current() == fiber) {
+    fiber->Destroy();
+  }
 }
 
 }  // namespace
+
+void XThread::ForgetEndedThreads() {
+  auto& ended = Ended();
+  std::lock_guard<std::mutex> guard(ended.lock);
+  for (auto& entry : ended.held) {
+    // Left alive on purpose: their kernel is going, and their destructors would use it.
+    static_cast<void>(entry.object.release());
+  }
+  ended.held.clear();
+}
 
 XThread::XThread(KernelState* kernel_state)
     : XObject(kernel_state, kObjectType), guest_thread_(true) {}
@@ -138,7 +177,13 @@ XThread::XThread(KernelState* kernel_state, uint32_t stack_size, uint32_t xapi_t
 
 XThread::~XThread() {
   if (main_fiber_) {
-    main_fiber_->Destroy();
+    // Only a thread ended from outside (Terminate() on another thread) still has one here, and
+    // this runs on another thread too: Destroy() would convert THAT thread back, so only the
+    // object goes. One the guest registered as its own fiber is the kernel fiber list's.
+    const uint32_t guest_fiber = guest_object<X_KTHREAD>()->fiber_ptr;
+    if (!guest_fiber) {
+      delete main_fiber_;
+    }
     main_fiber_ = nullptr;
   }
 
@@ -585,6 +630,7 @@ X_STATUS XThread::Exit(int exit_code) {
   PROFILE_THREAD_EXIT();
 
   running_ = false;
+  UndoMainFiber(this);
   HoldUntilHostThreadEnds(std::move(self), thread_.get());
   ReleaseHandle();
 
@@ -609,6 +655,7 @@ X_STATUS XThread::Terminate(int exit_code) {
     // the thread object before Thread::Exit() reaches pthread_exit().
     auto self = retain_object(this);
     FreeStack();
+    UndoMainFiber(this);
     HoldUntilHostThreadEnds(std::move(self), thread_.get());
     ReleaseHandle();
     rex::thread::Thread::Exit(exit_code);

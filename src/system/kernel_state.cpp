@@ -161,6 +161,10 @@ void KernelState::SetProcessTLSVars(X_KPROCESS* process, uint32_t num_slots, uin
 }
 
 KernelState::~KernelState() {
+  // Ended threads waiting for the next thread start to be destroyed would otherwise be destroyed
+  // by a later kernel's first thread start, against this one.
+  XThread::ForgetEndedThreads();
+
   app_manager_.reset();
 
   // Stop the dispatch thread before touching the object table
