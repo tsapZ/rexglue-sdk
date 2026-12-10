@@ -45,15 +45,21 @@ uint32_t ToXdkProtectFlags(uint32_t protect) {
   return result;
 }
 
-// A guest allocation that found no room used to return its failure without a word, so a game that then used the
-// null pointer looked like a game bug (Spyro's Adventure 2026-12-10: a crash on a worker thread right after a hub
-// load, under host memory pressure). The first few failures and every 100th after are logged; a game that probes
-// fixed addresses on purpose (base given) only adds a few lines.
-static bool ShouldLogAllocFailure(uint32_t& count) {
-  static std::atomic<uint32_t> failures{0};
-  count = ++failures;
-  return count <= 8 || count % 100 == 0;
-}
+// A guest allocation that found no room used to return its failure without a word, so a game
+// that then used the null pointer looked like a game bug (Spyro's Adventure 2026-12-10: a crash
+// on a worker thread right after a hub load, under host memory pressure). Each kind of failure
+// has its own count, of which the first eight and every 100th after are logged: a game that
+// probes fixed addresses at startup (base given) can't use up the lines of a later real one.
+struct AllocFailureLog {
+  std::atomic<uint32_t> failures{0};
+  bool Next(uint32_t& count) {
+    count = ++failures;
+    return count <= 8 || count % 100 == 0;
+  }
+};
+static AllocFailureLog virtual_any_failures;
+static AllocFailureLog virtual_at_base_failures;
+static AllocFailureLog physical_failures;
 
 uint32_t FromXdkProtectFlags(uint32_t protect) {
   uint32_t result = 0;
@@ -185,10 +191,12 @@ u32 NtAllocateVirtualMemory_entry(mapped_u32 base_addr_ptr, mapped_u32 region_si
   if (!address) {
     // Failed - assume no memory available.
     uint32_t count = 0;
-    if (ShouldLogAllocFailure(count)) {
-      REXKRNL_WARN("NtAllocateVirtualMemory: no room for {:#x} bytes ({} KB pages, base {:#x}, type {:#x}); "
-                   "guest allocation failure {}",
-                   adjusted_size, page_size / 1024, adjusted_base, uint32_t(alloc_type), count);
+    auto& failures = adjusted_base ? virtual_at_base_failures : virtual_any_failures;
+    if (failures.Next(count)) {
+      REXKRNL_WARN(
+          "NtAllocateVirtualMemory: no room for {:#x} bytes ({} KB pages, base {:#x}, "
+          "type {:#x}); failure {} of this kind",
+          adjusted_size, page_size / 1024, adjusted_base, uint32_t(alloc_type), count);
     }
     return X_STATUS_NO_MEMORY;
   }
@@ -418,10 +426,12 @@ u32 MmAllocatePhysicalMemoryEx_entry(u32 flags, u32 region_size, u32 protect_bit
                         allocation_type, protect, top_down, &base_address)) {
     // Failed - assume no memory available.
     uint32_t count = 0;
-    if (ShouldLogAllocFailure(count)) {
-      REXKRNL_WARN("MmAllocatePhysicalMemoryEx: no room for {:#x} bytes ({} KB pages, range {:#x}-{:#x}); "
-                   "guest allocation failure {}",
-                   adjusted_size, page_size / 1024, uint32_t(min_addr_range), uint32_t(max_addr_range), count);
+    if (physical_failures.Next(count)) {
+      REXKRNL_WARN(
+          "MmAllocatePhysicalMemoryEx: no room for {:#x} bytes ({} KB pages, range "
+          "{:#x}-{:#x}); failure {} of this kind",
+          adjusted_size, page_size / 1024, uint32_t(min_addr_range), uint32_t(max_addr_range),
+          count);
     }
     return 0;
   }
