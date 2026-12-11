@@ -1,4 +1,5 @@
 #include "texture_cache.h"
+#include "fetch_constants.h"
 
 #include <algorithm>
 #include <bit>
@@ -364,7 +365,7 @@ bool NativeTextureCache::ReadTextures(const SpirvShader& shader, bool vertex, Dr
     // A fetch constant that isn't a usable texture of the binding's dimension
     // reads as zero on the guest - bind a zero-cleared fallback of the same
     // dimension rather than dropping the draw. Its signs stay unsigned.
-    if (ShouldUseFallbackTexture(fetch.type == xenos::FetchConstantType::kTexture,
+    if (ShouldUseFallbackTexture(UsableTextureFetch(fetch.type),
                                  base_page || mip_page,
                                  TextureBindingMatchesDimension(binding.dimension,
                                                                 fetch.dimension))) {
@@ -1186,7 +1187,7 @@ bool NativeTextureCache::ReadTexture(const SlotSubresourceCache& slot_info, Draw
                                      ResolvedDependentInfo* dependent_out) {
   const auto& fetch = slot_info.fetch;
   const TextureFormatInfo& info = slot_info.info;
-  if (fetch.type != xenos::FetchConstantType::kTexture || info.format == VK_FORMAT_UNDEFINED) {
+  if (!UsableTextureFetch(fetch.type) || info.format == VK_FORMAT_UNDEFINED) {
     return false;
   }
   const bool cube = fetch.dimension == xenos::DataDimension::kCube;

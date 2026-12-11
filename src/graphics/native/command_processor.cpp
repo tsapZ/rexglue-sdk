@@ -25,6 +25,7 @@
 #include <rex/ui/vulkan/util.h>
 
 #include "draw_input.h"
+#include "fetch_constants.h"
 #include "graphics_system.h"
 #include "resolve_guest_memory.h"
 
@@ -2067,7 +2068,7 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
       continue;
     }
     auto fetch = regs.GetVertexFetch(fc);
-    if (fetch.type != xenos::FetchConstantType::kVertex) {
+    if (!UsableVertexFetch(fetch.type)) {
       return false;
     }
     if (use_shared_vertices) {
@@ -3300,7 +3301,7 @@ bool NativeCommandProcessor::SyncMemexportForDraw(const SpirvShader& vs, const S
         return;
       }
       const auto fetch = regs.GetTextureFetch(binding.fetch_constant);
-      if (fetch.type != xenos::FetchConstantType::kTexture) {
+      if (!UsableTextureFetch(fetch.type)) {
         continue;
       }
       MemexportTextureRange& range = memexport_texture_ranges_[binding.fetch_constant];
@@ -3347,7 +3348,7 @@ bool NativeCommandProcessor::SyncMemexportForDraw(const SpirvShader& vs, const S
     // newer memexport output is restored from the readback slots).
     for (const auto& binding : vs.vertex_bindings()) {
       const auto fetch = regs.GetVertexFetch(binding.fetch_constant);
-      if (fetch.type == xenos::FetchConstantType::kVertex &&
+      if (UsableVertexFetch(fetch.type) &&
           memexport_gpu_newer_.Overlaps(fetch.address << 2, fetch.size << 2)) {
         overlaps = true;
       }
