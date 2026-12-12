@@ -3770,8 +3770,7 @@ bool NativeCommandProcessor::StoreResolvePixels(uint32_t address, uint32_t end, 
     // host resolution (the top-left host pixel of each guest pixel). Without it (a multisampled
     // source) the stencil is 0, as depth_pack_rgba8.comp packs it.
     const uint32_t guest_width = extent.width / scale_x;
-    if (!guest_width || guest_width != rect.width ||
-        pixels.size() != size_t(rect.width) * rect.height * sizeof(float)) {
+    if (!guest_width || guest_width != rect.width) {
       return false;
     }
     const bool have_stencil = stencil.size() == size_t(extent.width) * extent.height;
@@ -3782,17 +3781,10 @@ bool NativeCommandProcessor::StoreResolvePixels(uint32_t address, uint32_t end, 
         REXGPU_WARN("Native Vulkan: depth resolve readback at {:#010x} without its stencil", address);
       }
     }
-    const uint8_t* data = pixels.data();
-    stored = StoreTiledResolve32(guest, pitch, rect, endian, [&](uint32_t x, uint32_t y) {
-      float value;
-      std::memcpy(&value, data + (size_t(y) * guest_width + x) * sizeof(float), sizeof(value));
-      const uint32_t depth24 =
-          float_depth ? xenos::Float32To20e4(value, true)
-                      : uint32_t(std::nearbyint(std::clamp(value, 0.0f, 1.0f) * 16777215.0f));
-      const uint32_t stencil_value =
-          have_stencil ? stencil[size_t(y) * scale_y * extent.width + size_t(x) * scale_x] : 0;
-      return (depth24 << 8) | stencil_value;
-    });
+    // The pixels' size is checked there.
+    stored = StoreTiledResolveDepth(guest, pitch, rect, endian, pixels, float_depth,
+                                    have_stencil ? stencil : std::span<const uint8_t>{},
+                                    extent.width, scale_x, scale_y);
   } else {
     stored = StoreTiledResolveRgba8(guest, pitch, rect, endian, pixels);
   }
