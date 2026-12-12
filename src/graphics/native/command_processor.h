@@ -133,9 +133,41 @@ class NativeCommandProcessor : public CommandProcessor {
     VkBuffer src_buffer = VK_NULL_HANDLE;
     std::vector<VkBufferCopy> regions;
   };
+  // A resolve read back without waiting ("fast"/"some" with readback_resolve_addresses): its image
+  // (and a depth resolve's source stencil) is copied into a slot's buffers in the command stream
+  // right after the resolve; a later resolve to the same address writes the newest finished slot
+  // to guest memory (QueueResolveReadback).
+  struct ResolveReadbackSlot {
+    std::unique_ptr<ImageReadback> pixels;
+    std::unique_ptr<ImageReadback> stencil;
+    // The guest-size copy of a resolution-scaled resolve, kept until the slot's copy is done.
+    std::optional<ColorImage> downsampled;
+    // The submission that carries the copy (0: none yet).
+    uint64_t submission_written = 0;
+    // What the store needs, from the resolve that wrote the slot.
+    uint32_t end = 0;
+    uint32_t pitch = 0;
+    ResolveRectangle rect{};
+    xenos::Endian128 endian = xenos::Endian128::kNone;
+    VkExtent2D extent{};
+    uint32_t scale_x = 1;
+    uint32_t scale_y = 1;
+    bool depth = false;
+    bool float_depth = false;
+  };
+  struct QueuedResolveReadback {
+    std::shared_ptr<ResolveReadbackSlot> slot;
+    // The resolve's destination and its rectangle there (host pixels).
+    std::shared_ptr<ColorImage> image;
+    VkOffset2D offset{};
+    VkExtent2D extent{};
+    // A depth resolve's source, when its stencil is copied too (the slot's stencil readback).
+    std::shared_ptr<ColorImage> stencil_source;
+  };
   using FrameCommand = std::variant<QueuedDraw, QueuedResolve, QueuedTargetClear,
                                     QueuedBufferUpload, QueuedIndexUpload, QueuedTileTransfer,
-                                    QueuedMemexportCopy, QueuedSharedVertexRestore>;
+                                    QueuedMemexportCopy, QueuedSharedVertexRestore,
+                                    QueuedResolveReadback>;
   using PendingFastClear = NativeTargetCache::PendingFastClear;
   using PendingColorFastClear = NativeTargetCache::PendingColorFastClear;
   using CachedResolve = NativeTextureCache::CachedResolve;
@@ -196,13 +228,34 @@ class NativeCommandProcessor : public CommandProcessor {
   void RecordTileTransfer(const QueuedTileTransfer& transfer);
   void RecordMemexportCopy(const QueuedMemexportCopy& copy);
   void RecordSharedVertexRestore(const QueuedSharedVertexRestore& restore);
+  // With `stencil_source` (a single-sampled depth image): also its stencil over `src_extent` at
+  // `stencil_offset`, in the same submission, one byte per host pixel into `stencil_out`.
   bool CaptureResolveImage(ColorImage& image, VkOffset2D src_offset, VkExtent2D src_extent,
-                           uint32_t scale_x, uint32_t scale_y, std::vector<uint8_t>& pixels_out);
+                           uint32_t scale_x, uint32_t scale_y, std::vector<uint8_t>& pixels_out,
+                           ColorImage* stencil_source = nullptr, VkOffset2D stencil_offset = {},
+                           std::vector<uint8_t>* stencil_out = nullptr);
   // `destination`, `offset` and `extent` are copies: capturing moves pending_, which holds the
-  // queued resolve, into a frame slot that is then cleared.
+  // queued resolve, into a frame slot that is then cleared. `depth`: an R32_SFLOAT depth resolve,
+  // stored as 24-bit depth words (`float_depth`: D24FS8's 20e4) over the stencil of
+  // `depth_source` at `depth_source_offset` (0 when that is multisampled).
   bool ReadBackResolve(const draw_util::ResolveInfo& copy, uint32_t address, uint32_t pitch,
                        std::shared_ptr<ColorImage> destination, VkOffset2D offset,
-                       VkExtent2D extent, uint32_t scale_x, uint32_t scale_y);
+                       VkExtent2D extent, uint32_t scale_x, uint32_t scale_y, bool depth,
+                       bool float_depth, std::shared_ptr<ColorImage> depth_source,
+                       VkOffset2D depth_source_offset);
+  // Converts read-back pixels (a depth resolve's R32_SFLOAT depth and, if given, its host-size
+  // stencil) to the guest's words and stores them tiled in guest memory.
+  bool StoreResolvePixels(uint32_t address, uint32_t end, uint32_t pitch,
+                          const ResolveRectangle& rect, xenos::Endian128 endian,
+                          VkExtent2D extent, uint32_t scale_x, uint32_t scale_y, bool depth,
+                          bool float_depth, std::span<const uint8_t> pixels,
+                          std::span<const uint8_t> stencil);
+  // The "fast"/"some" readback of a listed resolve: stores the newest finished earlier copy of
+  // `address`, then queues this resolve's copy after it in pending_.
+  bool QueueResolveReadback(const draw_util::ResolveInfo& copy, uint32_t address,
+                            uint32_t pitch, const QueuedResolve& resolve, uint32_t scale_x,
+                            uint32_t scale_y, bool depth, bool float_depth);
+  void RecordResolveReadback(const QueuedResolveReadback& readback);
   // Copies memexported ranges from the shared vertex buffer back to guest
   // memory, waiting for the GPU.
   bool ReadBackMemexport(std::span<const draw_util::MemExportRange> ranges);
@@ -449,6 +502,13 @@ class NativeCommandProcessor : public CommandProcessor {
     uint64_t last_use_submission = 0;
   };
   std::unordered_map<uint64_t, MemexportReadbackEntry> memexport_readbacks_;
+  struct ResolveReadbackEntry {
+    std::vector<std::shared_ptr<ResolveReadbackSlot>> slots;
+    // The newest submission whose copy went to guest memory.
+    uint64_t stored_submission = 0;
+  };
+  static constexpr size_t kMaxResolveReadbackSlots = 4;
+  std::unordered_map<uint32_t, ResolveReadbackEntry> resolve_readbacks_;
   // Guest bytes whose newest memexport output is still only on the GPU.
   MemexportTracker memexport_gpu_newer_;
   // Guest ranges each texture fetch constant covers, for SyncMemexportForDraw. Keyed by the six
