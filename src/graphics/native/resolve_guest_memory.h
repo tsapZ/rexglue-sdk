@@ -78,11 +78,11 @@ inline bool StoreTiledResolve32(std::span<uint8_t> guest, uint32_t pitch,
 // multiple of 4, one(x, y, dest) for the rest of the row (x and y relative to the rectangle).
 // Those four are 16 consecutive bytes in guest memory: GetTiledOffset2D for 32-bit texels puts x
 // bits 0-1 at byte bits 2-3 and x bit 2 at bit 5 (texels 4-7 follow 32 bytes later). One offset
-// and one 16-byte store per four texels: a 1280x704 depth store took about 2.4 ms texel by texel
-// and 0.6 ms this way with SSE2 (2026-12-12, a copy of both in a bench, same bytes).
+// and one 16-byte store per four texels: a 1280x704 depth store, which Spyro's Adventure has the
+// command processor thread do every frame, ran about 3 times as fast this way with SSE2 as texel
+// by texel (2026-12-12, both in one standalone program, the same bytes).
 // The caller has checked TiledResolve32Fits. The rectangle comes by value here and in the stores
-// below: the byte stores may alias anything a reference points at, so a referenced rectangle was
-// read again after every store (1.3 ms instead of 0.6 for that depth store).
+// below, so the compiler needn't read it again after each byte store (which may alias it).
 template <typename Four, typename One>
 inline void ForEachTiledResolve32(uint8_t* guest, uint32_t pitch, const ResolveRectangle rect,
                                   Four&& four, One&& one) {
@@ -110,8 +110,8 @@ inline void ForEachTiledResolve32(uint8_t* guest, uint32_t pitch, const ResolveR
 }
 
 // Calls f with the endian as a compile-time constant (std::integral_constant), and below with a
-// bool: the stores' loops then hold no choice per texel (a 1280x704 depth store took 1.3-1.4 ms
-// with the endian and the depth format chosen in the loop, 2026-12-12).
+// bool: the stores' loops then hold no choice per texel (with the endian and the depth format
+// chosen inside the loop, that depth store was only about 1.7 times as fast as texel by texel).
 template <typename F>
 inline void WithEndian(xenos::Endian endian, F&& f) {
   switch (endian) {
@@ -223,7 +223,8 @@ inline bool StoreTiledResolveRgba8(std::span<uint8_t> guest, uint32_t pitch,
 // reads them for shaders); `stencil` the source's stencil bytes at host resolution,
 // `stencil_width` per row, of which the top-left host pixel of each guest pixel is taken (scale_x
 // by scale_y host pixels per guest pixel); empty for a stencil of 0 (a multisampled source, as
-// depth_pack_rgba8.comp packs it).
+// depth_pack_rgba8.comp packs it). A stencil that doesn't reach every guest pixel's byte is left
+// out the same way: the depth still goes in.
 inline bool StoreTiledResolveDepth(std::span<uint8_t> guest, uint32_t pitch,
                                    const ResolveRectangle rect, xenos::Endian128 endian,
                                    std::span<const uint8_t> depth, bool float_depth,
@@ -233,13 +234,10 @@ inline bool StoreTiledResolveDepth(std::span<uint8_t> guest, uint32_t pitch,
       !TiledResolve32Fits(guest, pitch, rect, endian)) {
     return false;
   }
-  const bool have_stencil = !stencil.empty();
-  if (have_stencil &&
-      (!scale_x || !scale_y ||
-       uint64_t(rect.height - 1) * scale_y * stencil_width + uint64_t(rect.width - 1) * scale_x >=
-           stencil.size())) {
-    return false;
-  }
+  const bool have_stencil =
+      !stencil.empty() && scale_x && scale_y &&
+      uint64_t(rect.height - 1) * scale_y * stencil_width + uint64_t(rect.width - 1) * scale_x <
+          stencil.size();
   const uint8_t* data = depth.data();
   const uint8_t* stencil_data = stencil.data();
   const size_t stencil_row = size_t(scale_y) * stencil_width;

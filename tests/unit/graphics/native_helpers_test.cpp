@@ -357,11 +357,12 @@ TEST_CASE("Native tiled resolve stores match the texel-by-texel reference", "[gp
     for (uint32_t endian_index = 0; endian_index < 4; ++endian_index) {
       const auto endian = xenos::Endian128(endian_index);
       std::vector<uint8_t> expected(bound + 16, 0xCC), stored(bound + 16, 0xCC);
-      REQUIRE(native::StoreTiledResolve32(expected, kPitch, rect, endian, [&](uint32_t x, uint32_t y) {
+      const auto pixel_at = [&](uint32_t x, uint32_t y) {
         uint32_t texel;
         std::memcpy(&texel, pixels.data() + (size_t(y) * rect.width + x) * 4, 4);
         return texel;
-      }));
+      };
+      REQUIRE(native::StoreTiledResolve32(expected, kPitch, rect, endian, pixel_at));
       REQUIRE(native::StoreTiledResolveRgba8(stored, kPitch, rect, endian, pixels));
       CHECK(stored == expected);
 
@@ -375,14 +376,15 @@ TEST_CASE("Native tiled resolve stores match the texel-by-texel reference", "[gp
           }
           std::fill(expected.begin(), expected.end(), uint8_t(0xCC));
           std::fill(stored.begin(), stored.end(), uint8_t(0xCC));
-          REQUIRE(native::StoreTiledResolve32(expected, kPitch, rect, endian, [&](uint32_t x, uint32_t y) {
+          const auto word_at = [&](uint32_t x, uint32_t y) {
             const float value = depths[size_t(y) * rect.width + x];
             const uint32_t depth24 =
                 float_depth ? xenos::Float32To20e4(value, true) : native::DepthToUnorm24(value);
             const uint32_t s =
                 scale ? stencil[size_t(y) * scale_y * stencil_width + size_t(x) * scale_x] : 0;
             return (depth24 << 8) | s;
-          }));
+          };
+          REQUIRE(native::StoreTiledResolve32(expected, kPitch, rect, endian, word_at));
           REQUIRE(native::StoreTiledResolveDepth(stored, kPitch, rect, endian, depth_bytes,
                                                  float_depth, stencil, stencil_width, scale_x,
                                                  scale_y));
@@ -396,11 +398,12 @@ TEST_CASE("Native tiled resolve stores match the texel-by-texel reference", "[gp
   }
 }
 
-TEST_CASE("Native tiled depth resolve rejects short inputs without writing", "[gpu][native]") {
+TEST_CASE("Native tiled depth resolve rejects short buffers and drops only a short stencil",
+          "[gpu][native]") {
   constexpr uint32_t kPitch = 64;
   const native::ResolveRectangle rect{3, 1, 9, 5};
-  const uint32_t bound =
-      texture_util::GetTiledAddressUpperBound2D(rect.x + rect.width, rect.y + rect.height, kPitch, 2);
+  const uint32_t bound = texture_util::GetTiledAddressUpperBound2D(rect.x + rect.width,
+                                                                   rect.y + rect.height, kPitch, 2);
   std::vector<float> depths(size_t(rect.width) * rect.height, 0.5f);
   const std::span<const uint8_t> depth_bytes(reinterpret_cast<const uint8_t*>(depths.data()),
                                              depths.size() * sizeof(float));
@@ -409,14 +412,6 @@ TEST_CASE("Native tiled depth resolve rejects short inputs without writing", "[g
   CHECK_FALSE(native::StoreTiledResolveDepth(guest, kPitch, rect, xenos::Endian128::k8in32,
                                              depth_bytes.first(depth_bytes.size() - 4), true, {},
                                              0, 1, 1));
-  // The last guest pixel's stencil byte one past the end.
-  CHECK_FALSE(native::StoreTiledResolveDepth(
-      guest, kPitch, rect, xenos::Endian128::k8in32, depth_bytes, true,
-      std::span<const uint8_t>(stencil).first(size_t(rect.height - 1) * 2 * rect.width * 2 +
-                                               size_t(rect.width - 1) * 2),
-      rect.width * 2, 2, 2));
-  CHECK_FALSE(native::StoreTiledResolveDepth(guest, kPitch, rect, xenos::Endian128::k8in32,
-                                             depth_bytes, true, stencil, rect.width * 2, 0, 2));
   std::vector<uint8_t> short_guest(bound - 1, 0x55);
   CHECK_FALSE(native::StoreTiledResolveDepth(short_guest, kPitch, rect, xenos::Endian128::k8in32,
                                              depth_bytes, false, {}, 0, 1, 1));
@@ -428,6 +423,21 @@ TEST_CASE("Native tiled depth resolve rejects short inputs without writing", "[g
   }
   CHECK(native::StoreTiledResolveDepth(guest, kPitch, rect, xenos::Endian128::k8in32, depth_bytes,
                                        true, stencil, rect.width * 2, 2, 2));
+
+  // A stencil that misses the last guest pixel's byte, or a scale of 0: the depth goes in with a
+  // stencil of 0.
+  std::vector<uint8_t> expected(bound, 0x55);
+  REQUIRE(native::StoreTiledResolveDepth(expected, kPitch, rect, xenos::Endian128::k8in32,
+                                         depth_bytes, true, {}, 0, 1, 1));
+  const auto short_stencil = std::span<const uint8_t>(stencil).first(
+      size_t(rect.height - 1) * 2 * rect.width * 2 + size_t(rect.width - 1) * 2);
+  for (const uint32_t scale_x : {2u, 0u}) {
+    std::vector<uint8_t> stored(bound, 0x55);
+    const auto given = scale_x ? short_stencil : std::span<const uint8_t>(stencil);
+    CHECK(native::StoreTiledResolveDepth(stored, kPitch, rect, xenos::Endian128::k8in32,
+                                         depth_bytes, true, given, rect.width * 2, scale_x, 2));
+    CHECK(stored == expected);
+  }
 }
 
 TEST_CASE("Native unorm depth matches the clamped round", "[gpu][native]") {
