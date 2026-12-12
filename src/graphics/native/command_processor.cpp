@@ -43,6 +43,7 @@ REXCVAR_DEFINE_INT32(pipeline_wait_budget_ms, 4, "GPU",
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DECLARE(bool, present_use_actual_aspect);
 REXCVAR_DECLARE(bool, readback_memexport_fast);
+REXCVAR_DECLARE(std::string, readback_resolve_addresses);
 REXCVAR_DECLARE(std::string, resolution);
 
 namespace rex::graphics::native {
@@ -3002,6 +3003,12 @@ bool NativeCommandProcessor::IssueCopy() {
           xenos::SurfaceNumberFormat::kUnsignedRepeatingFraction &&
       !copy.copy_dest_info.copy_dest_swap && !dest_array &&
       uint32_t(copy.copy_dest_info.copy_dest_endian) <= 3;
+  // A depth resolve the CPU reads: read back from its R32_SFLOAT image as the guest's depth words
+  // (ReadBackResolve). Spyro's Adventure picks the tiles the sun lights from one (without it the
+  // shadow edges come out wrong, as on the Xenos backends without readback).
+  const bool depth_readback_eligible = depth && output_format == VK_FORMAT_R32_SFLOAT &&
+                                       !dest_array &&
+                                       uint32_t(copy.copy_dest_info.copy_dest_endian) <= 3;
   const uint32_t copy_dest_pitch = regs.Get<reg::RB_COPY_DEST_PITCH>().copy_dest_pitch;
   // In the destination image's coordinates, which the deferred readback uses with the entry's
   // address: a resolve continuing a tiled destination starts at that destination's tile offset.
@@ -3072,27 +3079,57 @@ bool NativeCommandProcessor::IssueCopy() {
                     format_convert,
                     std::ldexp(1.0f, exp_bias),
                     dest_array ? copy.copy_dest_info.copy_dest_slice : 0u});
+  ResetCurrentRunVertexReads();
+  // "full": every eligible resolve, read back at once (waiting for the GPU). "fast" and "some": only
+  // the ones readback_resolve_addresses lists, the few a game's CPU reads, without waiting: the copy
+  // goes into the command stream and a later resolve to the address writes it to guest memory, a
+  // frame late like the Xenos backends' "fast" (waiting at each cost Spyro's Adventure 145 -> 34
+  // FPS). Without a list, "fast" and "some" read nothing back.
+  // A depth clear that comes with the resolve goes in after the readback: its stencil copy reads
+  // the source the resolve read, not the cleared one.
+  bool result = true;
+  if (rgba8_readback_eligible || depth_readback_eligible) {
+    const ReadbackResolveMode readback_mode = GetReadbackResolveMode(false);
+    const bool listed = (readback_mode == ReadbackResolveMode::kFast ||
+                         readback_mode == ReadbackResolveMode::kSome) &&
+                        !REXCVAR_GET(readback_resolve_addresses).empty();
+    const bool wanted =
+        (readback_mode == ReadbackResolveMode::kFull || listed) &&
+        IsResolveReadbackWanted(copy.copy_dest_extent_start, copy.copy_dest_extent_length);
+    // ReadBackResolvedMemory finds RGBA8 resolves by these notes; only the waiting readback
+    // below already put the current pixels in guest memory.
+    if (rgba8_readback_eligible && !(wanted && !listed)) {
+      NoteResolvedRange(copy.copy_dest_extent_start, copy.copy_dest_extent_length, 32,
+                        copy_scaled);
+    }
+    if (wanted) {
+      const auto& resolve = std::get<QueuedResolve>(pending_[resolve_index]);
+      if (listed) {
+        result = QueueResolveReadback(copy, resolve_address, copy_dest_pitch, resolve, sx, sy,
+                                      depth_readback_eligible,
+                                      depth_format == xenos::DepthRenderTargetFormat::kD24FS8);
+      } else {
+        result = ReadBackResolve(copy, resolve_address, copy_dest_pitch, resolve.destination,
+                                 resolve.destination_offset, resolve.extent, sx, sy,
+                                 depth_readback_eligible,
+                                 depth_format == xenos::DepthRenderTargetFormat::kD24FS8,
+                                 resolve.source, resolve.source_offset);
+      }
+    }
+  }
   if (depth_clear) {
     pending_.emplace_back(std::move(*depth_clear));
   }
-  ResetCurrentRunVertexReads();
-  // shortcut: immediate RGBA8 copies only, add delayed modes and other layouts with native packing.
-  if (rgba8_readback_eligible) {
-    if (GetReadbackResolveMode(false) == ReadbackResolveMode::kFull &&
-        IsResolveReadbackWanted(copy.copy_dest_extent_start, copy.copy_dest_extent_length)) {
-      const auto& resolve = std::get<QueuedResolve>(pending_[resolve_index]);
-      return ReadBackResolve(copy, resolve_address, copy_dest_pitch, resolve.destination,
-                             resolve.destination_offset, resolve.extent, sx, sy);
-    }
-    NoteResolvedRange(copy.copy_dest_extent_start, copy.copy_dest_extent_length, 32, copy_scaled);
-  }
-  return true;
+  return result;
 }
 
 bool NativeCommandProcessor::CaptureResolveImage(ColorImage& image, VkOffset2D src_offset,
                                                  VkExtent2D src_extent, uint32_t scale_x,
                                                  uint32_t scale_y,
-                                                 std::vector<uint8_t>& pixels_out) {
+                                                 std::vector<uint8_t>& pixels_out,
+                                                 ColorImage* stencil_source,
+                                                 VkOffset2D stencil_offset,
+                                                 std::vector<uint8_t>* stencil_out) {
   ++stats_.resolve_captures;
   const bool scaled = scale_x > 1 || scale_y > 1;
   const VkExtent2D guest_extent{src_extent.width / scale_x, src_extent.height / scale_y};
@@ -3102,15 +3139,27 @@ bool NativeCommandProcessor::CaptureResolveImage(ColorImage& image, VkOffset2D s
   std::optional<ColorImage> downsampled;
   if (scaled) {
     downsampled.emplace(*vulkan_device_, vma_allocator_);
-    if (!downsampled->Initialize(guest_extent, ColorImage::kFormat, VK_SAMPLE_COUNT_1_BIT,
+    if (!downsampled->Initialize(guest_extent, image.format(), VK_SAMPLE_COUNT_1_BIT,
                                  VK_IMAGE_ASPECT_COLOR_BIT, 1, false)) {
       return false;
     }
   }
   auto readback = std::make_unique<ImageReadback>(*vulkan_device_);
   if (!readback->Initialize(scaled ? VkRect2D{{0, 0}, guest_extent}
-                                   : VkRect2D{src_offset, src_extent}) ||
-      !BeginCommands()) {
+                                   : VkRect2D{src_offset, src_extent})) {
+    return false;
+  }
+  // The stencil at host resolution (no blit for stencil); the caller picks the guest pixels.
+  std::unique_ptr<ImageReadback> stencil_readback;
+  if (stencil_source && stencil_out && stencil_source->samples() == VK_SAMPLE_COUNT_1_BIT &&
+      (stencil_source->aspects() & VK_IMAGE_ASPECT_STENCIL_BIT)) {
+    stencil_readback = std::make_unique<ImageReadback>(*vulkan_device_);
+    if (!stencil_readback->Initialize(VkRect2D{stencil_offset, src_extent}, 1,
+                                      VK_IMAGE_ASPECT_STENCIL_BIT)) {
+      stencil_readback.reset();
+    }
+  }
+  if (!BeginCommands()) {
     return false;
   }
   RecordPending();
@@ -3130,12 +3179,21 @@ bool NativeCommandProcessor::CaptureResolveImage(ColorImage& image, VkOffset2D s
     blit.dstOffsets[1] = {int32_t(guest_extent.width), int32_t(guest_extent.height), 1};
     cmd_blit_image_(command_buffer_, image.image(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                     downsampled->image(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
-                    VK_FILTER_LINEAR);
+                    image.format() == ColorImage::kFormat ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
     downsampled->Transition(command_buffer_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                             VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
     recorded = readback->Record(command_buffer_, downsampled->image(), downsampled->extent());
   } else {
     recorded = readback->Record(command_buffer_, image.image(), image.extent());
+  }
+  if (stencil_readback) {
+    // The draw passes set an attachment's layout themselves before rendering to it.
+    stencil_source->Transition(command_buffer_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    if (!stencil_readback->Record(command_buffer_, stencil_source->image(),
+                                  stencil_source->extent())) {
+      stencil_readback.reset();
+    }
   }
   image.Transition(command_buffer_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, kAllShaderReadStages,
                    VK_ACCESS_SHADER_READ_BIT);
@@ -3157,6 +3215,13 @@ bool NativeCommandProcessor::CaptureResolveImage(ColorImage& image, VkOffset2D s
     return false;
   }
   pixels_out.assign(mapped.begin(), mapped.end());
+  if (stencil_out) {
+    stencil_out->clear();
+    if (stencil_readback) {
+      const auto stencil = stencil_readback->Map(frames_[frame].fence);
+      stencil_out->assign(stencil.begin(), stencil.end());
+    }
+  }
   return true;
 }
 
@@ -3221,6 +3286,8 @@ void NativeCommandProcessor::MergeSegmentToGuest(const MemexportTracker::OwnedSe
 }
 
 void NativeCommandProcessor::DestroyMemexportReadbacks() {
+  // The delayed resolve readbacks' slots too (commands still holding one keep it alive).
+  resolve_readbacks_.clear();
   if (!vulkan_device_) {
     memexport_readbacks_.clear();
     memexport_gpu_newer_.clear();
@@ -3664,21 +3731,72 @@ bool NativeCommandProcessor::ReadBackMemexport(
 bool NativeCommandProcessor::ReadBackResolve(const draw_util::ResolveInfo& copy, uint32_t address,
                                              uint32_t pitch, std::shared_ptr<ColorImage> destination,
                                              VkOffset2D offset, VkExtent2D extent,
-                                             uint32_t scale_x, uint32_t scale_y) {
+                                             uint32_t scale_x, uint32_t scale_y, bool depth,
+                                             bool float_depth,
+                                             std::shared_ptr<ColorImage> depth_source,
+                                             VkOffset2D depth_source_offset) {
   const uint32_t end = copy.copy_dest_extent_start + copy.copy_dest_extent_length;
   const auto access = memory_->GetPhysicalHeap()->QueryRangeAccess(address, end - 1);
   if (access != memory::PageAccess::kReadWrite && access != memory::PageAccess::kExecuteReadWrite) {
     return true;
   }
   std::vector<uint8_t> pixels;
-  if (!CaptureResolveImage(*destination, offset, extent, scale_x, scale_y, pixels)) {
+  std::vector<uint8_t> stencil;
+  if (!CaptureResolveImage(*destination, offset, extent, scale_x, scale_y, pixels,
+                           depth ? depth_source.get() : nullptr, depth_source_offset,
+                           depth ? &stencil : nullptr)) {
     return false;
   }
   const ResolveRectangle rect{copy.copy_dest_x, copy.copy_dest_y, extent.width / scale_x,
                               extent.height / scale_y};
-  const bool stored = StoreTiledResolveRgba8({memory_->TranslatePhysical(address), end - address},
-                                             pitch, rect, copy.copy_dest_info.copy_dest_endian,
-                                             pixels);
+  return StoreResolvePixels(address, end, pitch, rect, copy.copy_dest_info.copy_dest_endian, extent,
+                            scale_x, scale_y, depth, float_depth, pixels, stencil);
+}
+
+bool NativeCommandProcessor::StoreResolvePixels(uint32_t address, uint32_t end, uint32_t pitch,
+                                                const ResolveRectangle& rect,
+                                                xenos::Endian128 endian, VkExtent2D extent,
+                                                uint32_t scale_x, uint32_t scale_y, bool depth,
+                                                bool float_depth, std::span<const uint8_t> pixels,
+                                                std::span<const uint8_t> stencil) {
+  const auto access = memory_->GetPhysicalHeap()->QueryRangeAccess(address, end - 1);
+  if (access != memory::PageAccess::kReadWrite && access != memory::PageAccess::kExecuteReadWrite) {
+    return true;
+  }
+  const std::span<uint8_t> guest{memory_->TranslatePhysical(address), end - address};
+  bool stored;
+  if (depth) {
+    // The image holds the depth the way depth_pack_rgba8.comp reads it for shaders; the guest word
+    // is the 24-bit depth (20e4 float or unorm) over the 8-bit stencil, taken from the source at
+    // host resolution (the top-left host pixel of each guest pixel). Without it (a multisampled
+    // source) the stencil is 0, as depth_pack_rgba8.comp packs it.
+    const uint32_t guest_width = extent.width / scale_x;
+    if (!guest_width || guest_width != rect.width ||
+        pixels.size() != size_t(rect.width) * rect.height * sizeof(float)) {
+      return false;
+    }
+    const bool have_stencil = stencil.size() == size_t(extent.width) * extent.height;
+    if (!have_stencil) {
+      static bool warned = false;
+      if (!warned) {
+        warned = true;
+        REXGPU_WARN("Native Vulkan: depth resolve readback at {:#010x} without its stencil", address);
+      }
+    }
+    const uint8_t* data = pixels.data();
+    stored = StoreTiledResolve32(guest, pitch, rect, endian, [&](uint32_t x, uint32_t y) {
+      float value;
+      std::memcpy(&value, data + (size_t(y) * guest_width + x) * sizeof(float), sizeof(value));
+      const uint32_t depth24 =
+          float_depth ? xenos::Float32To20e4(value, true)
+                      : uint32_t(std::nearbyint(std::clamp(value, 0.0f, 1.0f) * 16777215.0f));
+      const uint32_t stencil_value =
+          have_stencil ? stencil[size_t(y) * scale_y * extent.width + size_t(x) * scale_x] : 0;
+      return (depth24 << 8) | stencil_value;
+    });
+  } else {
+    stored = StoreTiledResolveRgba8(guest, pitch, rect, endian, pixels);
+  }
   if (stored) {
     // The CPU wrote guest memory directly, bypassing the access-violation watch,
     // so anything cached from the written range is stale now.
@@ -3686,6 +3804,164 @@ bool NativeCommandProcessor::ReadBackResolve(const draw_util::ResolveInfo& copy,
     InvalidateSharedVertices(address, end - address);
   }
   return stored;
+}
+
+bool NativeCommandProcessor::QueueResolveReadback(const draw_util::ResolveInfo& copy,
+                                                  uint32_t address, uint32_t pitch,
+                                                  const QueuedResolve& resolve, uint32_t scale_x,
+                                                  uint32_t scale_y, bool depth, bool float_depth) {
+  // Copied first: `resolve` lives in pending_, which the copy below is added to.
+  const std::shared_ptr<ColorImage> image = resolve.destination;
+  const std::shared_ptr<ColorImage> source = resolve.source;
+  const VkOffset2D offset = resolve.destination_offset;
+  const VkOffset2D source_offset = resolve.source_offset;
+  const VkExtent2D extent = resolve.extent;
+  const uint64_t completed = PollCompletedSubmission();
+  auto& entry = resolve_readbacks_[address];
+  // This resolve's range: an older copy is written only into the same one (a copy from before
+  // the buffer at this address changed size could run past it).
+  const uint32_t end = copy.copy_dest_extent_start + copy.copy_dest_extent_length;
+  const VkExtent2D guest_extent{extent.width / scale_x, extent.height / scale_y};
+  const ResolveRectangle rect{copy.copy_dest_x, copy.copy_dest_y, guest_extent.width,
+                              guest_extent.height};
+  const auto same_layout = [&](const ResolveReadbackSlot& slot) {
+    return slot.end == end && slot.pitch == pitch && slot.rect.x == rect.x &&
+           slot.rect.y == rect.y && slot.rect.width == rect.width &&
+           slot.rect.height == rect.height;
+  };
+  // Guest memory gets the newest finished copy it hasn't had yet.
+  ResolveReadbackSlot* newest = nullptr;
+  for (const auto& slot : entry.slots) {
+    if (slot->submission_written > entry.stored_submission &&
+        slot->submission_written <= completed && same_layout(*slot) &&
+        (!newest || slot->submission_written > newest->submission_written)) {
+      newest = slot.get();
+    }
+  }
+  if (newest) {
+    entry.stored_submission = newest->submission_written;
+    const auto mapped = newest->pixels ? newest->pixels->MapRecorded() : std::span<const uint8_t>{};
+    if (!mapped.empty()) {
+      const auto stencil =
+          newest->stencil ? newest->stencil->MapRecorded() : std::span<const uint8_t>{};
+      StoreResolvePixels(address, newest->end, newest->pitch, newest->rect, newest->endian,
+                         newest->extent, newest->scale_x, newest->scale_y, newest->depth,
+                         newest->float_depth, mapped, stencil);
+    }
+  }
+  // This resolve's copy goes into a slot whose last copy is done; with all of them still in
+  // flight it is skipped (a later one is read).
+  std::shared_ptr<ResolveReadbackSlot> slot;
+  for (const auto& candidate : entry.slots) {
+    if (candidate->submission_written <= completed) {
+      slot = candidate;
+      break;
+    }
+  }
+  if (!slot) {
+    if (entry.slots.size() >= kMaxResolveReadbackSlots) {
+      return true;
+    }
+    slot = entry.slots.emplace_back(std::make_shared<ResolveReadbackSlot>());
+  }
+  const bool scaled = scale_x > 1 || scale_y > 1;
+  if (!guest_extent.width || !guest_extent.height || (scaled && !cmd_blit_image_)) {
+    return true;
+  }
+  if (!scaled) {
+    slot->downsampled.reset();
+  } else if (!slot->downsampled || slot->downsampled->format() != image->format() ||
+             slot->downsampled->extent().width != guest_extent.width ||
+             slot->downsampled->extent().height != guest_extent.height) {
+    slot->downsampled.reset();
+    slot->downsampled.emplace(*vulkan_device_, vma_allocator_);
+    if (!slot->downsampled->Initialize(guest_extent, image->format(), VK_SAMPLE_COUNT_1_BIT,
+                                       VK_IMAGE_ASPECT_COLOR_BIT, 1, false)) {
+      slot->downsampled.reset();
+      return true;
+    }
+  }
+  const auto same_rect = [](VkRect2D a, VkRect2D b) {
+    return a.offset.x == b.offset.x && a.offset.y == b.offset.y &&
+           a.extent.width == b.extent.width && a.extent.height == b.extent.height;
+  };
+  const VkRect2D pixel_rect = scaled ? VkRect2D{{0, 0}, guest_extent} : VkRect2D{offset, extent};
+  if (!slot->pixels || !same_rect(slot->pixels->rectangle(), pixel_rect)) {
+    slot->pixels = std::make_unique<ImageReadback>(*vulkan_device_);
+    if (!slot->pixels->Initialize(pixel_rect)) {
+      slot->pixels.reset();
+      return true;
+    }
+  }
+  const bool with_stencil = depth && source && source->samples() == VK_SAMPLE_COUNT_1_BIT &&
+                            (source->aspects() & VK_IMAGE_ASPECT_STENCIL_BIT);
+  const VkRect2D stencil_rect{source_offset, extent};
+  if (!with_stencil) {
+    slot->stencil.reset();
+  } else if (!slot->stencil || !same_rect(slot->stencil->rectangle(), stencil_rect)) {
+    slot->stencil = std::make_unique<ImageReadback>(*vulkan_device_);
+    if (!slot->stencil->Initialize(stencil_rect, 1, VK_IMAGE_ASPECT_STENCIL_BIT)) {
+      slot->stencil.reset();
+    }
+  }
+  slot->end = end;
+  slot->pitch = pitch;
+  slot->rect = rect;
+  slot->endian = copy.copy_dest_info.copy_dest_endian;
+  slot->extent = extent;
+  slot->scale_x = scale_x;
+  slot->scale_y = scale_y;
+  slot->depth = depth;
+  slot->float_depth = float_depth;
+  // pending_ goes out with the next submission, which gets this number.
+  slot->submission_written = clock_.next;
+  pending_.emplace_back(QueuedResolveReadback{slot, image, offset, extent,
+                                              slot->stencil ? source : nullptr});
+  return true;
+}
+
+void NativeCommandProcessor::RecordResolveReadback(const QueuedResolveReadback& readback) {
+  ResolveReadbackSlot& slot = *readback.slot;
+  ColorImage& image = *readback.image;
+  if (!slot.pixels) {
+    return;
+  }
+  ++stats_.resolve_captures;
+  image.Transition(command_buffer_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                   VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+  if (slot.downsampled) {
+    // (Not 'small': a macro in the Windows headers.)
+    ColorImage& guest_image = *slot.downsampled;
+    guest_image.Transition(command_buffer_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                           VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+    VkImageBlit blit{};
+    blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    blit.srcOffsets[0] = {readback.offset.x, readback.offset.y, 0};
+    blit.srcOffsets[1] = {readback.offset.x + int32_t(readback.extent.width),
+                          readback.offset.y + int32_t(readback.extent.height), 1};
+    blit.dstOffsets[0] = {0, 0, 0};
+    blit.dstOffsets[1] = {int32_t(guest_image.extent().width),
+                          int32_t(guest_image.extent().height), 1};
+    cmd_blit_image_(command_buffer_, image.image(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    guest_image.image(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
+                    image.format() == ColorImage::kFormat ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
+    guest_image.Transition(command_buffer_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    slot.pixels->Record(command_buffer_, guest_image.image(), guest_image.extent());
+  } else {
+    slot.pixels->Record(command_buffer_, image.image(), image.extent());
+  }
+  image.Transition(command_buffer_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, kAllShaderReadStages,
+                   VK_ACCESS_SHADER_READ_BIT);
+  if (slot.stencil && readback.stencil_source) {
+    // The draw passes set an attachment's layout themselves before rendering to it.
+    readback.stencil_source->Transition(command_buffer_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                        VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                        VK_ACCESS_TRANSFER_READ_BIT);
+    slot.stencil->Record(command_buffer_, readback.stencil_source->image(),
+                         readback.stencil_source->extent());
+  }
 }
 
 bool NativeCommandProcessor::ReadBackResolvedRange(uint32_t address, uint32_t length,
@@ -3904,6 +4180,9 @@ void NativeCommandProcessor::BuildPendingImageEvents() {
                    {r->destination_offset, r->extent});
     } else if (const auto* c = std::get_if<QueuedTargetClear>(&cmd)) {
       record_event(c->target.get(), idx, true, c->area);
+    } else if (const auto* rb = std::get_if<QueuedResolveReadback>(&cmd)) {
+      record_event(rb->image.get(), idx, false, {});
+      record_event(rb->stencil_source.get(), idx, false, {});
     }
   }
 }
@@ -4963,6 +5242,8 @@ size_t NativeCommandProcessor::RecordPending() {
           RecordMemexportCopy(*memexport_copy);
         } else if (const auto* restore = std::get_if<QueuedSharedVertexRestore>(&command)) {
           RecordSharedVertexRestore(*restore);
+        } else if (const auto* readback = std::get_if<QueuedResolveReadback>(&command)) {
+          RecordResolveReadback(*readback);
         } else {
           RecordTargetClear(std::get<QueuedTargetClear>(command));
         }
@@ -5082,6 +5363,12 @@ void NativeCommandProcessor::AbandonRecording() {
   // Returns the command buffer to the initial state whether or not it was ended. The slot's
   // fence was reset by BeginCommands and stays unsignaled; the slot is not marked submitted.
   vk.vkResetCommandPool(vulkan_device_->device(), frames_[current_frame_].command_pool, 0);
+  // A dropped readback copy never runs: its slot is free again and holds nothing to store.
+  for (const auto& command : pending_) {
+    if (const auto* readback = std::get_if<QueuedResolveReadback>(&command)) {
+      readback->slot->submission_written = 0;
+    }
+  }
   FreeResolveDescriptors(pending_);
   pending_.clear();
   pending_passes_.clear();

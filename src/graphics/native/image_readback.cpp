@@ -18,7 +18,8 @@ ImageReadback::~ImageReadback() {
   vk.vkFreeMemory(device, memory_, nullptr);
 }
 
-bool ImageReadback::Initialize(VkRect2D rectangle) {
+bool ImageReadback::Initialize(VkRect2D rectangle, uint32_t texel_bytes,
+                               VkImageAspectFlags aspect) {
   if (buffer_) {
     REXLOG_ERROR("Native Vulkan readback: already initialized");
     return false;
@@ -31,7 +32,7 @@ bool ImageReadback::Initialize(VkRect2D rectangle) {
                  rectangle.extent.height, rectangle.offset.x, rectangle.offset.y);
     return false;
   }
-  const VkDeviceSize row_pitch = VkDeviceSize(rectangle.extent.width) * 4;
+  const VkDeviceSize row_pitch = VkDeviceSize(rectangle.extent.width) * texel_bytes;
   const VkDeviceSize size = row_pitch * rectangle.extent.height;
   if (!ui::vulkan::util::CreateDedicatedAllocationBuffer(
           &device_, size, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
@@ -51,11 +52,14 @@ bool ImageReadback::Initialize(VkRect2D rectangle) {
     return false;
   }
   rectangle_ = rectangle;
+  aspect_ = aspect;
   size_ = size;
   return true;
 }
 
 bool ImageReadback::Record(VkCommandBuffer commands, VkImage image, VkExtent2D image_extent) {
+  // A failed copy must not hand out the buffer's earlier one.
+  recorded_ = false;
   if (!buffer_ || !mapped_) {
     REXLOG_ERROR("Native Vulkan readback: copy recorded before allocation");
     return false;
@@ -74,7 +78,7 @@ bool ImageReadback::Record(VkCommandBuffer commands, VkImage image, VkExtent2D i
 
   const auto& vk = device_.functions();
   VkBufferImageCopy copy{};
-  copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+  copy.imageSubresource = {aspect_, 0, 0, 1};
   copy.imageOffset = {rectangle_.offset.x, rectangle_.offset.y, 0};
   copy.imageExtent = {rectangle_.extent.width, rectangle_.extent.height, 1};
   vk.vkCmdCopyImageToBuffer(commands, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer_, 1,
@@ -102,6 +106,13 @@ std::span<const uint8_t> ImageReadback::Map(VkFence fence) {
     return {};
   }
   if (!Invalidate()) {
+    return {};
+  }
+  return {static_cast<const uint8_t*>(mapped_), size_t(size_)};
+}
+
+std::span<const uint8_t> ImageReadback::MapRecorded() {
+  if (!recorded_ || !mapped_ || !Invalidate()) {
     return {};
   }
   return {static_cast<const uint8_t*>(mapped_), size_t(size_)};
