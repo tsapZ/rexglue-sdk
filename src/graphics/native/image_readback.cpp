@@ -58,6 +58,8 @@ bool ImageReadback::Initialize(VkRect2D rectangle, uint32_t texel_bytes,
 }
 
 bool ImageReadback::Record(VkCommandBuffer commands, VkImage image, VkExtent2D image_extent) {
+  // A failed copy must not hand out the buffer's earlier one.
+  recorded_ = false;
   if (!buffer_ || !mapped_) {
     REXLOG_ERROR("Native Vulkan readback: copy recorded before allocation");
     return false;

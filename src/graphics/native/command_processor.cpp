@@ -3078,40 +3078,48 @@ bool NativeCommandProcessor::IssueCopy() {
                     format_convert,
                     std::ldexp(1.0f, exp_bias),
                     dest_array ? copy.copy_dest_info.copy_dest_slice : 0u});
-  if (depth_clear) {
-    pending_.emplace_back(std::move(*depth_clear));
-  }
   ResetCurrentRunVertexReads();
   // "full": every eligible resolve, read back at once (waiting for the GPU). "fast" and "some": only
   // the ones readback_resolve_addresses lists, the few a game's CPU reads, without waiting: the copy
   // goes into the command stream and a later resolve to the address writes it to guest memory, a
   // frame late like the Xenos backends' "fast" (waiting at each cost Spyro's Adventure 145 -> 34
   // FPS). Without a list, "fast" and "some" read nothing back.
+  // A depth clear that comes with the resolve goes in after the readback: its stencil copy reads
+  // the source the resolve read, not the cleared one.
+  bool result = true;
   if (rgba8_readback_eligible || depth_readback_eligible) {
     const ReadbackResolveMode readback_mode = GetReadbackResolveMode(false);
     const bool listed = (readback_mode == ReadbackResolveMode::kFast ||
                          readback_mode == ReadbackResolveMode::kSome) &&
                         !REXCVAR_GET(readback_resolve_addresses).empty();
-    if ((readback_mode == ReadbackResolveMode::kFull || listed) &&
-        IsResolveReadbackWanted(copy.copy_dest_extent_start, copy.copy_dest_extent_length)) {
-      const auto& resolve = std::get<QueuedResolve>(pending_[resolve_index]);
-      if (listed) {
-        return QueueResolveReadback(copy, resolve_address, copy_dest_pitch, resolve, sx, sy,
-                                    depth_readback_eligible,
-                                    depth_format == xenos::DepthRenderTargetFormat::kD24FS8);
-      }
-      return ReadBackResolve(copy, resolve_address, copy_dest_pitch, resolve.destination,
-                             resolve.destination_offset, resolve.extent, sx, sy,
-                             depth_readback_eligible,
-                             depth_format == xenos::DepthRenderTargetFormat::kD24FS8,
-                             resolve.source, resolve.source_offset);
-    }
-    if (rgba8_readback_eligible) {
+    const bool wanted =
+        (readback_mode == ReadbackResolveMode::kFull || listed) &&
+        IsResolveReadbackWanted(copy.copy_dest_extent_start, copy.copy_dest_extent_length);
+    // ReadBackResolvedMemory finds RGBA8 resolves by these notes; only the waiting readback
+    // below already put the current pixels in guest memory.
+    if (rgba8_readback_eligible && !(wanted && !listed)) {
       NoteResolvedRange(copy.copy_dest_extent_start, copy.copy_dest_extent_length, 32,
                         copy_scaled);
     }
+    if (wanted) {
+      const auto& resolve = std::get<QueuedResolve>(pending_[resolve_index]);
+      if (listed) {
+        result = QueueResolveReadback(copy, resolve_address, copy_dest_pitch, resolve, sx, sy,
+                                      depth_readback_eligible,
+                                      depth_format == xenos::DepthRenderTargetFormat::kD24FS8);
+      } else {
+        result = ReadBackResolve(copy, resolve_address, copy_dest_pitch, resolve.destination,
+                                 resolve.destination_offset, resolve.extent, sx, sy,
+                                 depth_readback_eligible,
+                                 depth_format == xenos::DepthRenderTargetFormat::kD24FS8,
+                                 resolve.source, resolve.source_offset);
+      }
+    }
   }
-  return true;
+  if (depth_clear) {
+    pending_.emplace_back(std::move(*depth_clear));
+  }
+  return result;
 }
 
 bool NativeCommandProcessor::CaptureResolveImage(ColorImage& image, VkOffset2D src_offset,
