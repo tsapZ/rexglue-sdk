@@ -333,6 +333,13 @@ bool D3D12RenderTargetCache::Initialize() {
   if (path_ == Path::kPixelShaderInterlock && !provider.AreRasterizerOrderedViewsSupported()) {
     path_ = Path::kHostRenderTargets;
   }
+  // Which one ran, for reports: with the setting empty or "auto" it depends on the GPU (pre-Arc Intel: ROV).
+  {
+    const std::string& chosen = REXCVAR_GET(render_target_path_d3d12);
+    REXGPU_INFO("D3D12 render target cache: {} path ({})",
+                path_ == Path::kPixelShaderInterlock ? "ROV" : "RTV",
+                chosen == "rtv" || chosen == "rov" ? "set" : "chosen for this GPU");
+  }
 
   // Create the buffer for reinterpreting EDRAM contents.
   uint32_t edram_buffer_size =
