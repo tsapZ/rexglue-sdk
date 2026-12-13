@@ -659,6 +659,15 @@ class NativeCommandProcessor : public CommandProcessor {
   std::unique_ptr<ColorResolve> color_resolve_;
   std::ofstream frame_timing_;
   void LogFrameTiming(const FrameTiming& frame, const char* result);
+  // Guest swaps and the command processor thread's blocking fence waits over a window, logged at INFO 30 s and 2 min
+  // after the first frame, then every 10 min, like the D3D12 and Vulkan FPS lines (LogGpuWait). The stats above log
+  // only at debug level and reset every kStatsReportFrames, so a Steam Deck report with Native had no FPS line at all
+  // (Core of Light #136, 2026-12-13). A wait near the whole frame time means the GPU is the limit.
+  uint64_t gpu_wait_us_ = 0;
+  uint64_t gpu_wait_frames_ = 0;
+  int64_t gpu_wait_since_us_ = 0;
+  int gpu_wait_reports_ = 0;
+  void LogGpuWait();
   bool reported_frame_ = false;
 };
 

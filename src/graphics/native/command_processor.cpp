@@ -19,6 +19,7 @@
 #include <rex/graphics/video_mode_util.h>
 #include <rex/logging.h>
 #include <rex/system/xmemory.h>
+#include <rex/thread/wait_stats.h>
 #include <rex/ui/vulkan/instance.h>
 #include <rex/ui/vulkan/presenter.h>
 #include <rex/ui/vulkan/provider.h>
@@ -4851,6 +4852,35 @@ void NativeCommandProcessor::LogFrameTiming(const FrameTiming& frame, const char
   }
 }
 
+// The same line as VulkanCommandProcessor::LogGpuWait, from the guest's swaps (see the header).
+void NativeCommandProcessor::LogGpuWait() {
+  const int64_t now_us =
+      std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch())
+          .count();
+  if (gpu_wait_since_us_ == 0) {
+    gpu_wait_since_us_ = now_us;
+    gpu_wait_us_ = 0;
+    gpu_wait_frames_ = 0;
+    rex::thread::LogWaitStats(0);  // the baseline: the wait counts from the first frame on
+    return;
+  }
+  const int64_t window_us = gpu_wait_reports_ == 0 ? 30000000 : gpu_wait_reports_ == 1 ? 90000000 : 600000000;
+  const int64_t span_us = now_us - gpu_wait_since_us_;
+  if (span_us < window_us || gpu_wait_frames_ == 0) return;
+  const double frame_ms = span_us / 1000.0 / double(gpu_wait_frames_);
+  const double wait_ms = gpu_wait_us_ / 1000.0 / double(gpu_wait_frames_);
+  REXGPU_INFO(
+      "Native Vulkan: {:.1f} FPS over {:.0f} s, {:.2f} ms per frame, of it {:.2f} ms waiting for the GPU ({:.0f} %)",
+      gpu_wait_frames_ * 1000000.0 / double(span_us), span_us / 1000000.0, frame_ms, wait_ms,
+      frame_ms > 0 ? 100.0 * wait_ms / frame_ms : 0.0);
+  // Which threads spent that window in the guest's wait loops, and how (Core of Light #136).
+  rex::thread::LogWaitStats(span_us / 1000000.0);
+  ++gpu_wait_reports_;
+  gpu_wait_since_us_ = now_us;
+  gpu_wait_us_ = 0;
+  gpu_wait_frames_ = 0;
+}
+
 bool NativeCommandProcessor::RetireFrame(FrameSlot& frame) {
   if (!frame.submitted) {
     return true;
@@ -4860,10 +4890,12 @@ bool NativeCommandProcessor::RetireFrame(FrameSlot& frame) {
   if (result == VK_NOT_READY) {
     const auto wait_start = std::chrono::steady_clock::now();
     result = vk.vkWaitForFences(vulkan_device_->device(), 1, &frame.fence, VK_TRUE, UINT64_MAX);
+    const uint64_t waited_us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                                            std::chrono::steady_clock::now() - wait_start)
+                                            .count());
     ++stats_.fence_blocks;
-    stats_.fence_wait_us += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
-                                        std::chrono::steady_clock::now() - wait_start)
-                                        .count());
+    stats_.fence_wait_us += waited_us;
+    gpu_wait_us_ += waited_us;
   }
   if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST) {
     return false;
@@ -4932,6 +4964,9 @@ void NativeCommandProcessor::WaitForAllSubmissions() {
 }
 
 void NativeCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t width, uint32_t height) {
+  // Every guest swap counts as a frame, the ones that present nothing too (the guest's frame rate).
+  ++gpu_wait_frames_;
+  LogGpuWait();
   auto* presenter = graphics_system_->presenter();
   bool swap_scaled = true;
   std::optional<VkExtent2D> resolved_extent;
