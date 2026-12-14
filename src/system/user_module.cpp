@@ -104,6 +104,15 @@ X_STATUS UserModule::LoadFromFile(const std::string_view path) {
 
   // Search for sibling XEX patch file
   auto patch_entry = kernel_state_->file_system()->ResolvePath(path_ + "p");
+  // Or in the title update's own folder, mounted as update: only when --update_data_root names one (a real console
+  // keeps a title update apart from the disc too). A recompiled build carries the code of the exe it was made from,
+  // so a patch next to the disc would also reach a build made without it and break it (applied to another disc's
+  // exe it fails, applied to its own the data no longer matches the code); in update: it reaches only the build
+  // that mounts it. (Skylanders Imaginators' title update 1.1.0, 2026-12-14.)
+  std::string update_link;
+  if (!patch_entry && kernel_state_->file_system()->FindSymbolicLink("update:", update_link)) {
+    patch_entry = kernel_state_->file_system()->ResolvePath("update:\\" + name_ + "p");
+  }
   if (patch_entry) {
     auto patch_path = patch_entry->absolute_path();
 
