@@ -111,7 +111,9 @@ X_STATUS UserModule::LoadFromFile(const std::string_view path) {
   // that mounts it. (Skylanders Imaginators' title update 1.1.0, 2026-12-14.)
   std::string update_link;
   if (!patch_entry && kernel_state_->file_system()->FindSymbolicLink("update:", update_link)) {
-    patch_entry = kernel_state_->file_system()->ResolvePath("update:\\" + name_ + "p");
+    // The file's name, "default.xexp" (name_ is the module's name without the extension).
+    patch_entry = kernel_state_->file_system()->ResolvePath(
+        "update:\\" + rex::string::utf8_find_name_from_guest_path(path_) + "p");
   }
   if (patch_entry) {
     auto patch_path = patch_entry->absolute_path();
