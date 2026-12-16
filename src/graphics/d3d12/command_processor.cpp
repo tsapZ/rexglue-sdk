@@ -2674,7 +2674,8 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
   scissor.extent[1] *= draw_resolution_scale_y;
 
   // Update viewport, scissor, blend factor and stencil reference.
-  UpdateFixedFunctionState(viewport_info, scissor, primitive_polygonal, normalized_depth_control);
+  UpdateFixedFunctionState(viewport_info, scissor, primitive_polygonal, normalized_depth_control,
+                           normalized_color_mask);
 
   // Update system constants before uploading them.
   // TODO(Triang3l): With ROV, pass the disabled render target mask for safety.
@@ -3975,7 +3976,8 @@ void D3D12CommandProcessor::ClearCommandAllocatorCache() {
 
 void D3D12CommandProcessor::UpdateFixedFunctionState(
     const draw_util::ViewportInfo& viewport_info, const draw_util::Scissor& scissor,
-    bool primitive_polygonal, reg::RB_DEPTHCONTROL normalized_depth_control) {
+    bool primitive_polygonal, reg::RB_DEPTHCONTROL normalized_depth_control,
+    uint32_t normalized_color_mask) {
 #if XE_GPU_FINE_GRAINED_DRAW_SCOPES
   SCOPE_profile_cpu_f("gpu");
 #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
@@ -4008,6 +4010,18 @@ void D3D12CommandProcessor::UpdateFixedFunctionState(
         regs.Get<float>(XE_GPU_REG_RB_BLEND_BLUE),
         regs.Get<float>(XE_GPU_REG_RB_BLEND_ALPHA),
     };
+    // The pipelines' blend factor is the constant of the same channel, for the guest's constant alpha too (pipeline_cache.cpp
+    // kBlendFactorMap): give every channel the alpha for a draw that blends colors with it.
+    reg::RB_BLENDCONTROL blend_controls[xenos::kMaxColorRenderTargets];
+    for (uint32_t i = 0; i < xenos::kMaxColorRenderTargets; ++i) {
+      blend_controls[i] =
+          regs.Get<reg::RB_BLENDCONTROL>(reg::RB_BLENDCONTROL::rt_register_indices[i]);
+    }
+    if (draw_util::IsBlendConstantAlphaReplicated(blend_controls, normalized_color_mask)) {
+      blend_factor[0] = blend_factor[3];
+      blend_factor[1] = blend_factor[3];
+      blend_factor[2] = blend_factor[3];
+    }
     // std::memcmp instead of != so in case of NaN, every draw won't be
     // invalidating it.
     ff_blend_factor_update_needed_ |=

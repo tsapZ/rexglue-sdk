@@ -299,6 +299,32 @@ void GetScissor(const RegisterFile& regs, Scissor& scissor_out, bool clamp_to_su
 uint32_t GetNormalizedColorMask(const RegisterFile& regs,
                                 uint32_t pixel_shader_writes_color_targets);
 
+// Whether the host's constant blend color should be the guest's constant alpha in all four channels: a color written by
+// the draw (normalized_color_mask) is blended with the constant alpha, none with the constant color. For hosts whose only
+// constant factor is the four-component constant (Direct3D 12 without the alpha blend factor).
+inline bool IsBlendConstantAlphaReplicated(
+    const reg::RB_BLENDCONTROL (&blend_controls)[xenos::kMaxColorRenderTargets],
+    uint32_t normalized_color_mask) {
+  bool uses_constant_color = false;
+  bool uses_constant_alpha = false;
+  for (uint32_t i = 0; i < xenos::kMaxColorRenderTargets; ++i) {
+    const reg::RB_BLENDCONTROL blend_control = blend_controls[i];
+    // Minimum and maximum take no factors.
+    if (!((normalized_color_mask >> (4 * i)) & 0b0111) ||
+        blend_control.color_comb_fcn == xenos::BlendOp::kMin ||
+        blend_control.color_comb_fcn == xenos::BlendOp::kMax) {
+      continue;
+    }
+    for (xenos::BlendFactor factor : {blend_control.color_srcblend, blend_control.color_destblend}) {
+      uses_constant_color |= factor == xenos::BlendFactor::kConstantColor ||
+                             factor == xenos::BlendFactor::kOneMinusConstantColor;
+      uses_constant_alpha |= factor == xenos::BlendFactor::kConstantAlpha ||
+                             factor == xenos::BlendFactor::kOneMinusConstantAlpha;
+    }
+  }
+  return uses_constant_alpha && !uses_constant_color;
+}
+
 // Never an identity conversion - can always write conditional move instructions
 // to shaders that will be no-ops for conversion from guest to host samples.
 // While we don't know the exact guest sample pattern, due to the way

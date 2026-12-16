@@ -24,6 +24,7 @@ add_executable(unit_tests
     system/function_dispatcher_test.cpp
     input/input_assignment_test.cpp
     graphics/shader_constant_overrides_test.cpp
+    graphics/blend_constant_test.cpp
     graphics/edram_layout_test.cpp
     graphics/native_helpers_test.cpp
     codegen/codegen_writer_test.cpp
