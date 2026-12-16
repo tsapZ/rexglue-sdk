@@ -449,7 +449,10 @@ void XmaContext::StoreContextMerged(const XMA_CONTEXT_DATA& data,
     fresh.input_buffer_1_valid = 0;
   }
 
-  if (initial_data.output_buffer_valid && !data.output_buffer_valid) {
+  // This pass filled the ring up to the read offset it started with. A title that read meanwhile has made room again and
+  // set the bit itself (Swap Force sub_82FA0090), so the ring is only full if the offsets are still the same.
+  if (initial_data.output_buffer_valid && !data.output_buffer_valid &&
+      fresh.output_buffer_read_offset == data.output_buffer_write_offset) {
     fresh.output_buffer_valid = 0;
   }
 
