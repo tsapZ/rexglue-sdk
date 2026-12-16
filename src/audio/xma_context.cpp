@@ -135,9 +135,10 @@ bool XmaContext::Work() {
     return true;
   }
 
+  bool wrote_any = false;
   while (remaining_subframe_blocks_in_output_buffer_ >= minimum_subframe_decode_count) {
     Decode(&data);
-    Consume(&output_rb, &data);
+    wrote_any |= Consume(&output_rb, &data);
 
     if (!data.IsAnyInputBufferValid() || data.error_status == 4) {
       break;
@@ -146,7 +147,10 @@ bool XmaContext::Work() {
 
   data.output_buffer_write_offset = output_rb.write_offset() / kOutputBytesPerBlock;
 
-  if (output_rb.empty()) {
+  // Read and write offset are the same: the ring is full, which takes its valid bit, unless this pass wrote nothing.
+  // Then it is empty, at the end of a sound for example, and has to keep the bit: the title counts a whole ring of output
+  // without it (Swap Force sub_82FA0000) and would play what was left in there.
+  if (wrote_any && output_rb.empty()) {
     data.output_buffer_valid = 0;
   }
 
@@ -458,9 +462,9 @@ void XmaContext::StoreContextMerged(const XMA_CONTEXT_DATA& data,
   fresh.Store(context_ptr);
 }
 
-void XmaContext::Consume(memory::RingBuffer* output_rb, const XMA_CONTEXT_DATA* data) {
+bool XmaContext::Consume(memory::RingBuffer* output_rb, const XMA_CONTEXT_DATA* data) {
   if (!current_frame_remaining_subframes_) {
-    return;
+    return false;
   }
 
   if (loop_frame_output_limit_ > 0) {
@@ -471,7 +475,7 @@ void XmaContext::Consume(memory::RingBuffer* output_rb, const XMA_CONTEXT_DATA* 
       remaining_subframe_blocks_in_output_buffer_ -= data->output_buffer_padding;
       current_frame_remaining_subframes_ = 0;
       loop_frame_output_limit_ = 0;
-      return;
+      return false;
     }
   }
 
@@ -502,6 +506,7 @@ void XmaContext::Consume(memory::RingBuffer* output_rb, const XMA_CONTEXT_DATA* 
 
   remaining_subframe_blocks_in_output_buffer_ -= subframes_to_write + headroom;
   current_frame_remaining_subframes_ -= subframes_to_write;
+  return true;
 }
 
 int XmaContext::PrepareDecoder(int sample_rate, bool is_two_channel) {
