@@ -329,6 +329,10 @@ bool D3D12Provider::Initialize() {
     return false;
   }
   adapter_vendor_id_ = GpuVendorID(adapter_desc.VendorId);
+  LARGE_INTEGER driver_version;
+  if (SUCCEEDED(adapter->CheckInterfaceSupport(__uuidof(IDXGIDevice), &driver_version))) {
+    adapter_driver_version_ = uint64_t(driver_version.QuadPart);
+  }
   int adapter_name_mb_size =
       WideCharToMultiByte(CP_UTF8, 0, adapter_desc.Description, -1, nullptr, 0, nullptr, nullptr);
   if (adapter_name_mb_size != 0) {
@@ -336,8 +340,10 @@ bool D3D12Provider::Initialize() {
     if (WideCharToMultiByte(CP_UTF8, 0, adapter_desc.Description, -1, adapter_name_mb,
                             adapter_name_mb_size, nullptr, nullptr) != 0) {
       adapter_description_ = adapter_name_mb;
-      REXGPU_INFO("DXGI adapter: {} (vendor 0x{:04X}, device 0x{:04X})", adapter_name_mb,
-                  adapter_desc.VendorId, adapter_desc.DeviceId);
+      REXGPU_INFO("DXGI adapter: {} (vendor 0x{:04X}, device 0x{:04X}, driver {}.{}.{}.{})",
+                  adapter_name_mb, adapter_desc.VendorId, adapter_desc.DeviceId,
+                  adapter_driver_version_ >> 48, adapter_driver_version_ >> 32 & 0xFFFF,
+                  adapter_driver_version_ >> 16 & 0xFFFF, adapter_driver_version_ & 0xFFFF);
     }
   }
 

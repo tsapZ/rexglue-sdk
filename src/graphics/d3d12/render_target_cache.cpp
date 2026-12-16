@@ -317,9 +317,12 @@ bool D3D12RenderTargetCache::Initialize() {
     // instance, using static shader modifications to pass render target
     // parameters).
     // Intel Arc and its iGPUs don't have that problem and take the faster path too (Xenia Canary
-    // does the same, December 2025).
+    // does the same, December 2025). Neither do the ones before it on a current driver: an Iris Xe
+    // (device 46A8, driver 32.0.101.7088) drew Giants and Trap Team right this way, two to three
+    // times as fast as with ROV, as long as no render target has native 2x MSAA (below). Tested on
+    // that one GPU, 2026-12-16; older drivers keep ROV.
     path_ = provider.GetAdapterVendorID() == ui::GraphicsProvider::GpuVendorID::kIntel &&
-                    !provider.IsIntelArcGpu()
+                    !provider.IsIntelArcGpu() && !provider.IsIntelPreArcOnCurrentDriver()
                 ? Path::kPixelShaderInterlock
                 : Path::kHostRenderTargets;
 #else
@@ -735,7 +738,17 @@ bool D3D12RenderTargetCache::Initialize() {
 
     // Check if 2x MSAA is supported or needs to be emulated with 4x MSAA
     // instead.
-    if (REXCVAR_GET(native_2x_msaa)) {
+    // Intel's GPUs before Arc say they support it, but what is drawn over all the samples of a
+    // pixel comes out black (or white): only the pixels at a triangle's edges are right, so Giants
+    // was black but for the diagonals of its full-screen draws (Iris Xe, 2026-12-16; of eleven
+    // settings tried one by one, only native_2x_msaa=false cured it). A 4x target where 2 samples
+    // are written (the sample mask 0b1001) is drawn right. The same fault shows on 4x clears over
+    // all the samples, which gpu_msaa_fill_at_1x (on by default) keeps away. The cause looks like
+    // the driver's compression of pixels with equal samples; that is a guess from the pictures.
+    const bool intel_2x_broken =
+        provider.GetAdapterVendorID() == ui::GraphicsProvider::GpuVendorID::kIntel &&
+        !provider.IsIntelArcGpu();
+    if (REXCVAR_GET(native_2x_msaa) && !intel_2x_broken) {
       msaa_2x_supported_ = true;
       static const DXGI_FORMAT kRenderTargetDXGIFormats[] = {
           DXGI_FORMAT_R16G16B16A16_FLOAT,
@@ -784,7 +797,9 @@ bool D3D12RenderTargetCache::Initialize() {
         msaa_2x_supported_ = false;
       }
     }
-    if (!msaa_2x_supported_) {
+    if (intel_2x_broken) {
+      REXGPU_INFO("2x MSAA is emulated in 4x MSAA on this Intel GPU (its own draws wrong)");
+    } else if (!msaa_2x_supported_) {
       REXGPU_WARN(
           "2x MSAA is not supported, emulated via top-left and bottom-right "
           "samples of 4x MSAA");

@@ -88,6 +88,14 @@ class D3D12Provider : public GraphicsProvider {
            (adapter_description_.rfind("Intel(R) Arc(TM)", 0) == 0 ||
             adapter_description_.rfind("Intel(R) Graphics", 0) == 0);
   }
+  // The driver's version, 16 bits for each of its four numbers (32.0.101.7088); 0 if unknown.
+  uint64_t GetAdapterDriverVersion() const { return adapter_driver_version_; }
+  // An Intel GPU before Arc whose driver is 32.0.101 or newer (Intel's current package for the
+  // graphics of the 11th to 14th generation).
+  bool IsIntelPreArcOnCurrentDriver() const {
+    return adapter_vendor_id_ == GpuVendorID::kIntel && !IsIntelArcGpu() &&
+           adapter_driver_version_ >= (uint64_t(32) << 48 | uint64_t(101) << 16);
+  }
 
   // Device features.
   D3D12_HEAP_FLAGS GetHeapFlagCreateNotZeroed() const { return heap_flag_create_not_zeroed_; }
@@ -167,6 +175,7 @@ class D3D12Provider : public GraphicsProvider {
 
   GpuVendorID adapter_vendor_id_;
   std::string adapter_description_;  // UTF-8, as DXGI names the adapter
+  uint64_t adapter_driver_version_ = 0;
 
   D3D12_HEAP_FLAGS heap_flag_create_not_zeroed_;
   D3D12_PROGRAMMABLE_SAMPLE_POSITIONS_TIER programmable_sample_positions_tier_;
