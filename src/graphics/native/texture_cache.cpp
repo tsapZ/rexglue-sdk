@@ -915,11 +915,16 @@ void NativeTextureCache::EvictTextures(size_t count) {
     erased_entries.push_back(&it->second);
     --count;
   }
+  EraseTextures(victims, erased_entries);
+}
+
+void NativeTextureCache::EraseTextures(std::span<const GuestTextureKey> victims,
+                                       std::span<const CachedTextureEntry* const> entries) {
   if (victims.empty()) {
     return;
   }
   // Raw fetch slots still point into these entries, so clear them before the map nodes go.
-  InvalidateRawFetchEntries(erased_entries);
+  InvalidateRawFetchEntries(entries);
   std::vector<uint32_t> dirty_buckets;
   for (const GuestTextureKey& victim : victims) {
     const auto it = cached_textures_.find(victim);
@@ -936,6 +941,100 @@ void NativeTextureCache::EvictTextures(size_t count) {
     for (uint32_t b : dirty_buckets) {
       RecomputeTexturePageWord(b);
     }
+  }
+}
+
+// The map holds up to kMaxCachedTextures, whatever they take: every level's textures stayed beside
+// the ones before. A card with its own memory has room for that; a GPU in the processor takes it
+// from the PC's, and an Iris Xe lost 0.3 to 0.7 GB of RAM a minute in three games (2026-12-17).
+// The limits are the other renderers' (texture_cache_memory_limit_*): over the soft one, textures
+// go that nobody used for its lifetime, over the hard one also ones used a second ago. A card with
+// its own memory gets four times as much, so that little is read again.
+void NativeTextureCache::LimitMemory() {
+  const auto now = std::chrono::steady_clock::now();
+  if (!memory_checks_.empty() && now - memory_checks_.back().time < std::chrono::seconds(1)) {
+    return;
+  }
+  // Before this one a texture's last use is at least a second ago.
+  const uint64_t second_ago = memory_checks_.empty() ? 0 : memory_checks_.back().next_submission;
+  memory_checks_.push_back({now, clock_.next});
+  const auto lifetime =
+      std::chrono::seconds(std::max(1, REXCVAR_GET(texture_cache_memory_limit_soft_lifetime)));
+  while (memory_checks_.size() > 1 && now - memory_checks_[1].time >= lifetime) {
+    memory_checks_.pop_front();
+  }
+  const uint64_t lifetime_ago =
+      now - memory_checks_.front().time >= lifetime ? memory_checks_.front().next_submission : 0;
+
+  uint64_t bytes = 0;
+  for (const auto& [key, entry] : cached_textures_) {
+    bytes += entry.texture->memory_size;
+  }
+  const VkPhysicalDeviceProperties* properties = nullptr;
+  if (allocator_ != VK_NULL_HANDLE) {
+    vmaGetPhysicalDeviceProperties(allocator_, &properties);
+  }
+  const uint64_t scale =
+      properties && properties->deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 4 : 1;
+  const uint64_t soft =
+      scale * (uint64_t(std::max(0, REXCVAR_GET(texture_cache_memory_limit_soft))) << 20);
+  const uint64_t hard = std::max(
+      soft, scale * (uint64_t(std::max(0, REXCVAR_GET(texture_cache_memory_limit_hard))) << 20));
+  if (bytes > soft) {
+    struct Victim {
+      uint64_t last_use;
+      const GuestTextureKey* key;
+      const CachedTextureEntry* entry;
+    };
+    std::vector<Victim> unused;
+    const uint64_t oldest_kept = bytes > hard ? std::max(second_ago, lifetime_ago) : lifetime_ago;
+    for (const auto& [key, entry] : cached_textures_) {
+      if (entry.last_use_submission < oldest_kept && entry.last_use_submission <= clock_.retired) {
+        unused.push_back({entry.last_use_submission, &key, &entry});
+      }
+    }
+    std::sort(unused.begin(), unused.end(),
+              [](const Victim& a, const Victim& b) { return a.last_use < b.last_use; });
+    std::vector<GuestTextureKey> victims;
+    std::vector<const CachedTextureEntry*> entries;
+    for (const Victim& victim : unused) {
+      if (bytes <= (victim.last_use < lifetime_ago ? soft : hard)) {
+        break;
+      }
+      const uint64_t size = victim.entry->texture->memory_size;
+      bytes -= std::min(bytes, size);
+      memory_freed_ += size;
+      ++memory_freed_textures_;
+      victims.push_back(*victim.key);
+      entries.push_back(victim.entry);
+    }
+    EraseTextures(victims, entries);
+  }
+
+  // How it goes, at most once a minute and only when it changed by a lot.
+  const uint64_t change = bytes > memory_logged_ ? bytes - memory_logged_ : memory_logged_ - bytes;
+  if ((change >= (uint64_t(128) << 20) || memory_freed_ >= (uint64_t(256) << 20)) &&
+      now - memory_logged_at_ >= std::chrono::minutes(1)) {
+    uint64_t used = 0, reserved = 0;
+    if (allocator_ != VK_NULL_HANDLE) {
+      const VkPhysicalDeviceMemoryProperties* memory = nullptr;
+      vmaGetMemoryProperties(allocator_, &memory);
+      std::array<VmaBudget, VK_MAX_MEMORY_HEAPS> budgets{};
+      vmaGetHeapBudgets(allocator_, budgets.data());
+      for (uint32_t i = 0; memory && i < memory->memoryHeapCount; ++i) {
+        used += budgets[i].statistics.allocationBytes;
+        reserved += budgets[i].statistics.blockBytes;
+      }
+    }
+    REXGPU_INFO(
+        "Native Vulkan: {} textures take {} MB (limits {} and {} MB), {} with {} MB freed since the last line; images "
+        "and buffers in all {} MB of {} MB",
+        cached_textures_.size(), bytes >> 20, soft >> 20, hard >> 20, memory_freed_textures_,
+        memory_freed_ >> 20, used >> 20, reserved >> 20);
+    memory_logged_at_ = now;
+    memory_logged_ = bytes;
+    memory_freed_ = 0;
+    memory_freed_textures_ = 0;
   }
 }
 
@@ -1231,6 +1330,9 @@ std::shared_ptr<CachedTexture> NativeTextureCache::GetOrCreateCachedTexture(
     failed = true;
     return {};
   }
+  VkMemoryRequirements requirements{};
+  device_.functions().vkGetImageMemoryRequirements(device_.device(), entry->image, &requirements);
+  entry->memory_size = requirements.size;
   on_created(*entry);
   auto [inserted, _] = cache.emplace(key, CachedTextureEntry{entry, clock_.next});
   if (entry_out) {

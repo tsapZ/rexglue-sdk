@@ -2,6 +2,8 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -107,6 +109,9 @@ class NativeTextureCache {
   // Drops every texture and resolve, keeping samplers. The caller has waited for the submissions
   // that may still read them.
   void InvalidateAll();
+  // Once a second at a guest swap: frees the textures that weren't used for longest while the
+  // cache takes more memory than its limits.
+  void LimitMemory();
   void ClearSamplers();
   void PruneResolvedDependents();
   // An image for a resolve's destination, with undefined contents: one that an earlier resolve left
@@ -242,6 +247,9 @@ class NativeTextureCache {
   void SelectTextureEvictions();
   // Erases up to `count` entries the scan selected, skipping the ones used since.
   void EvictTextures(size_t count);
+  // Erases these entries of the map (`entries` are theirs) and everything that points to them.
+  void EraseTextures(std::span<const GuestTextureKey> victims,
+                     std::span<const CachedTextureEntry* const> entries);
   void RecomputeTexturePageWord(uint32_t block);
   void RecomputeResolvedPages();
 
@@ -286,6 +294,17 @@ class NativeTextureCache {
   std::vector<GuestTextureKey> texture_evictions_;
   // clock_.retired when texture_evictions_ was filled: its victims were last used at or before it.
   uint64_t texture_evictions_retired_ = 0;
+  // The submission that was the next one at each of LimitMemory's checks within the lifetime of an
+  // unused texture.
+  struct MemoryCheck {
+    std::chrono::steady_clock::time_point time;
+    uint64_t next_submission = 0;
+  };
+  std::deque<MemoryCheck> memory_checks_;
+  std::chrono::steady_clock::time_point memory_logged_at_{};
+  uint64_t memory_logged_ = 0;
+  uint64_t memory_freed_ = 0;
+  size_t memory_freed_textures_ = 0;
   std::optional<uint32_t> presented_resolve_address_;
   std::unordered_map<DrawSampler, CachedSampler, DrawSamplerHash> samplers_;
   std::unordered_map<GuestTextureKey, CachedTextureEntry, GuestTextureKeyHash> cached_textures_;

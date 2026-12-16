@@ -36,6 +36,8 @@ struct CachedTexture {
   VkImage image = VK_NULL_HANDLE;
   VkDeviceMemory memory = VK_NULL_HANDLE;
   VmaAllocation allocation = VK_NULL_HANDLE;
+  // What the image takes of the device's memory.
+  uint64_t memory_size = 0;
   // Guest physical byte ranges covered by the decoded texels.
   uint32_t base_start = 0;
   uint32_t base_length = 0;
