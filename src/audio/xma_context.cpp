@@ -148,7 +148,7 @@ bool XmaContext::Work() {
   data.output_buffer_write_offset = output_rb.write_offset() / kOutputBytesPerBlock;
 
   // Read and write offset are the same: the ring is full, which takes its valid bit, unless this pass wrote nothing.
-  // Then it is empty, at the end of a sound for example, and has to keep the bit: the title counts a whole ring of output
+  // Then it is empty, at the start of a sound for example, and has to keep the bit: the title counts a whole ring of output
   // without it (Swap Force sub_82FA0000) and would play what was left in there.
   if (wrote_any && output_rb.empty()) {
     data.output_buffer_valid = 0;
