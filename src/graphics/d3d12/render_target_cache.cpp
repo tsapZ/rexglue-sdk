@@ -39,6 +39,8 @@
 #include <rex/ui/d3d12/d3d12_provider.h>
 #include <rex/ui/d3d12/d3d12_util.h>
 
+REXCVAR_DECLARE(bool, gpu_msaa_fill_at_1x);  // graphics/command_processor.cpp
+
 REXCVAR_DEFINE_BOOL(native_stencil_value_output_d3d12_intel, false, "GPU/D3D12",
                     "Native stencil value output for Intel D3D12");
 
@@ -318,11 +320,13 @@ bool D3D12RenderTargetCache::Initialize() {
     // parameters).
     // Intel Arc and its iGPUs don't have that problem and take the faster path too (Xenia Canary
     // does the same, December 2025). Neither do the ones before it on a current driver: an Iris Xe
-    // (device 46A8, driver 32.0.101.7088) drew Giants and Trap Team right this way, two to three
-    // times as fast as with ROV, as long as no render target has native 2x MSAA (below). Tested on
-    // that one GPU, 2026-12-16; older drivers keep ROV.
+    // (device 46A8, driver 32.0.101.7088) drew Spyro's Adventure, Giants, Swap Force and Trap Team
+    // right this way, two to three times as fast as with ROV, as long as no render target has
+    // native 2x MSAA (below) and fills of 1x and 2x targets aren't drawn with 4x
+    // (gpu_msaa_fill_at_1x). Tested on that one GPU, 2026-12-16; older drivers keep ROV.
     path_ = provider.GetAdapterVendorID() == ui::GraphicsProvider::GpuVendorID::kIntel &&
-                    !provider.IsIntelArcGpu() && !provider.IsIntelPreArcOnCurrentDriver()
+                    !provider.IsIntelArcGpu() &&
+                    !(provider.IsIntelPreArcOnCurrentDriver() && REXCVAR_GET(gpu_msaa_fill_at_1x))
                 ? Path::kPixelShaderInterlock
                 : Path::kHostRenderTargets;
 #else

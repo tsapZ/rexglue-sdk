@@ -95,15 +95,43 @@ bool D3D12FrameShare::ReaderThere() {
   return true;
 }
 
+// The game's part of the block as it is now; slot_ kFrameShareNoSlot: no picture, and no handles.
+void D3D12FrameShare::Publish() {
+  const bool picture = slot_ != kFrameShareNoSlot;
+  auto* sequence = reinterpret_cast<volatile LONG*>(&block_->sequence);
+  InterlockedIncrement(sequence);
+  block_->generation = generation_;
+  block_->width = width_;
+  block_->height = height_;
+  block_->dxgi_format = uint32_t(format_);
+  block_->slot = slot_;
+  block_->frame = frame_;
+  block_->time_qpc = QpcNow();
+  block_->fence_handle = picture ? uint64_t(reinterpret_cast<uintptr_t>(fence_handle_)) : 0;
+  for (uint32_t i = 0; i < kFrameShareSlots; ++i) {
+    block_->texture_handles[i] =
+        picture ? uint64_t(reinterpret_cast<uintptr_t>(texture_handles_[i])) : 0;
+  }
+  std::atomic_thread_fence(std::memory_order_seq_cst);
+  InterlockedIncrement(sequence);
+}
+
 void D3D12FrameShare::ReleaseTextures() {
+  // The handles in the block end here: a reader that opened them now would get a closed one, or
+  // another handle of the game with the same number.
+  if (block_ && slot_ != kFrameShareNoSlot) {
+    slot_ = kFrameShareNoSlot;
+    ++generation_;
+    Publish();
+  }
   // The graphics card may still copy into them. Rare (a new window size, the reader gone), so wait
   // here.
-  if (fence_ && fence_->GetCompletedValue() < frame_) {
-    if (HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr)) {
-      if (SUCCEEDED(fence_->SetEventOnCompletion(frame_, done))) {
-        WaitForSingleObject(done, 2000);
-      }
-      CloseHandle(done);
+  bool done = !signal_failed_ && (!fence_ || fence_->GetCompletedValue() >= frame_);
+  if (!done && !signal_failed_) {
+    if (HANDLE event = CreateEventW(nullptr, TRUE, FALSE, nullptr)) {
+      done = SUCCEEDED(fence_->SetEventOnCompletion(frame_, event)) &&
+             WaitForSingleObject(event, 2000) == WAIT_OBJECT_0;
+      CloseHandle(event);
     }
   }
   for (uint32_t i = 0; i < kFrameShareSlots; ++i) {
@@ -111,7 +139,22 @@ void D3D12FrameShare::ReleaseTextures() {
       CloseHandle(texture_handles_[i]);
       texture_handles_[i] = nullptr;
     }
+    if (!done) {
+      // A card that hangs this long or a lost device: freed under a copy, the textures would take
+      // the game down with them, so they stay until the process ends.
+      (void)textures_[i].Detach();
+    }
     textures_[i].Reset();
+  }
+  if (!done) {
+    REXLOG_WARN("Frame share: the graphics card didn't finish the last copy, its textures stay");
+    (void)fence_.Detach();
+    if (fence_handle_) {
+      CloseHandle(fence_handle_);
+      fence_handle_ = nullptr;  // EnsureTextures makes a new fence
+    }
+    frame_ = 0;
+    signal_failed_ = false;
   }
   width_ = height_ = 0;
   slot_ = kFrameShareNoSlot;
@@ -175,17 +218,22 @@ bool D3D12FrameShare::Record(ID3D12Device* device, ID3D12GraphicsCommandList* co
   if (!ReaderThere()) {
     return false;
   }
-  // A game running far faster than the reader's stream copies only what it can use.
+  // A game running far faster than the reader's stream copies only what it can use. The pictures
+  // keep to a beat of that interval instead of counting from the last one taken: a game at 100 FPS
+  // gave 50 pictures for a stream of 60. A picture an eighth of the interval early is taken too, so
+  // a game at the stream's own rate loses none to a short frame.
   const int64_t now = QpcNow();
   LARGE_INTEGER frequency;
   QueryPerformanceFrequency(&frequency);
-  if (now - last_qpc_ < int64_t(ReadShared(block_->interval_us)) * frequency.QuadPart / 1000000) {
+  const int64_t interval = int64_t(ReadShared(block_->interval_us)) * frequency.QuadPart / 1000000;
+  const int64_t since = now - last_qpc_;
+  if (since < interval - interval / 8) {
     return false;
   }
   if (!EnsureTextures(device, back_buffer->GetDesc())) {
     return false;
   }
-  last_qpc_ = now;
+  last_qpc_ = since < 2 * interval ? last_qpc_ + interval : now;
   // Neither the newest picture (the reader may be about to take it) nor the one being read: with
   // three there is always one left.
   const uint32_t reading = ReadShared(block_->reader_slot);
@@ -214,27 +262,13 @@ void D3D12FrameShare::Submitted(ID3D12CommandQueue* queue) {
   }
   if (FAILED(queue->Signal(fence_.Get(), frame_ + 1))) {
     recorded_ = kFrameShareNoSlot;
+    signal_failed_ = true;
     return;
   }
   ++frame_;
   slot_ = recorded_;
   recorded_ = kFrameShareNoSlot;
-
-  auto* sequence = reinterpret_cast<volatile LONG*>(&block_->sequence);
-  InterlockedIncrement(sequence);
-  block_->generation = generation_;
-  block_->width = width_;
-  block_->height = height_;
-  block_->dxgi_format = uint32_t(format_);
-  block_->slot = slot_;
-  block_->frame = frame_;
-  block_->time_qpc = QpcNow();
-  block_->fence_handle = uint64_t(reinterpret_cast<uintptr_t>(fence_handle_));
-  for (uint32_t i = 0; i < kFrameShareSlots; ++i) {
-    block_->texture_handles[i] = uint64_t(reinterpret_cast<uintptr_t>(texture_handles_[i]));
-  }
-  std::atomic_thread_fence(std::memory_order_seq_cst);
-  InterlockedIncrement(sequence);
+  Publish();
   SetEvent(event_);
 }
 

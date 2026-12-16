@@ -44,7 +44,7 @@ struct FrameShareBlock {
   uint32_t width;
   uint32_t height;
   uint32_t dxgi_format;
-  uint32_t slot;   // the newest picture's texture
+  uint32_t slot;   // the newest picture's texture (kFrameShareNoSlot: none now, the handles are gone)
   uint64_t frame;  // the newest picture's number: the value the fence reaches when its copy is done
   int64_t time_qpc;       // QueryPerformanceCounter when it was handed to the graphics card
   uint64_t fence_handle;  // a shared ID3D12Fence
@@ -73,6 +73,7 @@ class D3D12FrameShare {
 
   bool ReaderThere();
   bool EnsureTextures(ID3D12Device* device, const D3D12_RESOURCE_DESC& back_buffer_desc);
+  void Publish();
   void ReleaseTextures();
   void CloseBlock();
 
@@ -84,7 +85,8 @@ class D3D12FrameShare {
   uint64_t refused_width_ = 0;
   uint32_t refused_height_ = 0;
   uint64_t refused_until_ms_ = 0;
-  int64_t last_qpc_ = 0;  // the last recorded picture's time, for the reader's interval
+  int64_t last_qpc_ = 0;  // the beat the last recorded picture belongs to, for the reader's interval
+  bool signal_failed_ = false;  // a recorded copy has no fence value: nobody knows when it is done
 
   std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, kFrameShareSlots> textures_;
   std::array<HANDLE, kFrameShareSlots> texture_handles_ = {};
