@@ -19,6 +19,7 @@
 #include <utility>
 
 #include <rex/math.h>
+#include <rex/ui/d3d12/d3d12_frame_share.h>
 #include <rex/ui/d3d12/d3d12_provider.h>
 #include <rex/ui/d3d12/d3d12_submission_tracker.h>
 #include <rex/ui/presenter.h>
@@ -335,6 +336,9 @@ class D3D12Presenter final : public Presenter {
   // DisconnectPaintingFromSurfaceFromUIThreadImpl) by the thread doing it, as
   // well as by presenter initialization and shutdown.
   PaintContext paint_context_;
+
+  // The finished picture for other programs on this PC that ask for it (only while painting).
+  D3D12FrameShares frame_shares_;
 
 #if defined(REX_HAS_FIDELITYFX_RUNTIME) && REX_HAS_FIDELITYFX_RUNTIME
   void* temporal_upscaler_context_ = nullptr;

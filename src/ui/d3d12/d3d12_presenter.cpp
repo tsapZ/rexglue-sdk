@@ -1162,6 +1162,9 @@ Presenter::PaintResult D3D12Presenter::PaintAndPresentImpl(bool execute_ui_drawe
     ExecuteUIDrawersFromUIThread(ui_draw_context);
   }
 
+  // The picture is complete, the UI included: a copy for a program that asked for it.
+  const bool frame_shared = frame_shares_.Record(device, command_list, back_buffer);
+
   // End drawing to the back buffer.
   D3D12_RESOURCE_BARRIER barrier_rtv_to_present;
   barrier_rtv_to_present.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -1176,6 +1179,9 @@ Presenter::PaintResult D3D12Presenter::PaintAndPresentImpl(bool execute_ui_drawe
   command_list->Close();
   ID3D12CommandList* execute_command_list = command_list;
   provider_.GetDirectQueue()->ExecuteCommandLists(1, &execute_command_list);
+  if (frame_shared) {
+    frame_shares_.Submitted(provider_.GetDirectQueue());
+  }
   if (execute_ui_drawers) {
     ui_submission_tracker_.NextSubmission();
   }

@@ -54,6 +54,7 @@ if(REXGLUE_USE_D3D12)
     set(REXUI_D3D12_SOURCES
         d3d12/d3d12_cpu_descriptor_pool.cpp
         d3d12/d3d12_descriptor_heap_pool.cpp
+        d3d12/d3d12_frame_share.cpp
         d3d12/d3d12_immediate_drawer.cpp
         d3d12/d3d12_presenter.cpp
         d3d12/d3d12_provider.cpp
