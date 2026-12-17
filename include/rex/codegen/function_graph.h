@@ -11,6 +11,9 @@
 
 #pragma once
 
+#include <cstdint>
+#include <unordered_set>
+
 #include <rex/codegen/function_node.h>
 
 namespace rex::codegen {
@@ -197,6 +200,9 @@ class FunctionGraph {
       functionsByBase_;  // sorted by base for O(log f) interval lookup
   std::unordered_map<uint32_t, bool> functionHasXrefs_;  // entry -> hasXrefs
   std::vector<std::pair<uint32_t, uint32_t>> chunks_;    // base, size pairs
+  // Entries of the functions that got an unresolved jump; notifyFunctionAdded drops those that
+  // have none left.
+  std::unordered_set<uint32_t> withUnresolvedJumps_;
   MemoryReader memoryReader_;
 
   // Notify all PENDING functions that a new function was added
