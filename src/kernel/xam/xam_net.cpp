@@ -451,7 +451,16 @@ void FillSystemLinkAddress(XNADDR* out, uint32_t ipv4) {
 u32 NetDll_XNetGetTitleXnAddr_entry(u32 caller, ppc_ptr_t<XNADDR> addr_ptr) {
   if (system_link::enabled()) {
     FillSystemLinkAddress(addr_ptr, system_link::address());
-    return XnAddrStatus::XNET_GET_XNADDR_ETHERNET | XnAddrStatus::XNET_GET_XNADDR_STATIC;
+    uint32_t status = XnAddrStatus::XNET_GET_XNADDR_ETHERNET | XnAddrStatus::XNET_GET_XNADDR_STATIC;
+    if (system_link::live()) {
+      // Signed in to Live: the address is an online one too. A title that plays over the internet waits for that bit before
+      // it starts its own sockets (Skylanders SuperChargers asks every frame and never went on without it).
+      addr_ptr->inaOnline = addr_ptr->ina;
+      addr_ptr->wPortOnline = uint16_t(3074);  // Live's port; nothing here connects to it
+      status |= XnAddrStatus::XNET_GET_XNADDR_GATEWAY | XnAddrStatus::XNET_GET_XNADDR_DNS |
+                XnAddrStatus::XNET_GET_XNADDR_ONLINE;
+    }
+    return status;
   }
   // Just return a loopback address atm.
   addr_ptr->ina.s_addr = htonl(INADDR_LOOPBACK);
