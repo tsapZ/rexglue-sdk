@@ -1147,7 +1147,18 @@ std::shared_ptr<ColorImage> NativeTextureCache::AcquireResolveImage(VkExtent2D e
   image->set_view_purger(view_purger_);
   if (!image->Initialize(extent, format, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_ASPECT_COLOR_BIT,
                          array_layers, allow_storage)) {
-    return nullptr;
+    // Maybe no room on the card: give back the pool's images nobody uses, then once more.
+    if (!std::erase_if(resolve_image_pool_, [](const PooledResolveImage& pooled) {
+          return pooled.image.use_count() == 1;
+        })) {
+      return nullptr;
+    }
+    image = std::make_shared<ColorImage>(device_, allocator_);
+    image->set_view_purger(view_purger_);
+    if (!image->Initialize(extent, format, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_ASPECT_COLOR_BIT,
+                           array_layers, allow_storage)) {
+      return nullptr;
+    }
   }
   resolve_image_pool_.push_back({image, allow_storage, clock_.next});
   return image;
@@ -1161,6 +1172,16 @@ void NativeTextureCache::TrimResolveImages() {
     }
     return pooled.last_use_submission + kResolveImageKeepSubmissions < clock_.next;
   });
+  // Crops kept for a resolve that was dropped and never came back.
+  for (auto it = resolved_crops_.begin(); it != resolved_crops_.end();) {
+    if (it->second.last_use_submission + kResolveImageKeepSubmissions < clock_.next &&
+        !resolved_images_.contains(it->first.address)) {
+      InvalidateDependentFastSlotsForEntry(&it->second);
+      it = resolved_crops_.erase(it);
+    } else {
+      ++it;
+    }
+  }
 }
 
 template <typename EntryMap, typename Key, typename OnCreated>
