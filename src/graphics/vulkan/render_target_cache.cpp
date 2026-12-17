@@ -3740,6 +3740,11 @@ VkShaderModule VulkanRenderTargetCache::GetTransferShader(TransferShaderKey key)
                                         builder.makeUintConstant(8), builder.makeUintConstant(24));
         }
       }
+    } else if (source_stencil[0] != spv::NoResult) {
+      // Depth / stencil -> stencil bit - only the stencil is loaded, not the depth. Without this,
+      // no sample is discarded, and every stencil bit ends up set.
+      assert_true(mode.output == TransferOutput::kStencilBit);
+      packed = source_stencil[0];
     }
     switch (mode.output) {
       case TransferOutput::kColor: {
