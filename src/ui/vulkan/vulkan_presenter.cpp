@@ -253,6 +253,10 @@ bool VulkanPresenter::EnsureTemporalUpscalerContext(uint32_t render_width, uint3
       temporal_upscaler_max_render_height_ != render_height ||
       temporal_upscaler_max_output_width_ != output_width ||
       temporal_upscaler_max_output_height_ != output_height) {
+    if (temporal_upscaler_context_) {
+      // Paints before this one may still use the context's images and pipelines.
+      paint_context_.submission_tracker.AwaitAllSubmissionsCompletion();
+    }
     DestroyTemporalUpscalerContext();
 
     ffxCreateContextDescUpscale create_desc = {};
@@ -1936,9 +1940,12 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
             barrier_to_uav.subresourceRange.levelCount = 1;
             barrier_to_uav.subresourceRange.baseArrayLayer = 0;
             barrier_to_uav.subresourceRange.layerCount = 1;
-            dfn.vkCmdPipelineBarrier(draw_command_buffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0,
-                                     nullptr, 1, &barrier_to_uav);
+            // The paint before this one may still read the image: its last pass first.
+            dfn.vkCmdPipelineBarrier(
+                draw_command_buffer,
+                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1,
+                &barrier_to_uav);
 
             uint32_t effect_input_width = 0, effect_input_height = 0;
             guest_output_flow.GetEffectInputSize(i, effect_input_width, effect_input_height);
