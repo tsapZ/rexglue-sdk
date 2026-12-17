@@ -12,8 +12,10 @@
 #include "gapfill_split.h"
 #include "ppc/instruction.h"
 
+#include <algorithm>
 #include <optional>
 #include <unordered_set>
+#include <vector>
 
 #include <rex/codegen/phases.h>
 #include "phase_helpers.h"
@@ -162,32 +164,33 @@ size_t gapFillCodeRegions(CodegenContext& ctx, const std::unordered_set<uint32_t
 // Cleanup absorbed GAP_FILL functions
 //=============================================================================
 
-// Adds every removed address to `removed`.
+// Removes every GAP_FILL function that starts inside another function's blocks: one of higher
+// authority, or another GAP_FILL one, which then has the lower address and survives. Adds every
+// removed address to `removed`.
 void cleanupAbsorbedGapFills(CodegenContext& ctx, std::unordered_set<uint32_t>& removed) {
   auto& graph = ctx.graph;
   std::vector<uint32_t> toRemove;
 
+  // By address, with the functions before the current one whose range still reaches it. Comparing
+  // every GAP_FILL function with every other one took minutes for a game with 100,000 of them.
+  std::vector<const FunctionNode*> nodes;
+  nodes.reserve(graph.functions().size());
   for (const auto& [addr, node] : graph.functions()) {
-    if (node->authority() != FunctionAuthority::GAP_FILL)
-      continue;
+    nodes.push_back(node.get());
+  }
+  std::sort(nodes.begin(), nodes.end(),
+            [](const FunctionNode* a, const FunctionNode* b) { return a->base() < b->base(); });
 
-    for (const auto& [otherAddr, otherNode] : graph.functions()) {
-      if (otherAddr == addr)
-        continue;
-      if (!otherNode->containsAddress(addr))
-        continue;
-
-      // This GAP_FILL is inside another function's blocks
-      if (otherNode->authority() != FunctionAuthority::GAP_FILL) {
-        // Absorbed by higher authority - remove
-        toRemove.push_back(addr);
-        break;
-      } else if (otherAddr < addr) {
-        // Both GAP_FILL, other has lower address - it survives
-        toRemove.push_back(addr);
-        break;
-      }
+  std::vector<const FunctionNode*> reaching;
+  for (const FunctionNode* node : nodes) {
+    const uint32_t addr = node->base();
+    std::erase_if(reaching, [addr](const FunctionNode* other) { return other->end() <= addr; });
+    if (node->authority() == FunctionAuthority::GAP_FILL &&
+        std::any_of(reaching.begin(), reaching.end(),
+                    [addr](const FunctionNode* other) { return other->containsAddress(addr); })) {
+      toRemove.push_back(addr);
     }
+    reaching.push_back(node);
   }
 
   for (uint32_t addr : toRemove) {
