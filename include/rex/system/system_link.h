@@ -22,6 +22,12 @@ uint32_t address();
 // The other copies' addresses, in the same form.
 const std::vector<uint32_t>& peers();
 
+// True when the player should look signed in to Live as well (system_link_live): some menus ask for it before they open.
+bool live();
+
+// The player's id, one per copy: two copies with the same id would take each other for themselves.
+uint64_t player_id();
+
 // Random bytes: keys and session ids must differ between two copies.
 void fill_random(void* out, uint32_t length);
 

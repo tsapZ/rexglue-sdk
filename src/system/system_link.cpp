@@ -17,6 +17,8 @@ REXCVAR_DEFINE_STRING(system_link_address, "", "Kernel",
                       "The IPv4 address this copy uses for the game's own LAN play; empty: no LAN play");
 REXCVAR_DEFINE_STRING(system_link_peers, "", "Kernel",
                       "The other copies' IPv4 addresses, with commas between them; a broadcast goes to each of them");
+REXCVAR_DEFINE_BOOL(system_link_live, false, "Kernel",
+                    "With LAN play on, the player looks signed in to Xbox Live (no server is there)");
 
 namespace rex::system::system_link {
 namespace {
@@ -92,6 +94,15 @@ uint32_t address() {
 
 const std::vector<uint32_t>& peers() {
   return Get().peers;
+}
+
+bool live() {
+  return enabled() && REXCVAR_GET(system_link_live);
+}
+
+uint64_t player_id() {
+  // 0009...: a Live player's id, E000...: one of a player who only exists on the console.
+  return (live() ? 0x0009000000000000ull : 0xE000000000000000ull) | address();
 }
 
 void fill_random(void* out, uint32_t length) {

@@ -22,6 +22,7 @@
 #include <rex/types.h>
 #include <rex/string.h>
 #include <rex/system/kernel_state.h>
+#include <rex/system/system_link.h>
 #include <rex/system/xam/user_profile.h>
 #include <rex/system/xenumerator.h>
 #include <rex/system/xio.h>
@@ -57,6 +58,10 @@ i32 XamUserGetXUID_entry(u32 user_index, u32 type_mask, mapped_u64 xuid_ptr) {
         xuid = user_profile->xuid();
         result = X_E_SUCCESS;
       }
+      if (system_link::enabled()) {
+        xuid = system_link::player_id();
+        result = X_E_SUCCESS;
+      }
     }
   } else {
     result = X_E_INVALIDARG;
@@ -70,7 +75,7 @@ u32 XamUserGetSigninState_entry(u32 user_index) {
   if (user_index < 4) {
     if (user_index == 0) {
       const auto& user_profile = REX_KERNEL_STATE()->user_profile();
-      signin_state = user_profile->signin_state();
+      signin_state = system_link::live() ? 2 : user_profile->signin_state();
     }
   }
   return signin_state;
@@ -97,8 +102,8 @@ i32 XamUserGetSigninInfo_entry(u32 user_index, u32 flags, ppc_ptr_t<X_USER_SIGNI
   }
 
   const auto& user_profile = REX_KERNEL_STATE()->user_profile();
-  info->xuid = user_profile->xuid();
-  info->signin_state = user_profile->signin_state();
+  info->xuid = system_link::enabled() ? system_link::player_id() : user_profile->xuid();
+  info->signin_state = system_link::live() ? 2 : user_profile->signin_state();
   rex::string::copy_truncating(info->name, user_profile->name(), rex::countof(info->name));
   return X_E_SUCCESS;
 }
@@ -383,7 +388,7 @@ u32 XamUserCheckPrivilege_entry(u32 user_index, u32 mask, mapped_u32 out_value) 
   }
 
   // If we deny everything, games should hopefully not try to do stuff.
-  *out_value = 0;
+  *out_value = system_link::enabled() ? 1 : 0;
   return X_ERROR_SUCCESS;
 }
 
