@@ -60,6 +60,7 @@ NativeTextureCache::~NativeTextureCache() {
   resolved_cubes_.clear();
   resolved_crops_.clear();
   resolved_images_.clear();
+  resolve_image_pool_.clear();
   ClearSamplers();
   DestroyNullTextures();
 }
@@ -86,6 +87,7 @@ void NativeTextureCache::InvalidateAll() {
     bucket.clear();
   }
   resolved_images_.clear();
+  resolve_image_pool_.clear();
   resolved_cubes_.clear();
   resolved_crops_.clear();
   presented_resolve_address_.reset();
@@ -1094,12 +1096,17 @@ void NativeTextureCache::InvalidateRanges(std::span<const PhysicalRange> ranges,
 void NativeTextureCache::PruneResolvedDependents() {
   for (auto it = resolved_crops_.begin(); it != resolved_crops_.end();) {
     if (!resolved_images_.contains(it->first.address)) {
-      // Clear the dependent side slots before the entry they point to is erased.
+      // Clear the dependent side slots before the entry they point to is erased. They point to the
+      // dropped resolve too.
       InvalidateDependentFastSlotsForEntry(&it->second);
-      it = resolved_crops_.erase(it);
-    } else {
-      ++it;
+      if (it->second.last_use_submission + kResolveImageKeepSubmissions < clock_.next) {
+        it = resolved_crops_.erase(it);
+        continue;
+      }
+      // Used a moment ago: the next frame writes the same address again and needs the same crop. Its
+      // texels are copied anew then, the new resolve has another version.
     }
+    ++it;
   }
   for (auto it = resolved_cubes_.begin(); it != resolved_cubes_.end();) {
     bool alive = true;
@@ -1120,6 +1127,41 @@ void NativeTextureCache::PruneResolvedDependents() {
 }
 
 void NativeTextureCache::RebuildCachedTexturePages() { RecomputeResolvedPages(); }
+
+std::shared_ptr<ColorImage> NativeTextureCache::AcquireResolveImage(VkExtent2D extent,
+                                                                    VkFormat format,
+                                                                    uint32_t array_layers,
+                                                                    bool allow_storage) {
+  for (PooledResolveImage& pooled : resolve_image_pool_) {
+    const ColorImage& image = *pooled.image;
+    if (pooled.image.use_count() != 1 || pooled.allow_storage != allow_storage ||
+        image.extent().width != extent.width || image.extent().height != extent.height ||
+        image.format() != format || image.array_layers() != array_layers) {
+      continue;
+    }
+    pooled.last_use_submission = clock_.next;
+    pooled.image->Recycle();
+    return pooled.image;
+  }
+  auto image = std::make_shared<ColorImage>(device_, allocator_);
+  image->set_view_purger(view_purger_);
+  if (!image->Initialize(extent, format, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_ASPECT_COLOR_BIT,
+                         array_layers, allow_storage)) {
+    return nullptr;
+  }
+  resolve_image_pool_.push_back({image, allow_storage, clock_.next});
+  return image;
+}
+
+void NativeTextureCache::TrimResolveImages() {
+  std::erase_if(resolve_image_pool_, [this](PooledResolveImage& pooled) {
+    if (pooled.image.use_count() != 1) {
+      pooled.last_use_submission = clock_.next;
+      return false;
+    }
+    return pooled.last_use_submission + kResolveImageKeepSubmissions < clock_.next;
+  });
+}
 
 template <typename EntryMap, typename Key, typename OnCreated>
 std::shared_ptr<CachedTexture> NativeTextureCache::GetOrCreateCachedTexture(

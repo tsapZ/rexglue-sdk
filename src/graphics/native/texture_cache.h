@@ -55,6 +55,8 @@ class NativeTextureCache {
     uint64_t arm_seq = 0;
   };
   static constexpr size_t kMaxResolvedImages = 256;
+  // How many submissions an image no resolve uses any more, and a crop of one, stay for the next.
+  static constexpr uint64_t kResolveImageKeepSubmissions = 120;
 
   using WatchRangeFn = std::function<void(uint32_t start, uint32_t length)>;
   using KeepAliveTextureFn = std::function<void(const std::shared_ptr<CachedTexture>&)>;
@@ -107,6 +109,12 @@ class NativeTextureCache {
   void InvalidateAll();
   void ClearSamplers();
   void PruneResolvedDependents();
+  // An image for a resolve's destination, with undefined contents: one that an earlier resolve left
+  // behind and nothing uses any more, or a new one. Null if it can't be made.
+  std::shared_ptr<ColorImage> AcquireResolveImage(VkExtent2D extent, VkFormat format,
+                                                  uint32_t array_layers, bool allow_storage);
+  // Frees the images that have waited for another resolve too long. Once a frame.
+  void TrimResolveImages();
   void RebuildCachedTexturePages();
   // Marks guest pages as holding cached resolve data.
   void MarkCachedPages(uint32_t start, uint32_t length);
@@ -263,6 +271,16 @@ class NativeTextureCache {
   }();
   uint32_t custom_border_color_samplers_ = 0;
   std::unordered_map<uint32_t, CachedResolve> resolved_images_;
+  // Every image made for a resolve. Games put several targets of a frame into the same guest memory
+  // one after the other, so each drops the one before it, and the next frame needs the same images
+  // again (Imaginators: 30 a frame, seven of them as large as the screen). An image only the pool
+  // holds is free: resolves, recorded commands and submissions in flight hold their own pointers.
+  struct PooledResolveImage {
+    std::shared_ptr<ColorImage> image;
+    bool allow_storage = false;
+    uint64_t last_use_submission = 0;
+  };
+  std::vector<PooledResolveImage> resolve_image_pool_;
   // Entries a scan selected to evict, least recently used last. Entries are rechecked when
   // evicted, since a selected entry may have been used or dropped in the meantime.
   std::vector<GuestTextureKey> texture_evictions_;
