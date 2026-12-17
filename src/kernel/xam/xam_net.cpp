@@ -736,6 +736,10 @@ u32 NetDll_socket_entry(u32 caller, u32 af, u32 type, u32 protocol) {
   X_STATUS result =
       socket->Initialize(XSocket::AddressFamily((uint32_t)af), XSocket::Type((uint32_t)type),
                          XSocket::Protocol((uint32_t)protocol));
+  if (system_link::enabled()) {
+    REXKRNL_INFO("system link: socket, type {}, protocol {}: {}", uint32_t(type), uint32_t(protocol),
+                 XFAILED(result) ? "failed" : "fine");
+  }
 
   if (XFAILED(result)) {
     socket->ReleaseHandle();
@@ -1055,6 +1059,14 @@ u32 NetDll_recvfrom_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u3
   uint32_t native_fromlen = fromlen_ptr ? fromlen_ptr.value() : 0;
   int ret =
       socket->RecvFrom(buf_ptr, buf_len, flags, &native_from, fromlen_ptr ? &native_fromlen : 0);
+  if (ret > 0 && system_link::enabled()) {
+    static std::atomic<uint32_t> received{0};
+    const uint32_t number = ++received;
+    if (number <= 40 || number % 1000 == 0) {
+      REXKRNL_INFO("system link: packet {} from {:08X}:{}, {} bytes", number, uint32_t(native_from.sin_addr),
+                   uint32_t(native_from.sin_port), ret);
+    }
+  }
 
   if (from_ptr) {
     from_ptr->sin_family = native_from.sin_family;
