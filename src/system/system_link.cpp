@@ -101,8 +101,12 @@ bool live() {
 }
 
 uint64_t player_id() {
+  return player_id(address());
+}
+
+uint64_t player_id(uint32_t address) {
   // 0009...: a Live player's id, E000...: one of a player who only exists on the console.
-  return (live() ? 0x0009000000000000ull : 0xE000000000000000ull) | address();
+  return (live() ? 0x0009000000000000ull : 0xE000000000000000ull) | address;
 }
 
 void fill_random(void* out, uint32_t length) {

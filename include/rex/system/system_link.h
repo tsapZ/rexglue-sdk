@@ -27,6 +27,8 @@ bool live();
 
 // The player's id, one per copy: two copies with the same id would take each other for themselves.
 uint64_t player_id();
+// The id of the player at one of the other addresses.
+uint64_t player_id(uint32_t address);
 
 // Random bytes: keys and session ids must differ between two copies.
 void fill_random(void* out, uint32_t length);

@@ -11,6 +11,9 @@
 
 #include <rex/kernel/xam/apps/xlivebase_app.h>
 #include <rex/logging.h>
+#include <rex/system/kernel_state.h>
+#include <rex/system/system_link.h>
+#include <rex/system/xenumerator.h>
 #include <rex/thread.h>
 
 namespace rex {
@@ -21,7 +24,73 @@ using namespace rex::system::xam;
 namespace apps {
 using namespace rex::system;
 
+namespace {
+
+// XONLINE_FRIEND, 196 bytes (no padding after the 8-byte id).
+#pragma pack(push, 4)
+struct X_ONLINE_FRIEND {
+  enum State : uint32_t { kOnline = 0x1, kPlaying = 0x2, kJoinable = 0x10 };
+  rex::be<uint64_t> xuid;
+  char gamertag[16];
+  rex::be<uint32_t> state;
+  uint8_t session_id[8];
+  rex::be<uint32_t> title_id;
+  rex::be<uint32_t> user_time[2];
+  uint8_t invite_session_id[8];
+  rex::be<uint32_t> invite_time[2];
+  rex::be<uint32_t> rich_presence_length;
+  rex::be<uint16_t> rich_presence[64];
+};
+#pragma pack(pop)
+static_assert(sizeof(X_ONLINE_FRIEND) == 196);
+
+// One argument of a call the title's own library packed into a message: a type (4) and a pointer to the value.
+struct X_MESSAGE_ARGUMENT {
+  rex::be<uint32_t> type;
+  rex::be<uint32_t> pad[2];
+  rex::be<uint32_t> value_ptr;
+};
+static_assert(sizeof(X_MESSAGE_ARGUMENT) == 16);
+
+}  // namespace
+
 XLiveBaseApp::XLiveBaseApp(KernelState* kernel_state) : App(kernel_state, 0xFC) {}
+
+// XFriendsCreateEnumerator(user, first friend, most friends, out buffer size, out handle). With LAN play on, whoever is
+// at the other addresses is a friend who is online in this game; without it there is no list (the call fails, as before).
+X_HRESULT XLiveBaseApp::CreateFriendsEnumerator(uint32_t arguments_ptr) {
+  if (!system_link::live() || !arguments_ptr) {
+    return X_E_FAIL;
+  }
+  const auto* arguments = memory_->TranslateVirtual<const X_MESSAGE_ARGUMENT*>(arguments_ptr);
+  const auto value = [&](int i) {
+    const uint32_t ptr = arguments[i].value_ptr;
+    return ptr ? memory::load_and_swap<uint32_t>(memory_->TranslateVirtual(ptr)) : 0;
+  };
+  const uint32_t user_index = value(0), first = value(1), most = value(2);
+  const uint32_t size_ptr = arguments[3].value_ptr, handle_ptr = arguments[4].value_ptr;
+  if (!most || most > 100 || !size_ptr || !handle_ptr) {
+    return X_E_INVALIDARG;
+  }
+  auto e = make_object<XStaticEnumerator<X_ONLINE_FRIEND>>(kernel_state_, most);
+  const X_STATUS result = e->Initialize(user_index, app_id(), 0x00058021, 0x00058022, 0);
+  if (XFAILED(result)) {
+    return X_E_FAIL;
+  }
+  const auto& peers = system_link::peers();
+  for (uint32_t i = first; i < peers.size() && i - first < most; ++i) {
+    X_ONLINE_FRIEND* item = e->AppendItem();
+    std::memset(item, 0, sizeof(*item));
+    item->xuid = system_link::player_id(peers[i]);
+    std::snprintf(item->gamertag, sizeof(item->gamertag), "LAN player %u", (i + 2) % 100);
+    item->state = X_ONLINE_FRIEND::kOnline | X_ONLINE_FRIEND::kPlaying | X_ONLINE_FRIEND::kJoinable;
+    item->title_id = kernel_state_->title_id();
+  }
+  memory::store_and_swap<uint32_t>(memory_->TranslateVirtual(size_ptr), most * uint32_t(sizeof(X_ONLINE_FRIEND)));
+  memory::store_and_swap<uint32_t>(memory_->TranslateVirtual(handle_ptr), e->handle());
+  REXKRNL_INFO("system link: {} friend(s) for player {}", peers.size(), user_index);
+  return X_E_SUCCESS;
+}
 
 // http://mb.mirage.org/bugzilla/xliveless/main.c
 
@@ -51,13 +120,9 @@ X_HRESULT XLiveBaseApp::DispatchMessageSync(uint32_t message, uint32_t buffer_pt
       return 0x80151802;  // ERROR_CONNECTION_INVALID
     }
     case 0x00058020: {
-      // 0x00058004 is called right before this.
-      // We should create a XamEnumerate-able empty list here, but I'm not
-      // sure of the format.
-      // buffer_length seems to be the same ptr sent to 0x00058004.
-      REXKRNL_DEBUG("CXLiveFriends::Enumerate({:08X}, {:08X}) unimplemented", buffer_ptr,
-                    buffer_length);
-      return X_E_FAIL;
+      // 0x00058004 is called right before this. The second parameter points to the call's arguments.
+      REXKRNL_DEBUG("CXLiveFriends::Enumerate({:08X}, {:08X})", buffer_ptr, buffer_length);
+      return CreateFriendsEnumerator(buffer_length);
     }
     case 0x00058023: {
       REXKRNL_DEBUG(
