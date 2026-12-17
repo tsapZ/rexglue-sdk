@@ -131,6 +131,7 @@ X_STATUS XSocket::Bind(N_XSOCKADDR_IN* name, int name_len) {
     // "Any address" is this copy's own one, so two copies on one PC can both have the game's port.
     name->sin_addr = system_link::address();
   }
+  name->sin_addr = system_link::on_wire(name->sin_addr);
   int ret = bind(native_handle_, (sockaddr*)name, name_len);
   if (ret < 0) {
     return X_STATUS_UNSUCCESSFUL;
@@ -149,7 +150,7 @@ X_STATUS XSocket::GetName(N_XSOCKADDR_IN* name) {
     return X_STATUS_UNSUCCESSFUL;
   }
   name->sin_family = native.sin_family;
-  name->sin_addr = ntohl(native.sin_addr.s_addr);
+  name->sin_addr = system_link::from_wire(ntohl(native.sin_addr.s_addr));
   name->sin_port = ntohs(native.sin_port);
   std::memset(name->x_sin_zero, 0, sizeof(name->x_sin_zero));
   return X_STATUS_SUCCESS;
@@ -226,7 +227,7 @@ int XSocket::RecvFrom(uint8_t* buf, uint32_t buf_len, uint32_t flags, N_XSOCKADD
                      (sockaddr*)&nfrom, &nfromlen);
   if (from) {
     from->sin_family = nfrom.sin_family;
-    from->sin_addr = ntohl(nfrom.sin_addr.s_addr);  // BE <- BE
+    from->sin_addr = system_link::from_wire(ntohl(nfrom.sin_addr.s_addr));  // BE <- BE
     from->sin_port = ntohs(nfrom.sin_port);
     std::memset(from->x_sin_zero, 0, sizeof(from->x_sin_zero));
   }
@@ -268,17 +269,18 @@ int XSocket::SendTo(uint8_t* buf, uint32_t buf_len, uint32_t flags, N_XSOCKADDR_
       // Without this the packet would leave from 127.0.0.1 (or another card) and the answer go there.
       sockaddr_in own = {};
       own.sin_family = AF_INET;
-      own.sin_addr.s_addr = htonl(system_link::address());
+      own.sin_addr.s_addr = htonl(system_link::on_wire(system_link::address()));
       bound_ = bind(native_handle_, reinterpret_cast<sockaddr*>(&own), sizeof(own)) == 0;
     }
     if (uint32_t(to->sin_addr) == 0xFFFFFFFF) {
       for (uint32_t peer : system_link::peers()) {
-        nto.sin_addr.s_addr = htonl(peer);
+        nto.sin_addr.s_addr = htonl(system_link::on_wire(peer));
         sendto(native_handle_, reinterpret_cast<char*>(buf), buf_len, flags, (sockaddr*)&nto,
                sizeof(nto));
       }
       return int(buf_len);
     }
+    nto.sin_addr.s_addr = htonl(system_link::on_wire(to->sin_addr));
   }
 
   return sendto(native_handle_, reinterpret_cast<char*>(buf), buf_len, flags,

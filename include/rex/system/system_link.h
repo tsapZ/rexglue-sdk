@@ -25,6 +25,11 @@ const std::vector<uint32_t>& peers();
 // True when the player should look signed in to Live as well (system_link_live): some menus ask for it before they open.
 bool live();
 
+// The address a socket really uses for one the game knows, and back: the same one, but with system_link_loopback_net 127.0.0.x is
+// 127.0.<net>.x on the wire (two copies with a stand-in for the other one each, on one PC).
+uint32_t on_wire(uint32_t address);
+uint32_t from_wire(uint32_t address);
+
 // The player's id, one per copy: two copies with the same id would take each other for themselves.
 uint64_t player_id();
 // The id of the player at one of the other addresses.

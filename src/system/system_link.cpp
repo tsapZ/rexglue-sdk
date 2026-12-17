@@ -20,6 +20,9 @@ REXCVAR_DEFINE_STRING(system_link_peers, "", "Kernel",
 REXCVAR_DEFINE_BOOL(system_link_live, false, "Kernel",
                     "With LAN play on, the player looks signed in to Xbox Live (no server is there)");
 
+REXCVAR_DEFINE_INT32(system_link_loopback_net, 0, "Kernel",
+                     "For tests of LAN play on one PC: the sockets use 127.0.<this>.x for the game's 127.0.0.x");
+
 namespace rex::system::system_link {
 namespace {
 
@@ -98,6 +101,16 @@ const std::vector<uint32_t>& peers() {
 
 bool live() {
   return enabled() && REXCVAR_GET(system_link_live);
+}
+
+uint32_t on_wire(uint32_t address) {
+  const uint32_t net = uint32_t(REXCVAR_GET(system_link_loopback_net)) & 0xFF;
+  return net && address >> 8 == 0x7F0000 ? address | net << 8 : address;
+}
+
+uint32_t from_wire(uint32_t address) {
+  const uint32_t net = uint32_t(REXCVAR_GET(system_link_loopback_net)) & 0xFF;
+  return net && address >> 8 == (0x7F0000 | net) ? address & 0xFFFF00FF : address;
 }
 
 uint64_t player_id() {
