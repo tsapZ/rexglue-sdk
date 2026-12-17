@@ -551,7 +551,7 @@ u32 NetDll_XNetInAddrToXnAddr_entry(u32 caller, mapped_void in_addr, ppc_ptr_t<X
     if (xid) {
       std::memcpy(xid, last_system_link_key_id, sizeof(last_system_link_key_id));
     }
-    REXKRNL_INFO("system link: XNetInAddrToXnAddr {:08X}", ipv4);
+    REXKRNL_DEBUG("system link: XNetInAddrToXnAddr {:08X}", ipv4);  // SuperChargers: 14 a second while connected
     return 0;
   }
   return 1;
