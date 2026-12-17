@@ -963,6 +963,7 @@ void FunctionGraph::addUnresolvedJumpToFunction(uint32_t entry, uint32_t site, u
 
   // Not resolvable yet - add as unresolved
   node->addUnresolvedJump(site, target, isCall, conditional);
+  withUnresolvedJumps_.insert(entry);
   REXCODEGEN_TRACE("FunctionGraph: added unresolved {} 0x{:08X}->0x{:08X} to function 0x{:08X}",
                    isCall ? "call" : "jump", site, target, entry);
 }
@@ -1284,10 +1285,20 @@ TargetKind FunctionGraph::classifyTarget(uint32_t target, uint32_t callerAddr,
 }
 
 void FunctionGraph::notifyFunctionAdded(FunctionNode* newFunction) {
-  for (auto& [base, node] : functions_) {
-    if (node.get() != newFunction && node->isPending()) {
+  // Only a function with an unresolved jump can have one to the new function. Going through all
+  // functions for each added one took minutes for a game with 100,000 of them.
+  for (auto entry = withUnresolvedJumps_.begin(); entry != withUnresolvedJumps_.end();) {
+    auto it = functions_.find(*entry);
+    if (it == functions_.end() || !it->second->hasUnresolvedJumps()) {
+      // Removed, replaced or resolved since.
+      entry = withUnresolvedJumps_.erase(entry);
+      continue;
+    }
+    FunctionNode* node = it->second.get();
+    if (node != newFunction && node->isPending()) {
       node->tryResolveAgainst(newFunction);
     }
+    ++entry;
   }
 }
 
