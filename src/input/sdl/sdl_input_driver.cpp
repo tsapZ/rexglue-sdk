@@ -745,15 +745,35 @@ void SDLInputDriver::UpdateXCapabilities(ControllerState& state) {
 }
 
 void SDLInputDriver::QueueControllerUpdate() {
+  const auto now = [] {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+  };
   // Pump SDL events to ensure controller state is up to date.
   bool is_queued = false;
   sdl_pumpevents_queued_.compare_exchange_strong(is_queued, true);
   if (!is_queued) {
-    attached_window_->app_context().CallInUIThread([this]() {
+    attached_window_->app_context().CallInUIThread([this, now]() {
       ApplyBackgroundHint(false);
+      const int64_t start = now();
+      sdl_pumpevents_since_ = start;
       SDL_PumpEvents();
+      sdl_pumpevents_since_ = 0;
+      sdl_pumpevents_slow_ = false;
+      const int64_t took = now() - start;
+      if (took > 1500) {
+        REXLOG_WARN("SDL: reading the controllers took {} ms, the window goes on", took);
+      }
       sdl_pumpevents_queued_ = false;
     });
+    return;
+  }
+  // SDL talks to some controllers right there, on the window's thread: one that drops out can hold
+  // the window up ("not responding").
+  const int64_t since = sdl_pumpevents_since_;
+  if (since && now() - since > 1500 && !sdl_pumpevents_slow_.exchange(true)) {
+    REXLOG_WARN("SDL: reading the controllers takes more than 1.5 s, the window waits for it");
   }
 }
 
