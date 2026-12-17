@@ -104,6 +104,8 @@ class XSocket : public XObject {
 
   X_STATUS Connect(N_XSOCKADDR* name, int name_len);
   X_STATUS Bind(N_XSOCKADDR_IN* name, int name_len);
+  // The address and port the socket has, in the same form Bind takes them.
+  X_STATUS GetName(N_XSOCKADDR_IN* name);
   X_STATUS Listen(int backlog);
   object_ref<XSocket> Accept(N_XSOCKADDR* name, int* name_len);
   int Shutdown(int how);

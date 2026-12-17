@@ -18,6 +18,7 @@
 // #include <rex/system/xnet.h>
 
 #include <rex/net/socket.h>
+#include <rex/system/system_link.h>
 
 // Standard socket types used by Xbox API emulation
 #if REX_PLATFORM_WIN32
@@ -56,6 +57,17 @@ X_STATUS XSocket::Initialize(AddressFamily af, Type type, Protocol proto) {
   if (native_handle_ == -1) {
     return X_STATUS_UNSUCCESSFUL;
   }
+
+#if REX_PLATFORM_WIN32
+  if (type == Type::X_SOCK_DGRAM && system_link::enabled()) {
+    // Windows answers a packet to a copy that isn't running yet with an error at the next recvfrom; a console doesn't.
+    constexpr DWORD kReportUnreachable = _WSAIOW(IOC_VENDOR, 12);  // SIO_UDP_CONNRESET
+    BOOL report = FALSE;
+    DWORD returned = 0;
+    WSAIoctl(native_handle_, kReportUnreachable, &report, sizeof(report), nullptr, 0, &returned,
+             nullptr, nullptr);
+  }
+#endif
 
   return X_STATUS_SUCCESS;
 }
@@ -115,6 +127,10 @@ X_STATUS XSocket::Connect(N_XSOCKADDR* name, int name_len) {
 }
 
 X_STATUS XSocket::Bind(N_XSOCKADDR_IN* name, int name_len) {
+  if (system_link::enabled() && uint32_t(name->sin_addr) == 0) {
+    // "Any address" is this copy's own one, so two copies on one PC can both have the game's port.
+    name->sin_addr = system_link::address();
+  }
   int ret = bind(native_handle_, (sockaddr*)name, name_len);
   if (ret < 0) {
     return X_STATUS_UNSUCCESSFUL;
@@ -123,6 +139,19 @@ X_STATUS XSocket::Bind(N_XSOCKADDR_IN* name, int name_len) {
   bound_ = true;
   bound_port_ = name->sin_port;
 
+  return X_STATUS_SUCCESS;
+}
+
+X_STATUS XSocket::GetName(N_XSOCKADDR_IN* name) {
+  sockaddr_in native = {};
+  socklen_t length = sizeof(native);
+  if (getsockname(native_handle_, reinterpret_cast<sockaddr*>(&native), &length) != 0) {
+    return X_STATUS_UNSUCCESSFUL;
+  }
+  name->sin_family = native.sin_family;
+  name->sin_addr = ntohl(native.sin_addr.s_addr);
+  name->sin_port = ntohs(native.sin_port);
+  std::memset(name->x_sin_zero, 0, sizeof(name->x_sin_zero));
   return X_STATUS_SUCCESS;
 }
 
@@ -198,7 +227,7 @@ int XSocket::RecvFrom(uint8_t* buf, uint32_t buf_len, uint32_t flags, N_XSOCKADD
   if (from) {
     from->sin_family = nfrom.sin_family;
     from->sin_addr = ntohl(nfrom.sin_addr.s_addr);  // BE <- BE
-    from->sin_port = nfrom.sin_port;
+    from->sin_port = ntohs(nfrom.sin_port);
     std::memset(from->x_sin_zero, 0, sizeof(from->x_sin_zero));
   }
 
@@ -226,11 +255,30 @@ int XSocket::SendTo(uint8_t* buf, uint32_t buf_len, uint32_t flags, N_XSOCKADDR_
   }
   */
 
-  sockaddr_in nto;
+  // The fields of N_XSOCKADDR_IN read as plain numbers, a sockaddr_in wants network order.
+  sockaddr_in nto = {};
   if (to) {
-    nto.sin_addr.s_addr = to->sin_addr;
+    nto.sin_addr.s_addr = htonl(to->sin_addr);
     nto.sin_family = to->sin_family;
-    nto.sin_port = to->sin_port;
+    nto.sin_port = htons(to->sin_port);
+  }
+
+  if (to && system_link::enabled()) {
+    if (!bound_) {
+      // Without this the packet would leave from 127.0.0.1 (or another card) and the answer go there.
+      sockaddr_in own = {};
+      own.sin_family = AF_INET;
+      own.sin_addr.s_addr = htonl(system_link::address());
+      bound_ = bind(native_handle_, reinterpret_cast<sockaddr*>(&own), sizeof(own)) == 0;
+    }
+    if (uint32_t(to->sin_addr) == 0xFFFFFFFF) {
+      for (uint32_t peer : system_link::peers()) {
+        nto.sin_addr.s_addr = htonl(peer);
+        sendto(native_handle_, reinterpret_cast<char*>(buf), buf_len, flags, (sockaddr*)&nto,
+               sizeof(nto));
+      }
+      return int(buf_len);
+    }
   }
 
   return sendto(native_handle_, reinterpret_cast<char*>(buf), buf_len, flags,

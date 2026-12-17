@@ -17,6 +17,7 @@ set(REXSYSTEM_SOURCES
     xnotifylistener.cpp
     xenumerator.cpp
     xsocket.cpp
+    system_link.cpp
     xsymboliclink.cpp
     xobject.cpp
     xmodule.cpp

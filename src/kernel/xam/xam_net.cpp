@@ -12,6 +12,7 @@
 // Disable warnings about unused parameters for kernel functions
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 
+#include <atomic>
 #include <cstring>
 
 #if REX_PLATFORM_MAC
@@ -28,6 +29,7 @@
 #include <rex/types.h>
 #include <rex/string.h>
 #include <rex/system/kernel_state.h>
+#include <rex/system/system_link.h>
 #include <rex/system/xevent.h>
 #include <rex/system/xsocket.h>
 #include <rex/system/xthread.h>
@@ -231,6 +233,10 @@ u32 NetDll_XNetGetOpt_entry(u32 one, u32 option_id, mapped_void buffer_ptr,
 }
 
 u32 NetDll_XNetRandom_entry(u32 caller, mapped_void buffer_ptr, u32 length) {
+  if (system_link::enabled()) {
+    system_link::fill_random(buffer_ptr, length);
+    return 0;
+  }
   // For now, constant values.
   // This makes replicating things easier.
   std::memset(buffer_ptr, 0xBB, length);
@@ -435,7 +441,18 @@ struct XnAddrStatus {
   static const uint32_t XNET_GET_XNADDR_TROUBLESHOOT = 0x00008000;
 };
 
+// This copy's or another one's address as the game passes it around.
+void FillSystemLinkAddress(XNADDR* out, uint32_t ipv4) {
+  std::memset(out, 0, sizeof(XNADDR));
+  out->ina.s_addr = htonl(ipv4);
+  system_link::ethernet_address(ipv4, out->abEnet);
+}
+
 u32 NetDll_XNetGetTitleXnAddr_entry(u32 caller, ppc_ptr_t<XNADDR> addr_ptr) {
+  if (system_link::enabled()) {
+    FillSystemLinkAddress(addr_ptr, system_link::address());
+    return XnAddrStatus::XNET_GET_XNADDR_ETHERNET | XnAddrStatus::XNET_GET_XNADDR_STATIC;
+  }
   // Just return a loopback address atm.
   addr_ptr->ina.s_addr = htonl(INADDR_LOOPBACK);
   addr_ptr->inaOnline.s_addr = 0;
@@ -473,13 +490,29 @@ u32 NetDll_XNetXnAddrToMachineId_entry(u32 caller, ppc_ptr_t<XNADDR> addr_ptr, m
 
 void NetDll_XNetInAddrToString_entry(u32 caller, u32 in_addr, mapped_string string_out,
                                      u32 string_size) {
+  if (system_link::enabled()) {
+    const uint32_t a = in_addr;
+    rex::string::copy_truncating(
+        string_out, fmt::format("{}.{}.{}.{}", a >> 24, a >> 16 & 255, a >> 8 & 255, a & 255),
+        string_size);
+    return;
+  }
   rex::string::copy_truncating(string_out, "666.666.666.666", string_size);
 }
+
+// The id of the session key the game registered last.
+uint8_t last_system_link_key_id[8] = {};
 
 // This converts a XNet address to an IN_ADDR. The IN_ADDR is used for
 // subsequent socket calls (like a handle to a XNet address)
 u32 NetDll_XNetXnAddrToInAddr_entry(u32 caller, ppc_ptr_t<XNADDR> xn_addr, mapped_void xid,
                                     mapped_void in_addr) {
+  if (system_link::enabled() && xn_addr && in_addr) {
+    // No keys and no encryption here: the address the sockets use is the address itself.
+    std::memcpy(in_addr, &xn_addr->ina, 4);
+    REXKRNL_INFO("system link: XNetXnAddrToInAddr {:08X}", ntohl(xn_addr->ina.s_addr));
+    return 0;
+  }
   return 1;
 }
 
@@ -487,7 +520,77 @@ u32 NetDll_XNetXnAddrToInAddr_entry(u32 caller, ppc_ptr_t<XNADDR> xn_addr, mappe
 // FIXME: Arguments may not be correct.
 u32 NetDll_XNetInAddrToXnAddr_entry(u32 caller, mapped_void in_addr, ppc_ptr_t<XNADDR> xn_addr,
                                     mapped_void xid) {
+  if (system_link::enabled()) {
+    // The second argument is the address itself, not a pointer to it.
+    const uint32_t ipv4 = in_addr.guest_address();
+    if (xn_addr) {
+      FillSystemLinkAddress(xn_addr, ipv4);
+    }
+    if (xid) {
+      std::memcpy(xid, last_system_link_key_id, sizeof(last_system_link_key_id));
+    }
+    REXKRNL_INFO("system link: XNetInAddrToXnAddr {:08X}", ipv4);
+    return 0;
+  }
   return 1;
+}
+
+// A session's id and key. The id's first three bits say what kind it is: 0 is system link.
+u32 NetDll_XNetCreateKey_entry(u32 caller, mapped_void xid, mapped_void key) {
+  if (!system_link::enabled() || !xid || !key) {
+    return 1;
+  }
+  system_link::fill_random(xid, 8);
+  static_cast<uint8_t*>(xid)[0] &= 0x1F;
+  system_link::fill_random(key, 16);
+  REXKRNL_INFO("system link: XNetCreateKey");
+  return 0;
+}
+
+u32 NetDll_XNetRegisterKey_entry(u32 caller, mapped_void xid, mapped_void key) {
+  if (!system_link::enabled() || !xid) {
+    return 1;
+  }
+  std::memcpy(last_system_link_key_id, xid, sizeof(last_system_link_key_id));
+  REXKRNL_INFO("system link: XNetRegisterKey");
+  return 0;
+}
+
+u32 NetDll_XNetUnregisterKey_entry(u32 caller, mapped_void xid) {
+  return system_link::enabled() ? 0 : 1;
+}
+
+u32 NetDll_XNetUnregisterInAddr_entry(u32 caller, u32 in_addr) {
+  return system_link::enabled() ? 0 : 1;
+}
+
+u32 NetDll_XNetConnect_entry(u32 caller, u32 in_addr) {
+  if (!system_link::enabled()) {
+    return 1;
+  }
+  REXKRNL_INFO("system link: XNetConnect {:08X}", uint32_t(in_addr));
+  return 0;
+}
+
+// 0 idle, 1 pending, 2 connected, 3 lost.
+u32 NetDll_XNetGetConnectStatus_entry(u32 caller, u32 in_addr) {
+  return system_link::enabled() ? 2 : 0;
+}
+
+// Live's servers: not there.
+u32 NetDll_XNetServerToInAddr_entry(u32 caller, u32 in_addr, u32 service_id, mapped_void out) {
+  if (system_link::enabled()) {
+    REXKRNL_INFO("system link: XNetServerToInAddr asked for a Live server");
+  }
+  return 0x2751;  // WSAEHOSTUNREACH
+}
+
+u32 NetDll_XNetTsAddrToInAddr_entry(u32 caller, mapped_void ts_addr, u32 service_id, mapped_void xid,
+                                    mapped_void out) {
+  if (system_link::enabled()) {
+    REXKRNL_INFO("system link: XNetTsAddrToInAddr asked for a title server");
+  }
+  return 0x2751;  // WSAEHOSTUNREACH
 }
 
 // https://www.google.com/patents/WO2008112448A1?cl=en
@@ -506,6 +609,10 @@ struct XEthernetStatus {
 };
 
 u32 NetDll_XNetGetEthernetLinkStatus_entry(u32 caller) {
+  if (system_link::enabled()) {
+    return XEthernetStatus::XNET_ETHERNET_LINK_ACTIVE | XEthernetStatus::XNET_ETHERNET_LINK_100MBPS |
+           XEthernetStatus::XNET_ETHERNET_LINK_FULL_DUPLEX;
+  }
   return 0;
 }
 
@@ -559,7 +666,44 @@ u32 NetDll_XNetQosRelease_entry(u32 caller, ppc_ptr_t<XNQOS> qos) {
 
 u32 NetDll_XNetQosListen_entry(u32 caller, mapped_void id, mapped_void data, u32 data_size, u32 r7,
                                u32 flags) {
+  if (system_link::enabled()) {
+    return 0;
+  }
   return X_ERROR_FUNCTION_FAILED;
+}
+
+// How good the connections to some hosts are. Each answers at once as a near one; the data a host can attach isn't carried.
+u32 NetDll_XNetQosLookup_entry(u32 caller, u32 host_count, mapped_void xn_addrs, mapped_void xids,
+                               mapped_void keys, u32 service_count, mapped_void services,
+                               mapped_void service_ids, u32 probes, u32 bits_per_second, u32 flags,
+                               u32 event_handle, mapped_u32 pqos) {
+  if (!system_link::enabled() || !pqos) {
+    return 1;
+  }
+  const uint32_t count = host_count + service_count;
+  const auto size = uint32_t(sizeof(XNQOS) + sizeof(XNQOSINFO) * count);
+  auto qos_guest = REX_KERNEL_MEMORY()->SystemHeapAlloc(size);
+  auto qos = REX_KERNEL_MEMORY()->TranslateVirtual<XNQOS*>(qos_guest);
+  std::memset(qos, 0, size);
+  qos->count = count;
+  for (uint32_t i = 0; i < host_count; ++i) {
+    qos->info[i].flags = 0x01 | 0x02;  // complete, the host answered
+    qos->info[i].probes_xmit = 4;
+    qos->info[i].probes_recv = 4;
+    qos->info[i].rtt_min_in_msecs = 5;
+    qos->info[i].rtt_med_in_msecs = 5;
+    qos->info[i].up_bits_per_sec = 10000000;
+    qos->info[i].down_bits_per_sec = 10000000;
+  }
+  *pqos = qos_guest;
+  REXKRNL_INFO("system link: XNetQosLookup, {} host(s), {} service(s)", uint32_t(host_count),
+               uint32_t(service_count));
+  if (event_handle) {
+    if (auto ev = REX_KERNEL_OBJECTS()->LookupObject<XEvent>(event_handle)) {
+      ev->Set(0, false);
+    }
+  }
+  return 0;
 }
 
 u32 NetDll_inet_addr_entry(mapped_string addr_ptr) {
@@ -671,11 +815,39 @@ u32 NetDll_bind_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XSOCKADDR_IN> nam
 
   N_XSOCKADDR_IN native_name(name);
   X_STATUS status = socket->Bind(&native_name, namelen);
+  if (system_link::enabled()) {
+    REXKRNL_INFO("system link: bind to port {}: {}", uint32_t(native_name.sin_port),
+                 XFAILED(status) ? "failed" : "fine");
+  }
   if (XFAILED(status)) {
     XThread::SetLastError(xboxkrnl::xeRtlNtStatusToDosError(status));
     return -1;
   }
 
+  return 0;
+}
+
+u32 NetDll_getsockname_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XSOCKADDR_IN> name,
+                             mapped_u32 namelen) {
+  auto socket = REX_KERNEL_OBJECTS()->LookupObject<XSocket>(socket_handle);
+  if (!socket) {
+    // WSAENOTSOCK
+    XThread::SetLastError(0x2736);
+    return -1;
+  }
+  N_XSOCKADDR_IN native_name;
+  if (!name || XFAILED(socket->GetName(&native_name))) {
+    // WSAEINVAL: not bound yet
+    XThread::SetLastError(0x2726);
+    return -1;
+  }
+  name->sin_family = native_name.sin_family;
+  name->sin_port = native_name.sin_port;
+  name->sin_addr = native_name.sin_addr;
+  std::memset(name->x_sin_zero, 0, sizeof(name->x_sin_zero));
+  if (namelen) {
+    *namelen = sizeof(XSOCKADDR_IN);
+  }
   return 0;
 }
 
@@ -919,7 +1091,22 @@ u32 NetDll_sendto_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u32 
   }
 
   N_XSOCKADDR_IN native_to(to_ptr);
-  return socket->SendTo(buf_ptr, buf_len, flags, &native_to, to_len);
+  int ret = socket->SendTo(buf_ptr, buf_len, flags, &native_to, to_len);
+  if (system_link::enabled()) {
+    static std::atomic<uint32_t> sent{0};
+    const uint32_t number = ++sent;
+    if (number <= 40 || number % 1000 == 0) {
+      REXKRNL_INFO("system link: packet {} to {:08X}:{}, {} bytes, {}", number,
+                   uint32_t(native_to.sin_addr), uint32_t(native_to.sin_port), uint32_t(buf_len),
+                   ret);
+    }
+  }
+#if REX_PLATFORM_WIN32
+  if (ret == -1) {
+    XThread::SetLastError(WSAGetLastError());
+  }
+#endif
+  return ret;
 }
 
 u32 NetDll___WSAFDIsSet_entry(u32 socket_handle, ppc_ptr_t<x_fd_set> fd_set) {
@@ -1033,25 +1220,25 @@ REX_EXPORT_STUB(__imp__NetDll_XHttpSetStatusCallback);
 REX_EXPORT_STUB(__imp__NetDll_XHttpShutdown);
 REX_EXPORT_STUB(__imp__NetDll_XHttpStartup);
 REX_EXPORT_STUB(__imp__NetDll_XHttpWriteData);
-REX_EXPORT_STUB(__imp__NetDll_XNetConnect);
-REX_EXPORT_STUB(__imp__NetDll_XNetCreateKey);
+REX_EXPORT(__imp__NetDll_XNetConnect, rex::kernel::xam::NetDll_XNetConnect_entry)
+REX_EXPORT(__imp__NetDll_XNetCreateKey, rex::kernel::xam::NetDll_XNetCreateKey_entry)
 REX_EXPORT_STUB(__imp__NetDll_XNetDnsReverseLookup);
 REX_EXPORT_STUB(__imp__NetDll_XNetDnsReverseRelease);
 REX_EXPORT_STUB(__imp__NetDll_XNetGetBroadcastVersionStatus);
-REX_EXPORT_STUB(__imp__NetDll_XNetGetConnectStatus);
+REX_EXPORT(__imp__NetDll_XNetGetConnectStatus, rex::kernel::xam::NetDll_XNetGetConnectStatus_entry)
 REX_EXPORT_STUB(__imp__NetDll_XNetGetSystemLinkPort);
 REX_EXPORT_STUB(__imp__NetDll_XNetGetXnAddrPlatform);
 REX_EXPORT_STUB(__imp__NetDll_XNetInAddrToServer);
 REX_EXPORT_STUB(__imp__NetDll_XNetQosGetListenStats);
-REX_EXPORT_STUB(__imp__NetDll_XNetQosLookup);
-REX_EXPORT_STUB(__imp__NetDll_XNetRegisterKey);
+REX_EXPORT(__imp__NetDll_XNetQosLookup, rex::kernel::xam::NetDll_XNetQosLookup_entry)
+REX_EXPORT(__imp__NetDll_XNetRegisterKey, rex::kernel::xam::NetDll_XNetRegisterKey_entry)
 REX_EXPORT_STUB(__imp__NetDll_XNetReplaceKey);
-REX_EXPORT_STUB(__imp__NetDll_XNetServerToInAddr);
+REX_EXPORT(__imp__NetDll_XNetServerToInAddr, rex::kernel::xam::NetDll_XNetServerToInAddr_entry)
 REX_EXPORT_STUB(__imp__NetDll_XNetSetOpt);
 REX_EXPORT_STUB(__imp__NetDll_XNetStartupEx);
-REX_EXPORT_STUB(__imp__NetDll_XNetTsAddrToInAddr);
-REX_EXPORT_STUB(__imp__NetDll_XNetUnregisterInAddr);
-REX_EXPORT_STUB(__imp__NetDll_XNetUnregisterKey);
+REX_EXPORT(__imp__NetDll_XNetTsAddrToInAddr, rex::kernel::xam::NetDll_XNetTsAddrToInAddr_entry)
+REX_EXPORT(__imp__NetDll_XNetUnregisterInAddr, rex::kernel::xam::NetDll_XNetUnregisterInAddr_entry)
+REX_EXPORT(__imp__NetDll_XNetUnregisterKey, rex::kernel::xam::NetDll_XNetUnregisterKey_entry)
 REX_EXPORT_STUB(__imp__NetDll_XmlDownloadContinue);
 REX_EXPORT_STUB(__imp__NetDll_XmlDownloadGetParseTime);
 REX_EXPORT_STUB(__imp__NetDll_XmlDownloadGetReceivedDataSize);
@@ -1101,5 +1288,5 @@ REX_EXPORT_STUB(__imp__NetDll_XnpToolSetCallbacks);
 REX_EXPORT_STUB(__imp__NetDll_XnpUnregisterKeyForCallerType);
 REX_EXPORT_STUB(__imp__NetDll_XnpUpdateConfigParams);
 REX_EXPORT_STUB(__imp__NetDll_getpeername);
-REX_EXPORT_STUB(__imp__NetDll_getsockname);
+REX_EXPORT(__imp__NetDll_getsockname, rex::kernel::xam::NetDll_getsockname_entry)
 REX_EXPORT_STUB(__imp__NetDll_getsockopt);
