@@ -103,6 +103,10 @@ class SDLInputDriver final : public InputDriver, public rex::ui::WindowListener 
   bool SDL_Gamepad_initialized_;
   std::atomic<int> sdl_events_unflushed_;
   std::atomic<bool> sdl_pumpevents_queued_;
+  // When the running SDL_PumpEvents started (steady clock, ms), 0 while none runs, and whether the
+  // log has said that it takes long.
+  std::atomic<int64_t> sdl_pumpevents_since_{0};
+  std::atomic<bool> sdl_pumpevents_slow_{false};
   // Appended in connection order, never re-sorted, and unbounded: the
   // assignment decides how many the guest sees.
   std::vector<ControllerState> controllers_;
