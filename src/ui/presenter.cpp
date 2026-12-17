@@ -312,6 +312,9 @@ namespace ui {
 
 void Presenter::FatalErrorHostGpuLossCallback([[maybe_unused]] bool is_responsible,
                                               [[maybe_unused]] bool statically_from_ui_thread) {
+  // In the log too (FatalError writes to stderr only): the driver was updated, restarted itself or gave up on a command.
+  // The launcher looks for this line.
+  REXLOG_ERROR("Graphics device lost (while showing the picture)");
   rex::FatalError("Graphics device lost (probably due to an internal error)");
 }
 
