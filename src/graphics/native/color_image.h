@@ -47,6 +47,17 @@ class ColorImage {
   bool PrepareTransition(VkImageLayout layout, VkPipelineStageFlags stage, VkAccessFlags access,
                          VkImageMemoryBarrier& barrier, VkPipelineStageFlags& src_stage_out);
   void Clear(VkCommandBuffer commands, const VkClearColorValue& color);
+  // For an image nothing uses any more, on the GPU neither: as new again, with undefined contents.
+  // Its views stay.
+  void Recycle() {
+    layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
+    stage_ = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+    access_ = 0;
+    unpublished_resolve_ = false;
+    last_keepalive_submission_ = 0;
+    dead_track_epoch_ = 0;
+    dead_track_slot_ = 0;
+  }
 
   VkImageAspectFlags aspects() const { return aspects_; }
   VkSampleCountFlagBits samples() const { return samples_; }

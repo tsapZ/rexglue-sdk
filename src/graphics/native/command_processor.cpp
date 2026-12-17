@@ -2943,14 +2943,11 @@ bool NativeCommandProcessor::IssueCopy() {
       texture_cache_->PruneResolvedDependents();
       texture_cache_->RebuildCachedTexturePages();
     }
-    destination = std::make_shared<ColorImage>(*vulkan_device_, vma_allocator_);
-    destination->set_view_purger(&view_purger_);
-    if (!destination->Initialize(target_extent, output_format, VK_SAMPLE_COUNT_1_BIT,
-                                 VK_IMAGE_ASPECT_COLOR_BIT, dest_layers,
-                                 depth || compute_resolve) ||
-        (need_storage && !destination->storage_enabled())) {
-      // Initialize drops storage usage for formats without storage support, and the depth and
-      // compute resolves write the destination as a storage image.
+    destination = texture_cache_->AcquireResolveImage(target_extent, output_format, dest_layers,
+                                                      need_storage);
+    if (!destination || (need_storage && !destination->storage_enabled())) {
+      // Storage usage is dropped for formats without storage support, and the depth and compute
+      // resolves write the destination as a storage image.
       return fail_keeping_clears();
     }
   }
@@ -4967,6 +4964,9 @@ void NativeCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t width,
   // Every guest swap counts as a frame, the ones that present nothing too (the guest's frame rate).
   ++gpu_wait_frames_;
   LogGpuWait();
+  if (texture_cache_) {
+    texture_cache_->TrimResolveImages();
+  }
   auto* presenter = graphics_system_->presenter();
   bool swap_scaled = true;
   std::optional<VkExtent2D> resolved_extent;
