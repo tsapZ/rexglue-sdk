@@ -146,6 +146,8 @@ u32 xeXamContentCreate(u32 user_index, mapped_string root_name, mapped_void cont
               license_mask_ptr](uint32_t& extended_error, uint32_t& length) -> X_RESULT {
     X_RESULT result = X_ERROR_INVALID_PARAMETER;
     kDispositionState disposition = kDispositionState::Unknown;
+    // An older save was put aside for this one (ReplaceContent): then the Create below is no first save.
+    bool replaced = false;
     switch (flags & 0xF) {
       case 1:  // CREATE_NEW
                // Fail if exists.
@@ -162,7 +164,7 @@ u32 xeXamContentCreate(u32 user_index, mapped_string root_name, mapped_void cont
         content_manager->CloseContent(root_name);
         if (content_manager->ContentExists(xuid, content_data)) {
           // A saved game is kept aside until the new one is closed (see ReplaceContent).
-          content_manager->ReplaceContent(root_name, xuid, content_data);
+          replaced = content_manager->ReplaceContent(root_name, xuid, content_data) == X_ERROR_SUCCESS;
         }
         // Check filesystem state after deletion attempt to decide
         // whether to create fresh or open existing.
@@ -194,7 +196,7 @@ u32 xeXamContentCreate(u32 user_index, mapped_string root_name, mapped_void cont
           result = X_ERROR_PATH_NOT_FOUND;
         } else {
           content_manager->CloseContent(root_name);
-          content_manager->ReplaceContent(root_name, xuid, content_data);
+          replaced = content_manager->ReplaceContent(root_name, xuid, content_data) == X_ERROR_SUCCESS;
           if (content_manager->ContentExists(xuid, content_data)) {
             disposition = kDispositionState::Open;
           } else {
@@ -212,9 +214,10 @@ u32 xeXamContentCreate(u32 user_index, mapped_string root_name, mapped_void cont
       result = content_manager->CreateContent(root_name, xuid, content_data);
       if (result == X_ERROR_SUCCESS) {
         content_manager->WriteContentHeaderFile(xuid, content_data);
-        // A slot's first save: the later ones log "saving ... anew" (ReplaceContent), this one logged nothing, so a
-        // player's log couldn't tell a first save from none (Core of Light #262, 2026-12-18). Once per new save.
-        REXSYS_INFO("Content: {} made new", content_data.file_name());
+        // A slot's first save: the later ones log "saving ... anew" (ReplaceContent) and come here too (the old one is
+        // put aside first), this one logged nothing, so a player's log couldn't tell a first save from none (Core of
+        // Light #262, 2026-12-18). Once per new save, not per replaced one.
+        if (!replaced) REXSYS_INFO("Content: {} made new", content_data.file_name());
       }
     } else if (disposition == kDispositionState::Open) {
       result = content_manager->OpenContent(root_name, xuid, content_data, content_license);
