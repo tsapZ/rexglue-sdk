@@ -212,9 +212,18 @@ u32 xeXamContentCreate(u32 user_index, mapped_string root_name, mapped_void cont
       result = content_manager->CreateContent(root_name, xuid, content_data);
       if (result == X_ERROR_SUCCESS) {
         content_manager->WriteContentHeaderFile(xuid, content_data);
+        // A slot's first save: the later ones log "saving ... anew" (ReplaceContent), this one logged nothing, so a
+        // player's log couldn't tell a first save from none (Core of Light #262, 2026-12-18). Once per new save.
+        REXSYS_INFO("Content: {} made new", content_data.file_name());
       }
     } else if (disposition == kDispositionState::Open) {
       result = content_manager->OpenContent(root_name, xuid, content_data, content_license);
+    }
+    // A create or open that was tried and failed was silent too (#262). Not the answers games ask for on purpose
+    // (CREATE_NEW on a save that exists, OPEN_EXISTING on none): those never get a disposition.
+    if (result != X_ERROR_SUCCESS && disposition != kDispositionState::Unknown) {
+      REXSYS_WARN("Content: {} could not be {} ({:08X})", content_data.file_name(),
+                  disposition == kDispositionState::Create ? "made" : "opened", result);
     }
 
     if (license_mask_ptr && result == X_ERROR_SUCCESS) {
