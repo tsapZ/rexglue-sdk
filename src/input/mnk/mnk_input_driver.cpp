@@ -18,6 +18,7 @@
 #include <rex/ui/window.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -200,6 +201,12 @@ void MnkInputDriver::DetachFromWindow() {
 
 bool MnkInputDriver::IsEnabled() const {
   return REXCVAR_GET(mnk_mode);
+}
+
+static std::atomic<bool> g_right_click_taken{false};
+
+void SetRightClickTaken(bool taken) {
+  g_right_click_taken.store(taken, std::memory_order_relaxed);
 }
 
 static bool IsBindPressed(const bool (&key_down)[256], const std::string& cvar_val) {
@@ -507,7 +514,9 @@ void MnkInputDriver::OnMouseDown(rex::ui::MouseEvent& e) {
       SetKeyState(static_cast<uint16_t>(VirtualKey::kLButton), true);
       break;
     case rex::ui::MouseEvent::Button::kRight:
-      SetKeyState(static_cast<uint16_t>(VirtualKey::kRButton), true);
+      if (!g_right_click_taken.load(std::memory_order_relaxed)) {
+        SetKeyState(static_cast<uint16_t>(VirtualKey::kRButton), true);
+      }
       break;
     case rex::ui::MouseEvent::Button::kMiddle:
       SetKeyState(static_cast<uint16_t>(VirtualKey::kMButton), true);

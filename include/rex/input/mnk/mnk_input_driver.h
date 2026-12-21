@@ -25,6 +25,10 @@ namespace rex::input::mnk {
 void SetMouseLookActive(bool active);
 bool IsMouseLookActive();
 
+// The game uses the right mouse button itself (e.g. to turn a camera while it is held): a press then
+// isn't the controller button it is bound to. Safe to call from any thread, every frame.
+void SetRightClickTaken(bool taken);
+
 class MnkInputDriver final : public InputDriver,
                              public rex::ui::WindowInputListener,
                              public rex::ui::WindowListener {
