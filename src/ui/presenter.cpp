@@ -1727,6 +1727,13 @@ Microsoft::WRL::ComPtr<IDXGIOutput> Presenter::GetDXGIOutputForMonitor(IDXGIFact
 }
 
 void Presenter::DXGIUITickThread() {
+  // WaitForVBlank succeeds at once while the monitor sleeps (and on outputs without real blanks), so
+  // the loop took a whole core. A single short wait is normal (the thread woke late from the blank
+  // before); from the fifth in a row the thread sleeps 4 ms. Even 600 Hz has 1.6 ms between blanks.
+  constexpr auto kShortWait = std::chrono::milliseconds(1);
+  constexpr auto kPacedSleep = std::chrono::milliseconds(4);
+  constexpr int kShortWaitsAllowed = 4;
+  int short_waits = 0;
   std::unique_lock<std::mutex> dxgi_ui_tick_lock(dxgi_ui_tick_mutex_);
   while (true) {
     if (dxgi_ui_tick_thread_shutdown_) {
@@ -1740,6 +1747,7 @@ void Presenter::DXGIUITickThread() {
     // to the current output while it's happening) so subscribers can still do
     // early-out checks.
     bool wait_succeeded;
+    const auto wait_start = std::chrono::steady_clock::now();
     {
       Microsoft::WRL::ComPtr<IDXGIOutput> dxgi_output = dxgi_ui_tick_output_;
       dxgi_ui_tick_lock.unlock();
@@ -1747,6 +1755,7 @@ void Presenter::DXGIUITickThread() {
       // unlocked (the window moving to another output at start-up), and this read null then.
       wait_succeeded = SUCCEEDED(dxgi_output->WaitForVBlank());
     }
+    const bool short_wait = std::chrono::steady_clock::now() - wait_start < kShortWait;
     dxgi_ui_tick_lock.lock();
     if (wait_succeeded) {
       ++dxgi_ui_tick_last_vblank_;
@@ -1756,6 +1765,16 @@ void Presenter::DXGIUITickThread() {
       dxgi_ui_tick_output_.Reset();
     }
     dxgi_ui_tick_signal_condition_.notify_all();
+    // After the tick was given, so no paint waits for the sleep; a shutdown ends it early.
+    if (!wait_succeeded || !short_wait) {
+      short_waits = 0;
+    } else if (short_waits < kShortWaitsAllowed) {
+      ++short_waits;
+    } else {
+      dxgi_ui_tick_control_condition_.wait_for(dxgi_ui_tick_lock, kPacedSleep, [this] {
+        return dxgi_ui_tick_thread_shutdown_;
+      });
+    }
   }
 }
 #endif  // XE_PLATFORM
