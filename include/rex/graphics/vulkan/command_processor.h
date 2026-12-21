@@ -24,6 +24,7 @@
 
 #include <rex/assert.h>
 #include <rex/graphics/command_processor.h>
+#include <rex/graphics/util/frame_pacing.h>
 #include <rex/graphics/pipeline/shader/spirv_translator.h>
 #include <rex/graphics/registers.h>
 #include <rex/graphics/util/draw.h>
@@ -543,6 +544,7 @@ class VulkanCommandProcessor : public CommandProcessor {
   // session (LogGpuWait): near the whole frame time = the GPU is the limit (Core of Light #136, Linux / RADV reports).
   int64_t gpu_wait_us_ = 0;
   uint64_t gpu_wait_frames_ = 0;
+  FramePacing frame_pacing_;
   int64_t gpu_wait_since_us_ = 0;
   int gpu_wait_reports_ = 0;
   void LogGpuWait();

@@ -3587,6 +3587,7 @@ void D3D12CommandProcessor::LogDeviceRemovalDiagnostics(ID3D12Device* device, HR
 void D3D12CommandProcessor::LogGpuWait() {
   const int64_t now_us =
       std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+  frame_pacing_.Frame(now_us);
   if (gpu_wait_since_us_ == 0) {
     gpu_wait_since_us_ = now_us;
     gpu_wait_us_ = 0;
@@ -3602,6 +3603,11 @@ void D3D12CommandProcessor::LogGpuWait() {
   REXGPU_INFO("D3D12: {:.1f} FPS over {:.0f} s, {:.2f} ms per frame, of it {:.2f} ms waiting for the GPU ({:.0f} %)",
               gpu_wait_frames_ * 1000000.0 / double(span_us), span_us / 1000000.0, frame_ms, wait_ms,
               frame_ms > 0 ? 100.0 * wait_ms / frame_ms : 0.0);
+  // How even they came: an average hides stutters.
+  const FramePacing::Summary pacing = frame_pacing_.Summarize();
+  REXGPU_INFO("D3D12: 1 % low {:.1f} FPS, 0.1 % low {:.1f} FPS, worst frame {:.0f} ms, {} of {} frames over twice the median of {:.1f} ms",
+              pacing.low_1_fps, pacing.low_01_fps, pacing.worst_ms, pacing.stutters, pacing.frames, pacing.median_ms);
+  frame_pacing_.Reset();
   // Which threads spent that window in the guest's wait loops, and how (Core of Light #136).
   rex::thread::LogWaitStats(span_us / 1000000.0);
   ++gpu_wait_reports_;

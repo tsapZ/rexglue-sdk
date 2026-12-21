@@ -18,6 +18,7 @@
 #include <vector>
 
 #include <rex/graphics/command_processor.h>
+#include <rex/graphics/util/frame_pacing.h>
 #include <rex/graphics/pipeline/shader/spirv.h>
 #include <rex/ui/presenter.h>
 
@@ -665,6 +666,7 @@ class NativeCommandProcessor : public CommandProcessor {
   // (Core of Light #136, 2026-12-13). A wait near the whole frame time means the GPU is the limit.
   uint64_t gpu_wait_us_ = 0;
   uint64_t gpu_wait_frames_ = 0;
+  FramePacing frame_pacing_;
   int64_t gpu_wait_since_us_ = 0;
   int gpu_wait_reports_ = 0;
   void LogGpuWait();

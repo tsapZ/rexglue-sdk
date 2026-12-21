@@ -27,6 +27,7 @@
 
 #include <rex/assert.h>
 #include <rex/graphics/command_processor.h>
+#include <rex/graphics/util/frame_pacing.h>
 #include <rex/graphics/d3d12/deferred_command_list.h>
 #include <rex/graphics/d3d12/graphics_system.h>
 #include <rex/graphics/d3d12/pipeline_cache.h>
@@ -466,6 +467,7 @@ class D3D12CommandProcessor : public CommandProcessor {
   // session (LogGpuWait), as the Vulkan backend does: near the whole frame time = the GPU is the limit.
   int64_t gpu_wait_us_ = 0;
   uint64_t gpu_wait_frames_ = 0;
+  FramePacing frame_pacing_;
   int64_t gpu_wait_since_us_ = 0;
   int gpu_wait_reports_ = 0;
   void LogGpuWait();
