@@ -19,6 +19,7 @@ add_library(rexcore OBJECT
     string_buffer.cpp
     threading.cpp
     timer_queue.cpp
+    turn_order.cpp
     utf8.cpp
     wait_stats.cpp
     vec128.cpp
