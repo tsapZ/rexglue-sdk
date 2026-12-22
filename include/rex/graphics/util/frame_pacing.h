@@ -93,4 +93,60 @@ class FramePacing {
   int64_t last_us_ = 0;
 };
 
+// The minutes that were much slower than the run's fastest one. The FPS line comes every 10 minutes, so a session that
+// suddenly turned slow just before the player reported it had no number for that. Says something when a slow stretch
+// begins, every 5th minute while it lasts and when it is over, 40 times a run at most.
+class SlowMinutes {
+ public:
+  struct Minute {
+    bool slow = false;  // false: a slow stretch is over
+    double fps = 0;
+    double best_fps = 0;
+    double wait_percent = 0;  // of the minute, spent waiting for the GPU
+  };
+
+  // A frame began at now_us (steady clock). wait_us: the caller's running sum of the waits for the GPU, which may start
+  // from 0 again at any time. True: `out` is worth a line.
+  bool Frame(int64_t now_us, uint64_t wait_us, Minute& out) {
+    wait_us_ += wait_us >= last_wait_us_ ? wait_us - last_wait_us_ : wait_us;
+    last_wait_us_ = wait_us;
+    if (since_us_ == 0) {
+      Next(now_us);
+      return false;
+    }
+    ++frames_;
+    const int64_t span_us = now_us - since_us_;
+    if (span_us < kMinuteUs) return false;
+    const double frame_us = double(span_us) / double(frames_);
+    out.wait_percent = 100.0 * double(wait_us_) / double(span_us);
+    Next(now_us);
+    if (best_us_ == 0 || frame_us < best_us_) best_us_ = frame_us;
+    out.slow = frame_us > best_us_ * 1.25;
+    out.fps = 1000000.0 / frame_us;
+    out.best_fps = 1000000.0 / best_us_;
+    const bool changed = out.slow != (slow_minutes_ != 0);
+    slow_minutes_ = out.slow ? slow_minutes_ + 1 : 0;
+    if (lines_ >= 40 || !(changed || (out.slow && slow_minutes_ % 5 == 0))) return false;
+    ++lines_;
+    return true;
+  }
+
+ private:
+  static constexpr int64_t kMinuteUs = 60000000;
+
+  void Next(int64_t now_us) {
+    since_us_ = now_us;
+    frames_ = 0;
+    wait_us_ = 0;
+  }
+
+  int64_t since_us_ = 0;
+  uint64_t frames_ = 0;
+  uint64_t wait_us_ = 0;
+  uint64_t last_wait_us_ = 0;
+  double best_us_ = 0;  // microseconds per frame in the fastest minute so far
+  uint32_t slow_minutes_ = 0;
+  uint32_t lines_ = 0;
+};
+
 }  // namespace rex::graphics
