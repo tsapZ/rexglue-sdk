@@ -62,6 +62,15 @@ REXCVAR_DEFINE_STRING(gpu_native_surfaces_keep, "", "GPU",
                       "comma-separated")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
+// The time is in the big ones (a hub frame of Skylanders: Trap Team moves 2128 tiles from colour to depth in 4 transfers,
+// and 6 tiles in its 3 smallest). The tiny targets hold numbers rather than a picture, such as a scene's brightness, and
+// what a dropped transfer leaves in one depends on the graphics driver.
+REXCVAR_DEFINE_INT32(gpu_native_surfaces_keep_tiles, 4, "GPU",
+                     "With gpu_native_surfaces: transfers of up to this many EDRAM tiles stay, whatever their kind "
+                     "(0: only the kinds in the keep list)")
+    .range(0, 2048)
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
 // Defined in flags.cpp so both rexgpu-xenos and rexgpu-native share the same CVar.
 REXCVAR_DECLARE(int32_t, draw_resolution_scale_threshold);
 
@@ -1671,9 +1680,10 @@ void RenderTargetCache::NoteNativeSurfaceTransfers(std::vector<Transfer>& transf
   const native_surfaces::SurfaceKind dest_kind = kind_of(dest_key);
   const bool drop = NativeSurfaces();
   const bool report = REXCVAR_GET(gpu_transfer_report);
+  const uint32_t keep_tiles = uint32_t(std::max(0, REXCVAR_GET(gpu_native_surfaces_keep_tiles)));
   auto dropped_begin = std::remove_if(transfers.begin(), transfers.end(), [&](const Transfer& transfer) {
     const native_surfaces::SurfaceKind source_kind = kind_of(transfer.source->key());
-    bool kept = !drop;
+    bool kept = !drop || transfer.end_tiles - transfer.start_tiles <= keep_tiles;
     if (!kept) {
       // Once per kind: the keep list is text, and a frame has many transfers.
       const uint32_t pair = native_surfaces::PairKey(source_kind, dest_kind);
