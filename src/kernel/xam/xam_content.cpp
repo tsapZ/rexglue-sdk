@@ -17,6 +17,7 @@
 #include <rex/types.h>
 #include <rex/string.h>
 #include <rex/system/kernel_state.h>
+#include <rex/system/system_link.h>
 #include <rex/system/xam/content_device.h>
 #include <rex/system/xenumerator.h>
 #include <rex/system/xtypes.h>
@@ -318,7 +319,8 @@ u32 XamContentGetCreator_entry(u32 user_index, mapped_void content_data_ptr,
       // User always creates saves.
       *is_creator_ptr = 1;
       if (creator_xuid_ptr) {
-        *creator_xuid_ptr = xuid;
+        // The id XamUserGetXUID gives out, or the game takes the save for another user's and offers to delete it.
+        *creator_xuid_ptr = system_link::enabled() ? system_link::player_id() : xuid;
       }
     } else {
       *is_creator_ptr = 0;

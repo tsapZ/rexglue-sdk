@@ -10,6 +10,7 @@
  */
 
 #include <rex/kernel/xam/apps/xgi_app.h>
+#include <rex/system/system_link.h>
 #include <rex/logging.h>
 #include <rex/thread.h>
 
@@ -113,6 +114,25 @@ X_HRESULT XgiApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
           "{:08X})",
           session_ptr, flags, num_slots_public, num_slots_private, user_xuid, session_info_ptr,
           nonce_ptr);
+      if (system_link::enabled()) {
+        const bool host = flags & 0x1;
+        REXKRNL_INFO("system link: a session is made, flags {:08X}, {}", flags,
+                     host ? "this copy hosts it" : "this copy joins it");
+        if (host && session_info_ptr) {
+          // The session's id (8 bytes, the first three bits 0: system link), the host's address (36) and the key (16).
+          auto* info = memory_->TranslateVirtual<uint8_t*>(session_info_ptr);
+          const uint32_t own = system_link::address();
+          std::memset(info, 0, 60);
+          system_link::fill_random(info, 8);
+          info[0] &= 0x1F;
+          memory::store_and_swap<uint32_t>(info + 8, own);
+          system_link::ethernet_address(own, info + 18);
+          system_link::fill_random(info + 44, 16);
+        }
+        if (nonce_ptr) {
+          system_link::fill_random(memory_->TranslateVirtual(nonce_ptr), 8);
+        }
+      }
       return X_E_SUCCESS;
     }
     case 0x000B0011: {
