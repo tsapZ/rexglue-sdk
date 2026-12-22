@@ -264,6 +264,16 @@ int XSocket::SendTo(uint8_t* buf, uint32_t buf_len, uint32_t flags, N_XSOCKADDR_
     nto.sin_port = htons(to->sin_port);
   }
 
+  if (to && !system_link::enabled() && uint32_t(to->sin_addr) >> 24 != 127) {
+    // LAN play is off: nothing leaves this PC. The answer is that of a console without a cable.
+#if REX_PLATFORM_WIN32
+    WSASetLastError(WSAENETUNREACH);
+#else
+    errno = ENETUNREACH;
+#endif
+    return -1;
+  }
+
   if (to && system_link::enabled()) {
     if (!bound_) {
       // Without this the packet would leave from 127.0.0.1 (or another card) and the answer go there.

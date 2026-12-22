@@ -52,12 +52,18 @@ namespace xam {
 using namespace rex::system;
 using namespace rex::system::xam;
 
-// A socket's number as the game sees it: the handle without its top bit. Handles start at 0xF8000000, and a game that
-// tests the number as a signed one ("below zero is an error") would throw a good socket away.
+// A socket's number as the game sees it: with LAN play on the handle without its top bit. Handles start at 0xF8000000, and a
+// game that tests the number as a signed one ("below zero is an error") throws a good socket away. With LAN play off it is
+// left at that: Spyro's Adventure doesn't ask for a network cable first and would open its port on every network card.
 constexpr uint32_t kSocketTopBit = 0x80000000;
 
 static uint32_t SocketNumber(const XSocket& socket) {
-  return socket.handle() & ~kSocketTopBit;
+  return system_link::enabled() ? socket.handle() & ~kSocketTopBit : socket.handle();
+}
+
+// An address for the log, which players post in public: only what tells two of them apart.
+static std::string LogAddress(uint32_t ipv4) {
+  return ipv4 >> 24 == 127 ? fmt::format("127.x.x.{}", ipv4 & 0xFF) : fmt::format("x.x.x.{}", ipv4 & 0xFF);
 }
 
 // The socket behind a number; INVALID_SOCKET (all ones) and 0 find nothing.
@@ -532,7 +538,7 @@ u32 NetDll_XNetXnAddrToInAddr_entry(u32 caller, ppc_ptr_t<XNADDR> xn_addr, mappe
   if (system_link::enabled() && xn_addr && in_addr) {
     // No keys and no encryption here: the address the sockets use is the address itself.
     std::memcpy(in_addr, &xn_addr->ina, 4);
-    REXKRNL_INFO("system link: XNetXnAddrToInAddr {:08X}", ntohl(xn_addr->ina.s_addr));
+    REXKRNL_INFO("system link: XNetXnAddrToInAddr {}", LogAddress(ntohl(xn_addr->ina.s_addr)));
     return 0;
   }
   return 1;
@@ -551,7 +557,7 @@ u32 NetDll_XNetInAddrToXnAddr_entry(u32 caller, mapped_void in_addr, ppc_ptr_t<X
     if (xid) {
       std::memcpy(xid, last_system_link_key_id, sizeof(last_system_link_key_id));
     }
-    REXKRNL_DEBUG("system link: XNetInAddrToXnAddr {:08X}", ipv4);  // SuperChargers: 14 a second while connected
+    REXKRNL_DEBUG("system link: XNetInAddrToXnAddr {}", LogAddress(ipv4));  // SuperChargers: 14 a second while connected
     return 0;
   }
   return 1;
@@ -590,28 +596,30 @@ u32 NetDll_XNetConnect_entry(u32 caller, u32 in_addr) {
   if (!system_link::enabled()) {
     return 1;
   }
-  REXKRNL_INFO("system link: XNetConnect {:08X}", uint32_t(in_addr));
+  REXKRNL_INFO("system link: XNetConnect {}", LogAddress(uint32_t(in_addr)));
   return 0;
 }
 
-// 0 idle, 1 pending, 2 connected, 3 lost.
+// 0 idle, 1 pending, 2 connected, 3 lost. With LAN play off this and the two below answer 1, as the stubs did.
 u32 NetDll_XNetGetConnectStatus_entry(u32 caller, u32 in_addr) {
-  return system_link::enabled() ? 2 : 0;
+  return system_link::enabled() ? 2 : 1;
 }
 
 // Live's servers: not there.
 u32 NetDll_XNetServerToInAddr_entry(u32 caller, u32 in_addr, u32 service_id, mapped_void out) {
-  if (system_link::enabled()) {
-    REXKRNL_INFO("system link: XNetServerToInAddr asked for a Live server");
+  if (!system_link::enabled()) {
+    return 1;
   }
+  REXKRNL_INFO("system link: XNetServerToInAddr asked for a Live server");
   return 0x2751;  // WSAEHOSTUNREACH
 }
 
 u32 NetDll_XNetTsAddrToInAddr_entry(u32 caller, mapped_void ts_addr, u32 service_id, mapped_void xid,
                                     mapped_void out) {
-  if (system_link::enabled()) {
-    REXKRNL_INFO("system link: XNetTsAddrToInAddr asked for a title server");
+  if (!system_link::enabled()) {
+    return 1;
   }
+  REXKRNL_INFO("system link: XNetTsAddrToInAddr asked for a title server");
   return 0x2751;  // WSAEHOSTUNREACH
 }
 
@@ -1076,7 +1084,7 @@ u32 NetDll_recvfrom_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u3
     static std::atomic<uint32_t> received{0};
     const uint32_t number = ++received;
     if (number <= 40 || number % 1000 == 0) {
-      REXKRNL_INFO("system link: packet {} from {:08X}:{}, {} bytes", number, uint32_t(native_from.sin_addr),
+      REXKRNL_INFO("system link: packet {} from {}:{}, {} bytes", number, LogAddress(uint32_t(native_from.sin_addr)),
                    uint32_t(native_from.sin_port), ret);
     }
   }
@@ -1130,8 +1138,8 @@ u32 NetDll_sendto_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u32 
     static std::atomic<uint32_t> sent{0};
     const uint32_t number = ++sent;
     if (number <= 40 || number % 1000 == 0) {
-      REXKRNL_INFO("system link: packet {} to {:08X}:{}, {} bytes, {}", number,
-                   uint32_t(native_to.sin_addr), uint32_t(native_to.sin_port), uint32_t(buf_len),
+      REXKRNL_INFO("system link: packet {} to {}:{}, {} bytes, {}", number,
+                   LogAddress(uint32_t(native_to.sin_addr)), uint32_t(native_to.sin_port), uint32_t(buf_len),
                    ret);
     }
   }
