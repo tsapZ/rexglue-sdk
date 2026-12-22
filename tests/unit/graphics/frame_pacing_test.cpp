@@ -5,6 +5,7 @@
 
 using Catch::Approx;
 using rex::graphics::FramePacing;
+using rex::graphics::SlowMinutes;
 
 namespace {
 
@@ -14,6 +15,37 @@ void Run(FramePacing& pacing, int64_t& now, int count, int64_t us) {
 }
 
 }  // namespace
+
+TEST_CASE("A sudden drop is said once, then every 5th minute, and when it is over", "[graphics][pacing]") {
+  SlowMinutes minutes;
+  int64_t now = 1000;
+  uint64_t wait = 0;
+  SlowMinutes::Minute m;
+  int said = 0;
+  auto run = [&](int count, int64_t frame_us, int64_t wait_us) {
+    said = 0;
+    for (int64_t end = now + count * int64_t(60000000); now < end;) {
+      now += frame_us;
+      wait += wait_us;
+      if (minutes.Frame(now, wait, m)) ++said;
+    }
+  };
+  minutes.Frame(now, 0, m);
+  run(20, 20000, 1000);
+  CHECK(said == 0);
+  wait = 0;  // the caller's sum starts again with its 10 minute window
+  run(1, 50000, 40000);
+  CHECK(said == 1);
+  CHECK(m.slow);
+  CHECK(m.fps == Approx(20).margin(0.1));
+  CHECK(m.best_fps == Approx(50).margin(0.1));
+  CHECK(m.wait_percent == Approx(80).margin(1));
+  run(9, 50000, 40000);
+  CHECK(said == 2);  // the 5th and the 10th
+  run(1, 20000, 1000);
+  CHECK(said == 1);
+  CHECK(!m.slow);
+}
 
 TEST_CASE("No frames: nothing to divide by", "[graphics][pacing]") {
   FramePacing pacing;

@@ -667,6 +667,7 @@ class NativeCommandProcessor : public CommandProcessor {
   uint64_t gpu_wait_us_ = 0;
   uint64_t gpu_wait_frames_ = 0;
   FramePacing frame_pacing_;
+  SlowMinutes slow_minutes_;
   int64_t gpu_wait_since_us_ = 0;
   int gpu_wait_reports_ = 0;
   void LogGpuWait();

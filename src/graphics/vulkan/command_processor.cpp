@@ -5133,6 +5133,10 @@ void VulkanCommandProcessor::LogGpuWait() {
   const int64_t now_us =
       std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
   frame_pacing_.Frame(now_us);
+  if (SlowMinutes::Minute minute; slow_minutes_.Frame(now_us, uint64_t(gpu_wait_us_), minute)) {
+    REXGPU_INFO("Vulkan: {} {:.1f} FPS in the last minute (best so far {:.1f}), {:.0f} % of it waiting for the GPU",
+                minute.slow ? "slow," : "back to speed,", minute.fps, minute.best_fps, minute.wait_percent);
+  }
   if (gpu_wait_since_us_ == 0) {
     gpu_wait_since_us_ = now_us;
     gpu_wait_us_ = 0;
