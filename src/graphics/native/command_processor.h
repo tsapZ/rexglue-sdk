@@ -2,6 +2,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <future>
 #include <fstream>
@@ -32,6 +33,7 @@
 #include "memexport_tracker.h"
 #include "output_gamma.h"
 #include "pipeline_creation.h"
+#include "pipeline_storage.h"
 #include "shared_vertex_memory.h"
 #include "target_cache.h"
 #include "texture_cache.h"
@@ -303,6 +305,17 @@ class NativeCommandProcessor : public CommandProcessor {
                         const Shader::Translation& vertex, const Shader::Translation* pixel,
                         VkBuffer shared_vertex_buffer = VK_NULL_HANDLE,
                         const PreuploadedConstants* preuploaded_constants = nullptr);
+  // Uses the title's VkPipelineCache file from now on and merges what it holds.
+  void LoadPipelineCache(const std::filesystem::path& cache_root, uint32_t title_id);
+  // Opens the title's pipeline storage and has the creation threads make the pipelines in it,
+  // before draws need them.
+  void PreloadStoredPipelines(const std::filesystem::path& cache_root, uint32_t title_id);
+  // Remembers the pipeline of a draw for the next start.
+  void StorePipeline(const DrawPipelineKey& key, const DrawInput& input,
+                     const Shader::Translation& vertex, const Shader::Translation* pixel);
+  // The shader with this microcode (in guest byte order), made if it is new.
+  SpirvShader* FindOrCreateShader(xenos::ShaderType type, uint64_t hash,
+                                  const uint32_t* ucode, uint32_t dword_count);
   // Writes the pipeline cache file while cache_lock is held, releasing it before the disk write.
   // With check_saved, skips the read when no pipelines were created since the last saved write.
   void WritePipelineCacheLocked(std::unique_lock<std::shared_timed_mutex>& cache_lock,
@@ -342,6 +355,10 @@ class NativeCommandProcessor : public CommandProcessor {
   // are gone; its destructor drains the jobs it accepted before returning, and the cache and
   // bindings it reads are destroyed after this in ShutdownContext.
   std::unique_ptr<PipelineCreationQueue> pipeline_creation_;
+  // Written by the pipeline cache's background writer, which is declared below it.
+  PipelineStorage pipeline_storage_;
+  // When the stored pipelines were queued; empty once they are all created.
+  std::optional<std::chrono::steady_clock::time_point> preload_start_;
   // Pipeline wait time this frame's draws have used, bounded by pipeline_wait_budget_ms and reset
   // after the frame is recorded. The budget is per guest frame, so a frame that never reaches
   // IssueSwap still starts fresh on the next one.

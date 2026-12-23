@@ -3,6 +3,7 @@
 // creation queue. The Vulkan calls themselves need a device, so these tests use a creator that
 // completes the job directly.
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -333,6 +334,112 @@ TEST_CASE("Native pipeline queue drains on shutdown", "[gpu][native]") {
   }
   // The destructor waits for the jobs it accepted, so none may still touch the cache.
   CHECK(created.load() == kJobCount);
+}
+
+TEST_CASE("Native pipeline queue creates the pipelines of draws before the stored ones",
+          "[gpu][native]") {
+  std::atomic<bool> started{false};
+  std::atomic<bool> release{false};
+  std::vector<uint64_t> order;  // Written by the one thread, read after WaitAll.
+  native::PipelineCreationQueue queue(1, [&](native::PendingPipeline& job) {
+    started.store(true);
+    while (!release.load()) {
+      std::this_thread::yield();
+    }
+    order.push_back(job.key.state0);
+    job.Complete(FakePipeline(0x300), false, 1);
+  });
+  REQUIRE(queue.thread_count() == 1);
+  const auto make = [](uint64_t id) {
+    return std::make_shared<native::PendingPipeline>(MakeKey(0xF000, 0, id));
+  };
+  // Holds the thread while the others are queued.
+  queue.Push(make(1));
+  while (!started.load()) {
+    std::this_thread::yield();
+  }
+  const auto wanted = make(12);
+  queue.PushPreload(make(10));
+  queue.PushPreload(make(11));
+  queue.PushPreload(wanted);
+  queue.Push(make(2));
+  // A draw asks for a stored one, twice; it goes behind the draw before it, once.
+  queue.Promote(*wanted);
+  queue.Promote(*wanted);
+  CHECK_FALSE(queue.PreloadsDone());
+  release.store(true);
+  queue.WaitAll();
+  CHECK(queue.PreloadsDone());
+  CHECK(order == std::vector<uint64_t>{1, 2, 12, 10, 11});
+}
+
+TEST_CASE("Native pipeline queue keeps a thread for the pipelines of draws", "[gpu][native]") {
+  std::atomic<uint32_t> preloads_running{0};
+  std::atomic<uint32_t> most_preloads{0};
+  std::atomic<bool> release{false};
+  native::PipelineCreationQueue queue(3, [&](native::PendingPipeline& job) {
+    if (job.key.state0 >= 10) {
+      most_preloads.store(std::max(most_preloads.load(), ++preloads_running));
+      while (!release.load()) {
+        std::this_thread::yield();
+      }
+      --preloads_running;
+    }
+    job.Complete(FakePipeline(0x400), false, 1);
+  });
+  REQUIRE(queue.thread_count() == 3);
+  for (uint64_t i = 0; i < 6; ++i) {
+    queue.PushPreload(std::make_shared<native::PendingPipeline>(MakeKey(0xF100, 0, 10 + i)));
+  }
+  while (preloads_running.load() < 2) {
+    std::this_thread::yield();
+  }
+  // Every stored pipeline is stuck, and the draw's is still created.
+  const auto draw = std::make_shared<native::PendingPipeline>(MakeKey(0xF100, 0, 1));
+  queue.Push(draw);
+  VkPipeline pipeline = VK_NULL_HANDLE;
+  uint64_t wait_ns = 0;
+  CHECK(draw->Wait(pipeline, wait_ns));
+  CHECK(preloads_running.load() == 2);
+  release.store(true);
+  queue.WaitAll();
+  CHECK(most_preloads.load() == 2);
+}
+
+TEST_CASE("Native pipeline queue drops the stored pipelines on shutdown", "[gpu][native]") {
+  std::atomic<bool> started{false};
+  std::atomic<bool> release{false};
+  std::atomic<uint32_t> created{0};
+  std::vector<std::shared_ptr<native::PendingPipeline>> preloads;
+  {
+    native::PipelineCreationQueue queue(1, [&](native::PendingPipeline& job) {
+      started.store(true);
+      while (!release.load()) {
+        std::this_thread::yield();
+      }
+      ++created;
+      job.Complete(FakePipeline(0x500), false, 1);
+    });
+    REQUIRE(queue.thread_count() == 1);
+    queue.Push(std::make_shared<native::PendingPipeline>(MakeKey(0xF200)));
+    while (!started.load()) {
+      std::this_thread::yield();
+    }
+    queue.Push(std::make_shared<native::PendingPipeline>(MakeKey(0xF201)));
+    for (uint32_t i = 0; i < 4; ++i) {
+      preloads.push_back(std::make_shared<native::PendingPipeline>(MakeKey(0xF210 + i)));
+      queue.PushPreload(preloads.back());
+    }
+    queue.DropPreloads();
+    CHECK(queue.PreloadsDone());
+    release.store(true);
+  }
+  CHECK(created.load() == 2);
+  for (const auto& preload : preloads) {
+    // Failed rather than queued forever, so a draw can ask for it anew.
+    CHECK(preload->Failed());
+    CHECK(preload->CanRetryAtFrame(1));
+  }
 }
 
 TEST_CASE("Native pipeline queue fails a job whose creator throws", "[gpu][native]") {

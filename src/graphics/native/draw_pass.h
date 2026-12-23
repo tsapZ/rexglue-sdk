@@ -335,6 +335,58 @@ struct DrawBindings {
   std::array<std::array<std::vector<size_t>, 2>, kPendingTextureSetSlot + 1> ephemeral_texture_sets_;
 };
 
+// Everything that makes a distinct pipeline. PendingPipeline::SetStateFromKey reads the state back,
+// and PipelineStorage keeps the state words on disk (change its kVersion with the bits here).
+inline DrawPipelineKey MakeDrawPipelineKey(const DrawInput& input,
+                                           const Shader::Translation& vertex,
+                                           const Shader::Translation* pixel,
+                                           uint32_t shared_buffer_count,
+                                           EdramClearColorUintShader edram_clear_uint_shader) {
+  const auto& depth = input.depth_stencil;
+  const auto& front = depth.front;
+  const auto& back = depth.back;
+  DrawPipelineKey key{};
+  key.vertex = &vertex;
+  key.pixel = pixel;
+  key.state0 = (uint64_t(input.topology) & 0xFu) |
+               (uint64_t(input.primitive_restart != 0) << 4) |
+               ((uint64_t(input.cull) & 0x3u) << 5) |
+               ((uint64_t(input.front_face) & 0x1u) << 7) |
+               ((uint64_t(input.color_count) & 0x7u) << 8) |
+               ((uint64_t(input.samples) & 0xFu) << 11) |
+               (uint64_t(depth.depthTestEnable != 0) << 15) |
+               (uint64_t(depth.depthWriteEnable != 0) << 16) |
+               ((uint64_t(depth.depthCompareOp) & 0x7u) << 17) |
+               (uint64_t(depth.stencilTestEnable != 0) << 20) |
+               ((uint64_t(front.failOp) & 0x7u) << 21) |
+               ((uint64_t(front.passOp) & 0x7u) << 24) |
+               ((uint64_t(front.depthFailOp) & 0x7u) << 27) |
+               ((uint64_t(front.compareOp) & 0x7u) << 30) |
+               ((uint64_t(back.failOp) & 0x7u) << 33) |
+               ((uint64_t(back.passOp) & 0x7u) << 36) |
+               ((uint64_t(back.depthFailOp) & 0x7u) << 39) |
+               ((uint64_t(back.compareOp) & 0x7u) << 42) |
+               ((uint64_t(shared_buffer_count) & 0x3Fu) << 45) |
+               (uint64_t(input.edram_depth_clear_color != 0) << 51) |
+               (uint64_t(input.depth_clamp_enable != 0) << 52) |
+               (uint64_t(input.rasterizer_discard != 0) << 53) |
+               (uint64_t(edram_clear_uint_shader != EdramClearColorUintShader::kNone) << 54);
+  key.state1 = uint64_t(uint32_t(input.depth_format));
+  for (uint32_t i = 0; i < input.color_count; ++i) {
+    const auto& color = input.blend[i];
+    key.colors[i] = (uint64_t(uint32_t(input.color_formats[i])) & 0xFFFFu) |
+                    (uint64_t(color.blendEnable != 0) << 16) |
+                    ((uint64_t(color.srcColorBlendFactor) & 0x1Fu) << 17) |
+                    ((uint64_t(color.dstColorBlendFactor) & 0x1Fu) << 22) |
+                    ((uint64_t(color.colorBlendOp) & 0x7u) << 27) |
+                    ((uint64_t(color.srcAlphaBlendFactor) & 0x1Fu) << 30) |
+                    ((uint64_t(color.dstAlphaBlendFactor) & 0x1Fu) << 35) |
+                    ((uint64_t(color.alphaBlendOp) & 0x7u) << 40) |
+                    ((uint64_t(color.colorWriteMask) & 0xFu) << 43);
+  }
+  return key;
+}
+
 // Copies SPIR-V for a pipeline creation job, which must not read the translator's storage; false
 // if it is not a whole number of instructions (no shader module can be made from it).
 bool CopyShaderBinary(std::span<const uint8_t> binary, std::vector<uint8_t>& out);
@@ -468,6 +520,11 @@ struct DrawTextureOp {
   std::vector<VkBufferImageCopy> uploads;
 };
 
+// The bindings with the key's counts, made if there are none yet; null if that fails.
+DrawBindings* GetOrCreateDrawBindings(const ui::vulkan::VulkanDevice& device,
+                                      DrawBindingCache& cache,
+                                      const std::array<uint32_t, 5>& key);
+
 void ReleaseDrawTextureOp(const ui::vulkan::VulkanDevice& device, VmaAllocator allocator,
                           DepthResolve* depth_resolve, DrawTextureOp& op);
 void RecordDrawTextureOp(const ui::vulkan::VulkanDevice& device, DepthResolve* depth_resolve,
@@ -506,6 +563,8 @@ class DrawPass {
   // The time this pass blocked on its pipeline since the previous call; the command processor
   // adds it to the pipeline statistics.
   uint64_t TakePipelineWaitNs() { return std::exchange(pipeline_wait_ns_, 0); }
+  // The cached entry of the pass's pipeline.
+  const PendingPipeline* pending_pipeline() const { return pending_pipeline_; }
   const draw_util::ViewportInfo& viewport() const { return viewport_; }
   const draw_util::Scissor& scissor() const { return scissor_; }
   bool clip_disable() const { return clip_disable_; }

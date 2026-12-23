@@ -4,6 +4,7 @@
 
 #include "pipeline_creation.h"
 
+#include <algorithm>
 #include <chrono>
 #include <mutex>
 #include <shared_mutex>
@@ -61,6 +62,57 @@ PendingPipeline::PendingPipeline(DrawPipelineKey key) : key(key) {
   pipeline.pDepthStencilState = &depth_stencil;
   pipeline.pColorBlendState = &blend;
   pipeline.pDynamicState = &dynamic;
+}
+
+void PendingPipeline::SetStateFromKey() {
+  // The bits MakeDrawPipelineKey (draw_pass.h) puts there.
+  const auto state0_bits = [this](uint32_t shift, uint32_t count) {
+    return uint32_t((key.state0 >> shift) & ((uint64_t(1) << count) - 1));
+  };
+  assembly.topology = VkPrimitiveTopology(state0_bits(0, 4));
+  assembly.primitiveRestartEnable = state0_bits(4, 1);
+  raster.cullMode = state0_bits(5, 2);
+  raster.frontFace = VkFrontFace(state0_bits(7, 1));
+  raster.depthClampEnable = state0_bits(52, 1);
+  raster.rasterizerDiscardEnable = state0_bits(53, 1);
+  multisample.rasterizationSamples = VkSampleCountFlagBits(state0_bits(11, 4));
+  depth_stencil.depthTestEnable = state0_bits(15, 1);
+  depth_stencil.depthWriteEnable = state0_bits(16, 1);
+  depth_stencil.depthCompareOp = VkCompareOp(state0_bits(17, 3));
+  depth_stencil.stencilTestEnable = state0_bits(20, 1);
+  // The stencil masks and references are dynamic state.
+  const auto stencil_face = [&state0_bits](uint32_t shift) {
+    VkStencilOpState face{};
+    face.failOp = VkStencilOp(state0_bits(shift, 3));
+    face.passOp = VkStencilOp(state0_bits(shift + 3, 3));
+    face.depthFailOp = VkStencilOp(state0_bits(shift + 6, 3));
+    face.compareOp = VkCompareOp(state0_bits(shift + 9, 3));
+    return face;
+  };
+  depth_stencil.front = stencil_face(21);
+  depth_stencil.back = stencil_face(33);
+  const auto depth_format = VkFormat(uint32_t(key.state1));
+  raster.depthBiasEnable = depth_format != VK_FORMAT_UNDEFINED ? VK_TRUE : VK_FALSE;
+  rendering.depthAttachmentFormat = depth_format;
+  rendering.stencilAttachmentFormat = depth_format;
+  const uint32_t color_count = std::min(state0_bits(8, 3), uint32_t(xenos::kMaxColorRenderTargets));
+  blend.attachmentCount = color_count;
+  rendering.colorAttachmentCount = color_count;
+  for (uint32_t i = 0; i < color_count; ++i) {
+    const auto color_bits = [word = key.colors[i]](uint32_t shift, uint32_t count) {
+      return uint32_t((word >> shift) & ((uint64_t(1) << count) - 1));
+    };
+    color_formats[i] = VkFormat(color_bits(0, 16));
+    auto& attachment = attachments[i];
+    attachment.blendEnable = color_bits(16, 1);
+    attachment.srcColorBlendFactor = VkBlendFactor(color_bits(17, 5));
+    attachment.dstColorBlendFactor = VkBlendFactor(color_bits(22, 5));
+    attachment.colorBlendOp = VkBlendOp(color_bits(27, 3));
+    attachment.srcAlphaBlendFactor = VkBlendFactor(color_bits(30, 5));
+    attachment.dstAlphaBlendFactor = VkBlendFactor(color_bits(35, 5));
+    attachment.alphaBlendOp = VkBlendOp(color_bits(40, 3));
+    attachment.colorWriteMask = color_bits(43, 4);
+  }
 }
 
 void PendingPipeline::Begin() {
@@ -210,7 +262,7 @@ void CreatePendingPipelineJob(const ui::vulkan::VulkanDevice& vulkan_device, Pen
 }
 
 PipelineCreationQueue::PipelineCreationQueue(size_t thread_count, Creator creator)
-    : creator_(std::move(creator)) {
+    : creator_(std::move(creator)), threads_wanted_(thread_count) {
   threads_.reserve(thread_count);
   for (size_t i = 0; i < thread_count; ++i) {
     auto thread = rex::thread::Thread::Create({}, [this]() { Run(); });
@@ -223,6 +275,7 @@ PipelineCreationQueue::PipelineCreationQueue(size_t thread_count, Creator creato
 }
 
 PipelineCreationQueue::~PipelineCreationQueue() {
+  DropPreloads();
   {
     std::lock_guard<std::mutex> lock(mutex_);
     stopping_ = true;
@@ -245,22 +298,66 @@ void PipelineCreationQueue::Push(std::shared_ptr<PendingPipeline> job) {
   cond_.notify_one();
 }
 
+void PipelineCreationQueue::PushPreload(std::shared_ptr<PendingPipeline> job) {
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    preloads_.push_back(std::move(job));
+  }
+  cond_.notify_one();
+}
+
+void PipelineCreationQueue::Promote(const PendingPipeline& job) {
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto found = std::find_if(preloads_.begin(), preloads_.end(),
+                                    [&job](const auto& queued) { return queued.get() == &job; });
+    if (found == preloads_.end()) {
+      return;
+    }
+    jobs_.push_back(std::move(*found));
+    preloads_.erase(found);
+  }
+  // The thread that keeps away from preloads may be waiting.
+  cond_.notify_one();
+}
+
+void PipelineCreationQueue::DropPreloads() {
+  std::deque<std::shared_ptr<PendingPipeline>> dropped;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    dropped.swap(preloads_);
+  }
+  for (const auto& job : dropped) {
+    job->Complete(VK_NULL_HANDLE, true, 0);
+  }
+  idle_cond_.notify_all();
+}
+
+bool PipelineCreationQueue::PreloadsDone() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return preloads_.empty() && running_preloads_ == 0;
+}
+
 void PipelineCreationQueue::WaitAll() {
   std::unique_lock<std::mutex> lock(mutex_);
-  idle_cond_.wait(lock, [this]() { return jobs_.empty() && running_ == 0; });
+  idle_cond_.wait(lock,
+                  [this]() { return jobs_.empty() && preloads_.empty() && running_ == 0; });
 }
 
 void PipelineCreationQueue::Run() {
   std::unique_lock<std::mutex> lock(mutex_);
   for (;;) {
-    cond_.wait(lock, [this]() { return stopping_ || !jobs_.empty(); });
-    if (jobs_.empty()) {
-      // The destructor set stopping_ and every queued job has been drained.
+    cond_.wait(lock, [this]() { return stopping_ || !jobs_.empty() || CanTakePreload(); });
+    const bool preload = jobs_.empty();
+    if (preload && !CanTakePreload()) {
+      // The destructor set stopping_, dropped the preloads and every queued job has been drained.
       return;
     }
-    std::shared_ptr<PendingPipeline> job = std::move(jobs_.front());
-    jobs_.pop_front();
+    auto& queue = preload ? preloads_ : jobs_;
+    std::shared_ptr<PendingPipeline> job = std::move(queue.front());
+    queue.pop_front();
     ++running_;
+    running_preloads_ += preload;
     lock.unlock();
     try {
       creator_(*job);
@@ -269,6 +366,7 @@ void PipelineCreationQueue::Run() {
     }
     lock.lock();
     --running_;
+    running_preloads_ -= preload;
     idle_cond_.notify_all();
   }
 }
