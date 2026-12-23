@@ -28,7 +28,8 @@
 
 REXCVAR_DEFINE_BOOL(draw_resolution_scaled_texture_offsets, true, "GPU/Shader",
                     "Scale texture offsets with draw resolution");
-REXCVAR_DECLARE(bool, texture_implicit_gradients);  // flags.cpp, for both translators
+REXCVAR_DECLARE(bool, texture_implicit_gradients);   // flags.cpp, for both translators
+REXCVAR_DECLARE(bool, texture_plain_formats_first);  // flags.cpp
 REXCVAR_DEFINE_STRING(draw_resolution_guest_grid_shaders, "", "GPU/Shader",
                       "Pixel shaders (microcode hashes in hex, separated by commas) whose "
                       "point-sampled reads of resolution-scaled textures all snap to the guest "
@@ -2037,6 +2038,19 @@ void DxbcShaderTranslator::ProcessTextureFetchInstruction(
     // sampler filtering).
     if (instr.opcode == FetchOpcode::kTextureFetch) {
       assert_true(signs_temp != UINT32_MAX);
+      // Biased and gamma are the two signs with the upper bit set, of two bits per component. A switch for each
+      // component of each read is a good part of a shader with many textures, on Intel's graphics above all.
+      const bool plain_first = REXCVAR_GET(texture_plain_formats_first) && used_result_nonzero_components;
+      if (plain_first) {
+        uint32_t upper_bits = 0;
+        for (uint32_t i = 0; i < 4; ++i) {
+          if (used_result_nonzero_components & (1 << i)) upper_bits |= uint32_t(0b10) << (signs_shift + i * 2);
+        }
+        const uint32_t any_temp = PushSystemTemp();
+        a_.OpAnd(dxbc::Dest::R(any_temp, 0b0001), signs_uint_src, dxbc::Src::LU(upper_bits));
+        a_.OpIf(true, dxbc::Src::R(any_temp, dxbc::Src::kXXXX));
+        PopSystemTemp();
+      }
       for (uint32_t i = 0; i < 4; ++i) {
         if (!(used_result_nonzero_components & (1 << i))) {
           continue;
@@ -2057,6 +2071,7 @@ void DxbcShaderTranslator::ProcessTextureFetchInstruction(
         a_.OpBreak();
         a_.OpEndSwitch();
       }
+      if (plain_first) a_.OpEndIf();
     }
     if (signs_temp != UINT32_MAX) {
       PopSystemTemp();
