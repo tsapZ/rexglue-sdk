@@ -12,8 +12,11 @@
 #include <rex/logging.h>
 #include <rex/stream.h>
 #include <rex/system/xsemaphore.h>
+#include <rex/thread/guest_turns.h>
 
 namespace rex::system {
+
+namespace turns = rex::thread::turns;
 
 XSemaphore::XSemaphore(KernelState* kernel_state) : XObject(kernel_state, kObjectType) {}
 
@@ -26,6 +29,9 @@ bool XSemaphore::Initialize(int32_t initial_count, int32_t maximum_count) {
 
   maximum_count_ = maximum_count;
   semaphore_ = rex::thread::Semaphore::Create(initial_count, maximum_count);
+  if (turns::On()) {
+    turn_object_ = turns::NewObject(turns::Kind::kSemaphore, initial_count, maximum_count);
+  }
   return !!semaphore_;
 }
 
@@ -35,12 +41,18 @@ bool XSemaphore::InitializeNative(void* native_ptr, X_DISPATCH_HEADER* header) {
   auto semaphore = reinterpret_cast<X_KSEMAPHORE*>(native_ptr);
   maximum_count_ = semaphore->limit;
   semaphore_ = rex::thread::Semaphore::Create(semaphore->header.signal_state, semaphore->limit);
+  if (turns::On()) {
+    turn_object_ = turns::NewObject(turns::Kind::kSemaphore, semaphore->header.signal_state,
+                                    semaphore->limit);
+  }
   return !!semaphore_;
 }
 
 bool XSemaphore::ReleaseSemaphore(int32_t release_count, int32_t* out_previous_count) {
   int32_t previous_count = 0;
-  bool success = semaphore_->Release(release_count, &previous_count);
+  bool success = turn_object_ && turns::On()
+                     ? turns::ReleaseSemaphore(turn_object_, release_count, &previous_count)
+                     : semaphore_->Release(release_count, &previous_count);
   if (out_previous_count) {
     *out_previous_count = previous_count;
   }

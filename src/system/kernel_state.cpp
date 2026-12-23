@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <string>
 
 #include <fmt/format.h>
@@ -23,6 +24,7 @@
 #include <rex/runtime.h>
 #include <rex/stream.h>
 #include <rex/thread/atomic.h>
+#include <rex/thread/guest_turns.h>
 #include <rex/string.h>
 #include <rex/kernel/xboxkrnl/threading.h>
 #include <rex/system/kernel_module.h>
@@ -173,6 +175,8 @@ KernelState::~KernelState() {
     dispatch_cond_.notify_all();
     dispatch_thread_->Wait(0, 0, 0, nullptr);
   }
+  rex::thread::turns::Delete(dispatch_turn_);
+  dispatch_turn_ = nullptr;
 
   // Unload through UnloadUserModule so the recompiled-DLL teardown runs.
   // call_entry=false because guest DllMain is unsafe at shutdown.
@@ -651,11 +655,27 @@ void KernelState::SetExecutableModule(object_ref<UserModule> module) {
   // here).
   if (!dispatch_thread_running_) {
     dispatch_thread_running_ = true;
+    if (rex::thread::turns::On()) {
+      dispatch_turn_ = rex::thread::turns::NewObject(rex::thread::turns::Kind::kSemaphore, 0,
+                                                     std::numeric_limits<int32_t>::max());
+      rex::thread::turns::ExpectHelper();
+    }
     dispatch_thread_ = object_ref<XHostThread>(new XHostThread(this, 128 * 1024, 0, [this]() {
       auto global_lock = global_critical_region_.AcquireDeferred();
+      if (dispatch_turn_) rex::thread::turns::HelperBegin();
       while (dispatch_thread_running_) {
+        // In turn: this thread's work completes overlapped calls and sends notifications, so it
+        // takes its place among the guest's threads.
+        const bool in_turn = dispatch_turn_ && rex::thread::turns::On();
+        if (in_turn) {
+          rex::thread::turns::HelperWait(dispatch_turn_, rex::thread::turns::kNever);
+        }
         global_lock.lock();
         if (dispatch_queue_.empty()) {
+          if (in_turn) {
+            global_lock.unlock();
+            continue;
+          }
           dispatch_cond_.wait(global_lock);
           if (!dispatch_thread_running_) {
             global_lock.unlock();
@@ -686,6 +706,7 @@ void KernelState::SetExecutableModule(object_ref<UserModule> module) {
     if (XFAILED(create_status)) {
       dispatch_thread_running_ = false;
       dispatch_thread_.reset();
+      if (dispatch_turn_) rex::thread::turns::HelperGone();
       REX_FATAL("Failed to create kernel dispatch thread (status {:#x})", create_status);
     }
   }
@@ -988,6 +1009,9 @@ void KernelState::TerminateTitle() {
   // Guest threads poll this flag in the kernel wait primitives
   // (XThread::CheckTitleTermination) and self-exit.
   terminating_title_.store(true, std::memory_order_release);
+  // Guest threads in turn: all go on at once, each to the check above. Relaunching a title in the
+  // same process then runs it the usual way.
+  rex::thread::turns::LetGo();
 
   // Retained so a thread that wakes and exits below can't be freed mid-drain.
   std::vector<object_ref<XThread>> target_threads;
@@ -1233,7 +1257,7 @@ void KernelState::CompleteOverlappedDeferredEx(
         }
         REXSYS_DEBUG("Deferred overlapped {:08X}: sleeping {}ms", overlapped_ptr,
                      kDeferredOverlappedDelayMillis);
-        rex::thread::Sleep(std::chrono::milliseconds(kDeferredOverlappedDelayMillis));
+        rex::thread::turns::SleepFor(std::chrono::milliseconds(kDeferredOverlappedDelayMillis));
         uint32_t extended_error, length;
         REXSYS_DEBUG("Deferred overlapped {:08X}: running completion", overlapped_ptr);
         auto result = completion_callback(extended_error, length);
@@ -1246,6 +1270,8 @@ void KernelState::CompleteOverlappedDeferredEx(
         }
       });
   dispatch_cond_.notify_all();
+  global_lock.unlock();
+  if (dispatch_turn_) rex::thread::turns::ReleaseSemaphore(dispatch_turn_, 1, nullptr);
 }
 
 DPCImpersonationScope KernelState::BeginDPCImpersonation() {

@@ -62,6 +62,8 @@ class XNotifyListener : public XObject {
   rex::thread::WaitHandle* GetWaitHandle() override { return wait_handle_.get(); }
 
  private:
+  void SetWaitHandle(bool signalled);
+
   std::unique_ptr<rex::thread::Event> wait_handle_;
   rex::thread::global_critical_region global_critical_region_;
   std::vector<std::pair<XNotificationID, uint32_t>> notifications_;

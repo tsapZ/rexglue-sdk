@@ -37,7 +37,9 @@
 #include <rex/system/xevent.h>
 #include <rex/system/xmutant.h>
 #include <rex/system/xthread.h>
+#include <rex/system/xtimer.h>
 #include <rex/thread.h>
+#include <rex/thread/guest_turns.h>
 #include <rex/vec128.h>
 
 REXCVAR_DEFINE_BOOL(ignore_thread_priorities, true, "Kernel",
@@ -53,6 +55,7 @@ const uint32_t XAPC::kDummyKernelRoutine;
 const uint32_t XAPC::kDummyRundownRoutine;
 
 using namespace rex::literals;
+namespace turns = rex::thread::turns;
 
 uint32_t next_xthread_id_ = 0;
 
@@ -91,7 +94,11 @@ void HoldUntilHostThreadEnds(object_ref<XThread> self, rex::thread::Thread* host
 
 // On the thread that starts the next one: a thread object is no longer destroyed on its own
 // thread, which is why the ending thread undoes its host fiber itself (UndoMainFiber).
+// With guest threads in turn every one of them has given up its last turn, so its host thread is
+// about to end: waited for, because what goes here frees guest memory, and that must not happen
+// one thread start sooner or later than in another run.
 void ReleaseEndedThreads() {
+  const auto patience = std::chrono::milliseconds(turns::On() ? 1000 : 0);
   std::vector<object_ref<XThread>> released;
   {
     auto& ended = Ended();
@@ -103,8 +110,8 @@ void ReleaseEndedThreads() {
         continue;
       }
       // No host thread to ask: kept, as before this list.
-      if (it->host && rex::thread::Wait(it->host, false, std::chrono::milliseconds(0)) ==
-                          rex::thread::WaitResult::kSuccess) {
+      if (it->host &&
+          rex::thread::Wait(it->host, false, patience) == rex::thread::WaitResult::kSuccess) {
         it->seen_ended = true;
       }
       ++it;
@@ -514,7 +521,8 @@ X_STATUS XThread::Create() {
   pcr->pcr_ptr = pcr_address_;
   pcr->prcb_data.current_thread = guest_object();
   pcr->prcb = pcr_address_ + offsetof(X_KPCR, prcb_data);
-  pcr->host_stash = reinterpret_cast<uint64_t>(thread_state_->context());
+  // Nothing reads it back, and a host address would make two runs' memory differ.
+  pcr->host_stash = turns::On() ? 0 : reinterpret_cast<uint64_t>(thread_state_->context());
   pcr->current_irql = 0;
 
   pcr->stack_base_ptr = stack_base_;
@@ -524,6 +532,10 @@ X_STATUS XThread::Create() {
 
   // Always retain when starting - the thread owns itself until exited.
   RetainHandle();
+
+  const bool in_turn = turns::On();
+  const bool start_suspended = creation_params_.creation_flags & X_CREATE_SUSPENDED;
+  if (in_turn) turn_object_ = turns::NewObject(turns::Kind::kManualEvent, 0, 1);
 
   rex::thread::Thread::CreationParameters params;
   params.stack_size = 16_MiB;  // Allocate a big host stack.
@@ -544,6 +556,7 @@ X_STATUS XThread::Create() {
     // Execute user code.
     current_xthread_tls_ = this;
     running_ = true;
+    turns::Enter(turn_record_);
     Execute();
     running_ = false;
     current_xthread_tls_ = nullptr;
@@ -552,7 +565,9 @@ X_STATUS XThread::Create() {
     PROFILE_THREAD_EXIT();
 
     // Release the self-reference to the thread.
+    if (turn_object_) turns::SetEvent(turn_object_);
     ReleaseHandle();
+    turns::End();
   });
 
   if (!thread_) {
@@ -576,7 +591,14 @@ X_STATUS XThread::Create() {
 
   // TODO(tomc): do we need thread notifications (related to processor thread management)?
 
-  if ((creation_params_.creation_flags & X_CREATE_SUSPENDED) == 0) {
+  if (in_turn) {
+    // Its place in the order is taken here, by its creator; its host thread starts at once and
+    // waits for its first turn, which a thread created suspended gets only after its resume.
+    turn_record_ =
+        turns::AddThread(thread_id_, priority_, guest_thread_ ? turns::Lane::kGuest : turns::Lane::kHelper,
+                         guest_thread_ && start_suspended);
+    thread_->Resume();
+  } else if (!start_suspended) {
     // Start the thread now that we're all setup.
     thread_->Resume();
   }
@@ -632,7 +654,9 @@ X_STATUS XThread::Exit(int exit_code) {
   running_ = false;
   UndoMainFiber(this);
   HoldUntilHostThreadEnds(std::move(self), thread_.get());
+  if (turn_object_) turns::SetEvent(turn_object_);
   ReleaseHandle();
+  turns::End();  // from here on others run: nothing of the guest's may be touched any more
 
   // NOTE: this does not return!
   rex::thread::Thread::Exit(exit_code);
@@ -657,10 +681,14 @@ X_STATUS XThread::Terminate(int exit_code) {
     FreeStack();
     UndoMainFiber(this);
     HoldUntilHostThreadEnds(std::move(self), thread_.get());
+    if (turn_object_) turns::SetEvent(turn_object_);
     ReleaseHandle();
+    turns::End();
     rex::thread::Thread::Exit(exit_code);
   } else {
     thread_->Terminate(exit_code);
+    turns::EndOther(turn_record_);
+    if (turn_object_) turns::SetEvent(turn_object_);
     FreeStack();
     ReleaseHandle();
   }
@@ -782,6 +810,14 @@ void XThread::UnlockApc(bool queue_delivery) {
   if (needs_apc && queue_delivery) {
     // Match Edge/Canary behavior: callback is only a wakeup hint.
     // User APC execution happens on alertable wait return paths.
+    HintApc();
+  }
+}
+
+void XThread::HintApc() {
+  if (turn_record_ && turns::On()) {
+    turns::Alert(turn_record_);
+  } else {
     thread_->QueueUserCallback([]() {});
   }
 }
@@ -814,7 +850,7 @@ void XThread::EnqueueApc(uint32_t normal_routine, uint32_t normal_context, uint3
   }
   // Match Edge/Canary behavior: callback is only a wakeup hint.
   // APCs are delivered via alertable wait handling.
-  thread_->QueueUserCallback([]() {});
+  HintApc();
 }
 
 void XThread::DeliverAPCs() {
@@ -822,6 +858,10 @@ void XThread::DeliverAPCs() {
   auto* ctx = thread_state_->context();
   auto kthread = guest_object<X_KTHREAD>();
   auto* dispatcher = kernel_state_->function_dispatcher();
+
+  if (turns::On() && XThread::IsInThread(this)) {
+    for (void* timer : turns::TakeFired()) static_cast<XTimer*>(timer)->EnqueueCallback();
+  }
 
   auto old_irql = kernel::xboxkrnl::xeKeKfAcquireSpinLock(ctx, &kthread->apc_lock);
   auto& user_apc_queue = kthread->apc_lists[1];
@@ -882,6 +922,9 @@ void XThread::DeliverAPCs() {
     old_irql = kernel::xboxkrnl::xeKeKfAcquireSpinLock(ctx, &kthread->apc_lock);
   }
 
+  // The hints for what was just delivered must not end the next wait.
+  if (turns::On() && user_apc_queue.empty(mem) && XThread::IsInThread(this)) turns::ClearAlert();
+
   kernel::xboxkrnl::xeKeKfReleaseSpinLock(ctx, &kthread->apc_lock, old_irql);
 }
 
@@ -936,6 +979,7 @@ int32_t XThread::QueryPriority() {
 
 void XThread::SetPriority(int32_t increment) {
   priority_ = increment;
+  turns::SetPriority(turn_record_, increment);
 
   // Write priority to guest X_KTHREAD struct.
   auto kthread = guest_object<X_KTHREAD>();
@@ -1038,6 +1082,13 @@ X_STATUS XThread::Resume(uint32_t* out_suspend_count) {
   auto guest_thread = guest_object<X_KTHREAD>();
   uint32_t unused_host_suspend_count = 0;
 
+  if (turn_record_ && turns::On()) {
+    const uint32_t previous = turns::Resume(turn_record_);
+    guest_thread->suspend_count = uint8_t(previous ? previous - 1 : 0);
+    if (out_suspend_count) *out_suspend_count = previous;
+    return X_STATUS_SUCCESS;
+  }
+
 #if REX_PLATFORM_WIN32
   uint8_t previous_suspend_count =
       reinterpret_cast<std::atomic_uint8_t*>(&guest_thread->suspend_count)->fetch_sub(1);
@@ -1079,6 +1130,17 @@ X_STATUS XThread::Resume(uint32_t* out_suspend_count) {
 
 X_STATUS XThread::Suspend(uint32_t* out_suspend_count) {
   auto guest_thread = guest_object<X_KTHREAD>();
+
+  if (turn_record_ && turns::On()) {
+    // It gets no turn until its resume. The host thread goes on to wherever it waits for one, so
+    // it can't be stopped with a host lock in its hands. The count first: suspending itself
+    // returns only then.
+    const uint32_t previous = guest_thread->suspend_count;
+    guest_thread->suspend_count = uint8_t(previous + 1);
+    if (out_suspend_count) *out_suspend_count = previous;
+    turns::Suspend(turn_record_);
+    return X_STATUS_SUCCESS;
+  }
   uint8_t previous_suspend_count =
       reinterpret_cast<std::atomic_uint8_t*>(&guest_thread->suspend_count)->fetch_add(1);
   if (out_suspend_count) {
@@ -1095,6 +1157,11 @@ X_STATUS XThread::Suspend(uint32_t* out_suspend_count) {
 
 #if REX_PLATFORM_LINUX || REX_PLATFORM_MAC
 uint32_t XThread::SelfSuspend() {
+  if (turn_record_ && turns::On()) {
+    uint32_t previous = 0;
+    Suspend(&previous);
+    return previous;
+  }
   auto guest_thread = guest_object<X_KTHREAD>();
   std::unique_lock<std::mutex> lock(suspend_mutex_);
   uint32_t previous = guest_thread->suspend_count;
@@ -1106,6 +1173,19 @@ uint32_t XThread::SelfSuspend() {
 
 X_STATUS XThread::Delay(uint32_t processor_mode, uint32_t alertable, uint64_t interval) {
   int64_t timeout_ticks = interval;
+  if (turns::On()) {
+    CheckTitleTermination();
+    turns::Waited waited;
+    const uint64_t timeout = turns::FromGuestTimeout(&timeout_ticks);
+    if (timeout) {
+      waited = turns::Wait(nullptr, 0, false, alertable != 0, timeout);
+    } else {
+      waited = turns::Wait(nullptr, 0, false, alertable != 0, 0);  // only for an alert
+      if (waited.end != turns::WaitEnd::kAlerted) turns::Pass(turns::Reason::kYield);
+    }
+    CheckTitleTermination();
+    return waited.end == turns::WaitEnd::kAlerted ? X_STATUS_USER_APC : X_STATUS_SUCCESS;
+  }
   uint32_t timeout_ms;
   if (timeout_ticks > 0) {
     // Absolute time, based on January 1, 1601.

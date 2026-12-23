@@ -28,6 +28,10 @@ class Runtime;
 namespace stream {
 class ByteStream;
 }  // namespace stream
+namespace thread::turns {
+struct Object;
+struct Thread;
+}  // namespace thread::turns
 }  // namespace rex
 
 namespace rex::system {
@@ -229,6 +233,11 @@ class XObject {
   static uint32_t TimeoutTicksToMs(int64_t timeout_ticks);
 
   KernelState* kernel_state_;
+
+  // Guest threads in turn (rex/thread/guest_turns.h): what the guest signals and waits for then,
+  // instead of the host's object, whose order of waking is the host's.
+  rex::thread::turns::Object* turn_object_ = nullptr;
+  void TurnSignal();  // the signal of SignalAndWait
 
   // Host objects are persisted through resets/etc.
   bool host_object_ = false;

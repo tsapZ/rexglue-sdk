@@ -17,26 +17,41 @@
 #include <rex/system/kernel_state.h>
 #include <rex/system/xevent.h>
 #include <rex/system/xfile.h>
+#include <rex/thread/guest_turns.h>
 #include <rex/thread/mutex.h>
 
 #include <span>
 
 namespace rex::system {
 
+namespace turns = rex::thread::turns;
+
 XFile::XFile(KernelState* kernel_state, rex::filesystem::File* file, bool synchronous)
     : XObject(kernel_state, kObjectType), file_(file), is_synchronous_(synchronous) {
-  async_event_ = rex::thread::Event::CreateAutoResetEvent(false);
-  assert_not_null(async_event_);
+  MakeAsyncEvent();
 }
 
 XFile::XFile() : XObject(kObjectType) {
+  MakeAsyncEvent();
+}
+
+void XFile::MakeAsyncEvent() {
   async_event_ = rex::thread::Event::CreateAutoResetEvent(false);
   assert_not_null(async_event_);
+  if (turns::On()) turn_object_ = turns::NewObject(turns::Kind::kAutoEvent, 0, 1);
+}
+
+void XFile::SignalDone() {
+  if (turn_object_ && turns::On()) {
+    turns::SetEvent(turn_object_);
+  } else {
+    async_event_->Set();
+  }
 }
 
 XFile::~XFile() {
   // TODO(benvanik): signal that the file is closing?
-  async_event_->Set();
+  SignalDone();
   file_->Destroy();
 }
 
@@ -192,7 +207,7 @@ X_STATUS XFile::ReadInternal(uint32_t buffer_guest_address, uint32_t buffer_leng
 
     NotifyIOCompletionPorts(notify);
 
-    async_event_->Set();
+    SignalDone();
   }
 
   return result;
@@ -249,7 +264,7 @@ X_STATUS XFile::ReadScatter(uint32_t segments_guest_address, uint32_t length, ui
 
   NotifyIOCompletionPorts(notify);
 
-  async_event_->Set();
+  SignalDone();
 
   return result;
 }
@@ -281,7 +296,7 @@ X_STATUS XFile::Write(uint32_t buffer_guest_address, uint32_t buffer_length, uin
     *out_bytes_written = uint32_t(bytes_written);
   }
 
-  async_event_->Set();
+  SignalDone();
   return result;
 }
 

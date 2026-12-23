@@ -26,8 +26,46 @@
 #include <rex/system/xsemaphore.h>
 #include <rex/system/xsymboliclink.h>
 #include <rex/system/xthread.h>
+#include <rex/thread/guest_turns.h>
 
 namespace rex::system {
+
+namespace turns = rex::thread::turns;
+
+namespace {
+
+X_STATUS TurnStatus(const turns::Waited& waited, bool with_index) {
+  const uint32_t index = with_index ? waited.index : 0;
+  switch (waited.end) {
+    case turns::WaitEnd::kSignalled:
+      return X_STATUS(X_STATUS_SUCCESS + index);
+    case turns::WaitEnd::kAlerted:
+      return X_STATUS_USER_APC;
+    case turns::WaitEnd::kTimeout:
+      return X_STATUS_TIMEOUT;
+    default:
+      return X_STATUS(X_STATUS_ABANDONED_WAIT_0 + index);
+  }
+}
+
+}  // namespace
+
+void XObject::TurnSignal() {
+  switch (type_) {
+    case Type::Event:
+      static_cast<XEvent*>(this)->Set(0, false);
+      break;
+    case Type::Semaphore:
+      static_cast<XSemaphore*>(this)->ReleaseSemaphore(1, nullptr);
+      break;
+    case Type::Mutant:
+      static_cast<XMutant*>(this)->ReleaseMutant(0, false, false);
+      break;
+    default:
+      assert_always("Can't signal this object");
+      break;
+  }
+}
 
 XObject::XObject(Type type) : kernel_state_(nullptr), pointer_ref_count_(1), type_(type) {
   handles_.reserve(10);
@@ -48,6 +86,8 @@ XObject::XObject(KernelState* kernel_state, Type type)
 }
 
 XObject::~XObject() {
+  turns::Delete(turn_object_);
+
   // TODO: these are being asserted true... find out why
   // assert_true(handles_.empty());
   // assert_zero(pointer_ref_count_);
@@ -202,6 +242,15 @@ uint32_t XObject::TimeoutTicksToMs(int64_t timeout_ticks) {
 
 X_STATUS XObject::Wait(uint32_t wait_reason, uint32_t processor_mode, uint32_t alertable,
                        uint64_t* opt_timeout) {
+  if (turn_object_ && turns::On()) {
+    XThread::CheckTitleTermination();
+    const auto waited = turns::Wait(&turn_object_, 1, false, alertable != 0,
+                                    turns::FromGuestTimeout(reinterpret_cast<int64_t*>(opt_timeout)));
+    XThread::CheckTitleTermination();
+    if (waited.end == turns::WaitEnd::kSignalled) WaitCallback();
+    return TurnStatus(waited, false);
+  }
+
   auto wait_handle = GetWaitHandle();
   if (!wait_handle) {
     // Object doesn't support waiting.
@@ -235,6 +284,12 @@ X_STATUS XObject::Wait(uint32_t wait_reason, uint32_t processor_mode, uint32_t a
 X_STATUS XObject::SignalAndWait(XObject* signal_object, XObject* wait_object, uint32_t wait_reason,
                                 uint32_t processor_mode, uint32_t alertable,
                                 uint64_t* opt_timeout) {
+  if (turns::On()) {
+    // One step: a signal hands no turn over, so nobody comes between it and the wait.
+    signal_object->TurnSignal();
+    return wait_object->Wait(wait_reason, processor_mode, alertable, opt_timeout);
+  }
+
   auto timeout_ms = opt_timeout ? std::chrono::milliseconds(chrono::Clock::ScaleGuestDurationMillis(
                                       TimeoutTicksToMs(*opt_timeout)))
                                 : std::chrono::milliseconds::max();
@@ -262,6 +317,28 @@ X_STATUS XObject::SignalAndWait(XObject* signal_object, XObject* wait_object, ui
 X_STATUS XObject::WaitMultiple(uint32_t count, XObject** objects, uint32_t wait_type,
                                uint32_t wait_reason, uint32_t processor_mode, uint32_t alertable,
                                uint64_t* opt_timeout) {
+  if (turns::On()) {
+    std::vector<turns::Object*> turn_objects;
+    for (uint32_t i = 0; i < count; ++i) {
+      if (objects[i]->turn_object_) turn_objects.push_back(objects[i]->turn_object_);
+    }
+    if (turn_objects.size() == count) {
+      XThread::CheckTitleTermination();
+      const auto waited =
+          turns::Wait(turn_objects.data(), count, !wait_type, alertable != 0,
+                      turns::FromGuestTimeout(reinterpret_cast<int64_t*>(opt_timeout)));
+      XThread::CheckTitleTermination();
+      if (waited.end == turns::WaitEnd::kSignalled) {
+        for (uint32_t i = 0; i < count; ++i) {
+          if (!wait_type || i == waited.index) objects[i]->WaitCallback();
+        }
+      }
+      return TurnStatus(waited, wait_type != 0);
+    }
+    assert_always("A wait for something that can't be waited for");
+    return X_STATUS_UNSUCCESSFUL;
+  }
+
   std::vector<rex::thread::WaitHandle*> wait_handles(count);
   for (size_t i = 0; i < count; ++i) {
     wait_handles[i] = objects[i]->GetWaitHandle();
