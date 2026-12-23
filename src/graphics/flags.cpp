@@ -45,6 +45,13 @@ REXCVAR_DEFINE_BOOL(draw_resolution_scaled_pixel_position_centered, false, "GPU/
 // scale 2 each slice's first host column held the previous slice's last value, and dark teal
 // colours, graded through that column, came out red in the creation screen (Core of Light
 // #205). The microcode hashes as the shader dumps name them (hex), separated by commas or spaces.
+// Read by both shader translators. The derivatives of the coordinates a texture is read with, scaled by 2^bias, are what an
+// ordinary read with a mip bias does by itself. Handed over they cost an Iris Xe a quarter of the frame rate (Spyro's
+// Adventure's hub, 27.8 -> 35.9 FPS, 2026-12-23): cards do reads with derivatives at a part of their speed.
+REXCVAR_DEFINE_BOOL(texture_implicit_gradients, true, "GPU/Shader",
+                    "Read 2D textures with the graphics card's own derivatives and a mip bias instead of handing over "
+                    "derivatives scaled by that bias: the same mip level, and faster on many cards")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_STRING(draw_resolution_scaled_pixel_position_corner_shaders, "", "GPU/Shader",
                       "Pixel shaders (microcode hashes in hex) that read the pixel position as each "
                       "host pixel's corner even with draw_resolution_scaled_pixel_position_centered")

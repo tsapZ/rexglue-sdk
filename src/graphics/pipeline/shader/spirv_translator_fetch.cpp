@@ -19,8 +19,11 @@
 #include <fmt/format.h>
 
 #include <rex/assert.h>
+#include <rex/cvar.h>
 #include <rex/graphics/pipeline/shader/spirv_translator.h>
 #include <rex/math.h>
+
+REXCVAR_DECLARE(bool, texture_implicit_gradients);
 
 namespace rex::graphics {
 
@@ -1454,7 +1457,12 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
         // k2D.
         // 3D vectors for k3DOrStacked, kCube.
         spv::Id gradients_h = spv::NoResult, gradients_v = spv::NoResult;
-        if (use_computed_lod) {
+        // As in dxbc_translator_fetch.cpp: not for a cube map's or a stack's coordinates, and not for derivatives the
+        // guest's shader made.
+        const bool implicit_gradients = use_computed_lod && !instr.attributes.use_register_gradients &&
+                                        is_pixel_shader() && instr.dimension == xenos::FetchOpDimension::k2D &&
+                                        REXCVAR_GET(texture_implicit_gradients);
+        if (use_computed_lod && !implicit_gradients) {
           // TODO(Triang3l): Gradient exponent adjustment is currently not done
           // in getCompTexLOD, so not doing it here too for now. Apply the
           // gradient exponent biases from the word 4 of the fetch constant in
@@ -1614,10 +1622,13 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
         }
 
         // Sample the texture.
-        spv::ImageOperandsMask image_operands_mask =
-            use_computed_lod ? spv::ImageOperandsGradMask : spv::ImageOperandsLodMask;
+        spv::ImageOperandsMask image_operands_mask = implicit_gradients ? spv::ImageOperandsBiasMask
+                                                     : use_computed_lod ? spv::ImageOperandsGradMask
+                                                                        : spv::ImageOperandsLodMask;
         spv::Id sample_result_unsigned, sample_result_signed;
-        if (!use_computed_lod) {
+        if (implicit_gradients) {
+          texture_parameters.bias = lod;
+        } else if (!use_computed_lod) {
           texture_parameters.lod = lod;
         }
         if (instr.dimension == xenos::FetchOpDimension::k3DOrStacked) {
@@ -1837,7 +1848,7 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
           sample_result_signed =
               if_data_is_3d.createMergePhi(sample_result_signed_3d, sample_result_signed_stacked);
         } else {
-          if (use_computed_lod) {
+          if (use_computed_lod && !implicit_gradients) {
             texture_parameters.gradX = gradients_h;
             texture_parameters.gradY = gradients_v;
           }

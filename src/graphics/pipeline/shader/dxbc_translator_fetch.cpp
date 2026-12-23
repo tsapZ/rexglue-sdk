@@ -28,6 +28,7 @@
 
 REXCVAR_DEFINE_BOOL(draw_resolution_scaled_texture_offsets, true, "GPU/Shader",
                     "Scale texture offsets with draw resolution");
+REXCVAR_DECLARE(bool, texture_implicit_gradients);  // flags.cpp, for both translators
 REXCVAR_DEFINE_STRING(draw_resolution_guest_grid_shaders, "", "GPU/Shader",
                       "Pixel shaders (microcode hashes in hex, separated by commas) whose "
                       "point-sampled reads of resolution-scaled textures all snap to the guest "
@@ -1501,6 +1502,12 @@ void DxbcShaderTranslator::ProcessTextureFetchInstruction(
       // Will be allocated for computed LOD only, and if not using basemap mip
       // filter.
       uint32_t grad_v_temp = UINT32_MAX;
+      // The derivatives of the very coordinates the texture is read with, scaled by 2^bias, are what sample_b does by
+      // itself. Not for a cube map's or a stack's coordinates, and not for derivatives the guest's shader made.
+      const bool implicit_gradients = use_computed_lod && !instr.attributes.use_register_gradients &&
+                                      is_pixel_shader() && instr.dimension == xenos::FetchOpDimension::k2D &&
+                                      instr.attributes.mip_filter != xenos::TextureFilter::kBaseMap &&
+                                      REXCVAR_GET(texture_implicit_gradients);
       if (instr.attributes.mip_filter != xenos::TextureFilter::kBaseMap) {
         grad_h_lod_temp = PushSystemTemp();
         lod_src = dxbc::Src::R(grad_h_lod_temp, dxbc::Src::kWWWW);
@@ -1529,7 +1536,7 @@ void DxbcShaderTranslator::ProcessTextureFetchInstruction(
             a_.OpMul(lod_dest, lod_src, dxbc::Src::LF(1.0f / 32.0f));
           }
         }
-        if (use_computed_lod) {
+        if (use_computed_lod && !implicit_gradients) {
           grad_v_temp = PushSystemTemp();
           switch (instr.dimension) {
             case xenos::FetchOpDimension::k1D:
@@ -1940,6 +1947,9 @@ void DxbcShaderTranslator::ProcessTextureFetchInstruction(
                            dxbc::Src::R(coord_and_sampler_temp), 3, srv_unsigned, sampler,
                            dxbc::Src::R(grad_h_lod_temp), dxbc::Src::R(grad_v_temp),
                            srv_grad_component_count);
+            } else if (implicit_gradients) {
+              a_.OpSampleB(dxbc::Dest::R(layer_value_temp, used_result_nonzero_components),
+                           dxbc::Src::R(coord_and_sampler_temp), 3, srv_unsigned, sampler, lod_src);
             } else {
               a_.OpSampleL(dxbc::Dest::R(layer_value_temp, used_result_nonzero_components),
                            dxbc::Src::R(coord_and_sampler_temp), 3, srv_unsigned, sampler, lod_src);
@@ -1970,6 +1980,9 @@ void DxbcShaderTranslator::ProcessTextureFetchInstruction(
                            dxbc::Src::R(coord_and_sampler_temp), 3, srv_signed, sampler,
                            dxbc::Src::R(grad_h_lod_temp), dxbc::Src::R(grad_v_temp),
                            srv_grad_component_count);
+            } else if (implicit_gradients) {
+              a_.OpSampleB(dxbc::Dest::R(signed_temp, used_result_nonzero_components),
+                           dxbc::Src::R(coord_and_sampler_temp), 3, srv_signed, sampler, lod_src);
             } else {
               a_.OpSampleL(dxbc::Dest::R(signed_temp, used_result_nonzero_components),
                            dxbc::Src::R(coord_and_sampler_temp), 3, srv_signed, sampler, lod_src);
