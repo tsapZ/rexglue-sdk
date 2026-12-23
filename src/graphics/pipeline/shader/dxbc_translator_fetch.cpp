@@ -28,10 +28,7 @@
 
 REXCVAR_DEFINE_BOOL(draw_resolution_scaled_texture_offsets, true, "GPU/Shader",
                     "Scale texture offsets with draw resolution");
-REXCVAR_DEFINE_BOOL(texture_implicit_gradients, true, "GPU/Shader",
-                    "Read 2D textures with the graphics card's own derivatives and a mip bias instead of handing over "
-                    "derivatives scaled by that bias: the same mip level, and faster on many cards")
-    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DECLARE(bool, texture_implicit_gradients);  // flags.cpp, for both translators
 REXCVAR_DEFINE_STRING(draw_resolution_guest_grid_shaders, "", "GPU/Shader",
                       "Pixel shaders (microcode hashes in hex, separated by commas) whose "
                       "point-sampled reads of resolution-scaled textures all snap to the guest "
