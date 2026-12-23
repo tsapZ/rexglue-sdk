@@ -29,6 +29,7 @@
 #include <rex/kernel/xboxkrnl/video.h>
 #include <rex/logging.h>
 #include <rex/system/frame_gate.h>
+#include <rex/system/guest_turns_link.h>
 #include <rex/system/guest_turns_log.h>
 #include <rex/thread/guest_turns.h>
 #include <rex/hook.h>
@@ -84,7 +85,14 @@ constexpr uint32_t kDisplayGammaType = 2;
 // Display gamma power (used with gamma type 3)
 constexpr double kDisplayGammaPower = 2.22222233;
 
+// What the game sees of the screen follows the window's size (resolution), which is each player's own:
+// two copies that calculate the same (guest_turns_link) both see the console's usual 1280x720 at 60 Hz.
+bool SameScreenForBoth() {
+  return rex::system::GuestTurnsLink::Wanted();
+}
+
 uint32_t GetConfiguredVideoModeWidth() {
+  if (SameScreenForBoth()) return 1280;
   int32_t configured_width = REXCVAR_GET(video_mode_width);
   if (!rex::cvar::HasNonDefaultValue("video_mode_width")) {
     if (rex::cvar::HasNonDefaultValue("window_width") && REXCVAR_GET(window_width) > 0) {
@@ -102,6 +110,7 @@ uint32_t GetConfiguredVideoModeWidth() {
 }
 
 uint32_t GetConfiguredVideoModeHeight() {
+  if (SameScreenForBoth()) return 720;
   int32_t configured_height = REXCVAR_GET(video_mode_height);
   if (!rex::cvar::HasNonDefaultValue("video_mode_height")) {
     if (rex::cvar::HasNonDefaultValue("window_height") && REXCVAR_GET(window_height) > 0) {
@@ -119,6 +128,7 @@ uint32_t GetConfiguredVideoModeHeight() {
 }
 
 float GetConfiguredVideoModeRefreshRate() {
+  if (SameScreenForBoth()) return 60.0f;
   double refresh_rate_hz = std::clamp(REXCVAR_GET(video_mode_refresh_rate), 24.0, 240.0);
   return float(refresh_rate_hz);
 }

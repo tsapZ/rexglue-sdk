@@ -6,9 +6,12 @@
 
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <optional>
 #include <string>
+
+#include <rex/system/guest_turns_session.h>
 
 namespace rex::system {
 
@@ -28,9 +31,20 @@ class GuestTurnsLink {
 
   // Sends one line (without a line break). Lines arrive in order.
   void Send(const std::string& line);
-  // The next line of the other copy, waiting for it. None: the other copy is gone.
-  std::optional<std::string> Receive();
+  // The next line of the other copy, waiting for it. None: the other copy is gone, or nothing came
+  // until then (the link counts as gone from there on).
+  using Clock = std::chrono::steady_clock;
+  std::optional<std::string> Receive(std::optional<Clock::time_point> until = std::nullopt);
   bool gone() const { return gone_; }
+  // Ends the link; what was sent still arrives.
+  void Close();
+
+  // AgreeOnGuestTurnsSession on this link.
+  GuestTurnsRefusal Agree(const GuestTurnsSession& session);
+  // The settings agreed on, as they are now, as a line; empty when nothing was agreed.
+  std::string State() const;
+  // The other copy's State(). Another one than ours: tells the handler and closes the link.
+  void CheckState(std::string_view theirs);
 
   // How long the last Receive calls waited altogether, in milliseconds; starts anew at each call.
   double TakeWaited();
@@ -44,6 +58,7 @@ class GuestTurnsLink {
   bool gone_ = false;
   std::string in_;
   double waited_ = 0;
+  std::vector<GuestTurnsSetting> agreed_;
 };
 
 }  // namespace rex::system

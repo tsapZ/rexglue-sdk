@@ -278,6 +278,10 @@ class Input {
       link->Send(fmt::format("E {} {}", g_frame + link->delay(), text));
       events_[link->player()].emplace_back(g_frame + link->delay(), std::move(text));
     }
+    // The settings once more, as the game's start has left them (guest_turns_session.h).
+    if (!g_frame) {
+      if (const std::string state = link->State(); !state.empty()) link->Send("S " + state);
+    }
     link->Send(fmt::format("D {} {} {:X}", g_frame + link->delay(), g_frame, work));
     own_work_.emplace_back(g_frame, work);
     // Also when the game asks for no input (a load): neither copy gets further ahead than the delay.
@@ -394,6 +398,10 @@ class Input {
       other_work_.emplace_back(frame, work);
       Compare();
       return true;
+    }
+    if (line->starts_with("S ")) {
+      link.CheckState(std::string_view(*line).substr(2));
+      return !link.gone();
     }
     if (line->starts_with("E ")) {
       const size_t text = line->find(' ', 2);
