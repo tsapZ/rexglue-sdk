@@ -306,6 +306,7 @@ uint64_t TurnOrder::NextDue() const {
 
 void TurnOrder::AdvanceTo(uint64_t when) {
   if (when < now_) return;
+  if (when > now_) drained_ = false;  // the GPU may wait for something the time brings
   for (;;) {
     const uint64_t due = NextDue();
     if (due == kNever || due > when) break;

@@ -1,0 +1,1037 @@
+/**
+ * Guest threads in turn on real threads (guest_turns.h). The decisions are turn_order.cpp's.
+ *
+ * One mutex guards everything and is a leaf: nothing in here takes another lock while holding it.
+ * Whoever gives up the turn picks the next thread itself and wakes it; the keeper thread only does
+ * what takes real time (waiting for the clock) and looks for a turn that is stuck.
+ */
+
+#include <rex/thread/guest_turns.h>
+
+#include <algorithm>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <set>
+#include <thread>
+
+#include <rex/cvar.h>
+#include <rex/logging.h>
+#include <rex/thread.h>
+#include <rex/thread/spin_pause.h>
+
+#if defined(_WIN32)
+#include <windows.h>
+#endif
+
+REXCVAR_DEFINE_BOOL(guest_threads_in_turn, false, "Kernel",
+                    "Experimental: run the game's threads one at a time in a fixed order and count "
+                    "guest time by frames, so the same input gives the same game")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_DOUBLE(guest_turns_fps, 0.0, "Kernel",
+                      "guest_threads_in_turn: guest frames in a second of guest time (0 = "
+                      "frame_rate_limit, or 30). With a higher frame_rate_limit the game runs that "
+                      "much faster than real time")
+    .range(0.0, 1000.0);
+REXCVAR_DEFINE_BOOL(guest_turns_pin_gpu, true, "Kernel",
+                    "guest_threads_in_turn: the GPU's command thread works only while no guest "
+                    "thread does, so its results come at fixed places. Off = faster, not exact")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_INT32(guest_turns_stuck_ms, 250, "Kernel",
+                     "guest_threads_in_turn: a thread that loops in one place this long without "
+                     "giving up its turn loses it, so the game goes on but is no longer exact (0 = "
+                     "never)")
+    .range(0, 60000);
+
+namespace rex::thread::turns {
+namespace {
+
+using Real = std::chrono::steady_clock;
+using Lock = std::unique_lock<std::mutex>;
+
+// 2012-01-01 12:00 UTC as a FILETIME: the same in every run. A session of two copies would agree on
+// one instead.
+constexpr uint64_t kSystemTimeBase = 129698928000000000ull;
+// Not 0, which code takes for "never set".
+constexpr uint64_t kStartTicks = 10 * kTicksPerSecond;
+// Real time the clock may lag behind before the rest is forgotten: a slow frame is made up for, a
+// long load isn't.
+constexpr auto kMaxLag = std::chrono::milliseconds(40);
+
+// Clock reads in one turn before a loop on the clock is assumed.
+constexpr uint32_t kReadsPerTurn = 1024;
+constexpr uint32_t kHintsPerTurn = 64;
+constexpr auto kGpuLate = std::chrono::seconds(5);
+constexpr auto kHelperLate = std::chrono::seconds(3);
+
+std::atomic<bool> g_on{false};
+
+struct Record : Thread {
+  std::atomic<uint32_t> go{0};
+  std::atomic<bool> turn{false};    // has it; written by whoever hands it over
+  std::atomic<bool> astray{false};  // lost it while running
+  // The rest is the thread's own.
+  uint64_t charge = 0;  // guest time used in this turn and not yet on the clock
+  uint32_t reads = 0;
+  uint32_t looks = 0;
+  uint32_t spin_site = 0;
+  uint32_t spin_count = 0;
+  bool arriving = false;  // a helper that isn't at its first wait yet
+#if defined(_WIN32)
+  HANDLE handle = nullptr;
+#endif
+};
+
+Record& Of(Thread& t) {
+  return static_cast<Record&>(t);
+}
+
+struct Baton {
+  std::mutex mutex;
+  std::condition_variable keeper;  // something for the keeper to do
+  std::condition_variable gpu;     // for the GPU's command thread
+  TurnOrder order;
+  std::vector<Record*> records;  // all there ever were: a waker may still hold one after its end
+  bool free = false;             // LetGo
+  bool started = false;          // a guest thread has had its turn: the clock may move
+  int arriving = 0;
+  Real::time_point arrive_until{};
+  uint32_t outsiders = 0;
+
+  std::atomic<uint64_t> now{kStartTicks};
+  void (*listener)(void*, uint64_t) = nullptr;
+  void* listener_context = nullptr;
+  Real::time_point anchor_real{};
+  uint64_t anchor_ticks = kStartTicks;
+  double speed = 1.0;
+  uint64_t frame_due = 0;
+
+  bool pin_gpu = false;
+  Record* gpu_thread = nullptr;
+  uint64_t gpu_submitted = 0;
+  uint64_t gpu_done = 0;
+  uint64_t gpu_round = 0;
+  bool gpu_stalled = false;
+  bool gpu_open = false;  // it may work
+  bool gpu_late = false;  // it took too long: others go on without it
+  bool draining = false;
+  bool drain_wanted = false;
+  Real::time_point drain_start{};
+
+  uint64_t serial = 0;  // of the turns given
+  Stats stats;
+  bool trace = false;
+  std::vector<Handover> handovers;
+
+  // The keeper's look at a turn that doesn't end.
+  uint64_t watched_serial = 0;
+  Real::time_point watched_since{};
+  uintptr_t pc_low = 0, pc_high = 0;
+  std::set<uintptr_t> told;
+
+  void Wake(Record& r) {
+    r.go.store(1, std::memory_order_release);
+    r.go.notify_one();
+  }
+
+  void Grant(Thread& t) {
+    Record& r = Of(t);
+    if (trace) handovers.push_back({t.id, order.last_reason(), order.now()});
+    order.Grant(t);
+    ++serial;
+    // Not from its creation on: the title's first thread is created suspended, and how long the
+    // host then takes to resume it must not count.
+    if (!started && t.lane == Lane::kGuest) {
+      started = true;
+      anchor_real = Real::now();
+      anchor_ticks = order.now();
+    }
+    r.reads = 0;
+    r.looks = 0;
+    r.turn.store(true, std::memory_order_relaxed);
+    Wake(r);
+  }
+
+  void Advance(uint64_t when) {
+    const uint64_t before = order.now();
+    order.AdvanceTo(when);
+    now.store(order.now(), std::memory_order_relaxed);
+    if (listener && before / kTicksPerMs != order.now() / kTicksPerMs) {
+      listener(listener_context, order.now());
+    }
+  }
+
+  // Real time until the clock may show `when`; zero or less: now.
+  Real::duration RealUntil(uint64_t when) {
+    const auto real = [this](uint64_t ticks) {
+      const double seconds =
+          double(int64_t(ticks - anchor_ticks)) / (double(kTicksPerSecond) * speed);
+      return anchor_real + std::chrono::duration_cast<Real::duration>(
+                               std::chrono::duration<double>(seconds));
+    };
+    const auto lag = Real::now() - real(order.now());
+    if (lag > kMaxLag) anchor_real += lag - kMaxLag;
+    return real(when) - Real::now();
+  }
+
+  bool GpuBusy() const {
+    return pin_gpu && gpu_thread && !gpu_late && gpu_thread->state == State::kOutside &&
+           (gpu_submitted != gpu_done || gpu_stalled);
+  }
+
+  void StartDrain() {
+    draining = true;
+    drain_wanted = false;
+    drain_start = Real::now();
+    gpu_open = true;
+    gpu_stalled = false;
+    ++gpu_round;
+    ++stats.drains;
+    gpu.notify_all();
+    keeper.notify_all();  // it watches the time
+  }
+
+  // The GPU works and no guest thread has the turn. True: it is through.
+  bool StepDrain() {
+    Record& g = *gpu_thread;
+    if (g.state == State::kReady && !g.passed && !g.suspends) {
+      Grant(g);  // its interrupt
+      return false;
+    }
+    // Its interrupt code waits for something: only the others can help.
+    const bool blocked = g.state != State::kOutside;
+    if (!blocked && gpu_submitted != gpu_done && !gpu_stalled && !gpu_late) return false;
+    draining = false;
+    if (!gpu_late) gpu_open = false;
+    order.NoteDrained();
+    return true;
+  }
+
+  // After every change: gives the turn to the next thread if nobody has it.
+  void Settle() {
+    for (;;) {
+      for (Thread* t : order.TakeWoken()) Wake(Of(*t));
+      if (order.running() || free || arriving > 0) return;
+      if (draining && !StepDrain()) return;
+      if (drain_wanted) {
+        if (GpuBusy()) return StartDrain();
+        drain_wanted = false;
+      }
+      const Choice next = order.Next(GpuBusy());
+      switch (next.what) {
+        case Choice::What::kThread:
+          return Grant(*next.thread);
+        case Choice::What::kDrain:
+          return StartDrain();
+        case Choice::What::kTime:
+        case Choice::What::kPollTime:
+          if (!started) return;  // no time passes before the title's first thread
+          if (RealUntil(next.until) > Real::duration::zero()) {
+            keeper.notify_all();
+            return;
+          }
+          Advance(next.until);
+          if (next.what == Choice::What::kPollTime) order.NotePollTime();
+          break;
+        case Choice::What::kIdle:
+          return;
+      }
+    }
+  }
+
+  // Waits for the turn, or for the end of a host thread's wait. Unlocks.
+  void Sleep(Record& me, Lock& lock) {
+    lock.unlock();
+    // Most hand-overs come back within microseconds: look for a moment before sleeping.
+    for (int i = 0; i < 200 && !me.go.load(std::memory_order_acquire); ++i) CpuRelaxHint();
+    while (!me.go.load(std::memory_order_acquire)) me.go.wait(0, std::memory_order_acquire);
+    me.go.store(0, std::memory_order_relaxed);
+  }
+
+  // The turn was lent while the thread went on: back into line. Every call from outside starts
+  // with this.
+  void Regain(Record& me, Lock& lock) {
+    if (me.state != State::kAstray || free) return;
+    me.astray.store(false, std::memory_order_relaxed);
+    order.MakeReady(me);
+    Settle();
+    Sleep(me, lock);
+    lock.lock();
+  }
+
+  void Flush(Record& me) {
+    if (order.running() != &me || !me.charge) return;
+    const uint64_t charge = me.charge;
+    me.charge = 0;
+    Advance(order.now() + charge);
+  }
+
+  // Unlocks; returns with the turn.
+  void Pass(Record& me, Lock& lock, Reason reason) {
+    Flush(me);
+    me.turn.store(false, std::memory_order_relaxed);
+    order.Pass(me, reason);
+    Settle();
+    Sleep(me, lock);
+  }
+  void Offer(Record& me, Lock& lock, Reason reason) {
+    Flush(me);
+    me.turn.store(false, std::memory_order_relaxed);
+    order.Offer(me, reason);
+    Settle();
+    Sleep(me, lock);
+  }
+  void Acquire(Record& me, Lock& lock) {
+    me.wants_turn = true;
+    order.MakeReady(me);
+    Settle();
+    Sleep(me, lock);
+  }
+
+  void NoteOutside(const Record& me) {
+    if (order.running() != &me && started) ++stats.outside;
+  }
+
+  uintptr_t WhereIs(const Record& r) const {
+#if defined(_WIN32) && defined(_M_X64)
+    if (!r.handle || SuspendThread(r.handle) == DWORD(-1)) return 0;
+    // Nothing that may take a lock until it goes on: it could hold that lock.
+    CONTEXT context;
+    context.ContextFlags = CONTEXT_CONTROL;
+    const BOOL ok = GetThreadContext(r.handle, &context);
+    ResumeThread(r.handle);
+    return ok ? uintptr_t(context.Rip) : 0;
+#else
+    (void)r;
+    return 0;
+#endif
+  }
+
+  // On the keeper, while somebody has the turn. A loop in one place: its turn is taken after
+  // stuck_ms. Anything else gets 20 times as long: a load that computes isn't stuck.
+  void Watch(Lock& lock) {
+    const int32_t stuck_ms = REXCVAR_GET(guest_turns_stuck_ms);
+    Record* r = static_cast<Record*>(order.running());
+    const auto time = Real::now();
+    if (watched_serial != serial) {
+      watched_serial = serial;
+      watched_since = time;
+      pc_low = ~uintptr_t(0);
+      pc_high = 0;
+      return;
+    }
+    if (stuck_ms <= 0 || !r) return;
+    if (const uintptr_t pc = WhereIs(*r)) {
+      pc_low = std::min(pc_low, pc);
+      pc_high = std::max(pc_high, pc);
+    }
+    const auto lasted = time - watched_since;
+    const bool one_place = pc_high && pc_high - pc_low <= 2048;
+    if (lasted < std::chrono::milliseconds(stuck_ms) * (one_place ? 1 : 20)) return;
+    ++stats.lent;
+    r->turn.store(false, std::memory_order_relaxed);
+    r->astray.store(true, std::memory_order_relaxed);
+    order.Lend(*r);
+    const uint32_t id = r->id;
+    const uintptr_t pc = pc_high ? pc_low : 0;
+    const bool tell = told.insert(pc >> 11).second;
+    Settle();
+    if (!tell) return;
+    // Without the lock: the module's name takes the loader's lock.
+    lock.unlock();
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(lasted).count();
+    REXLOG_WARN("guest_threads_in_turn: thread {:X} kept its turn for {} ms {} {}; the others go on, "
+                "this run is no longer exact (told once for each place)",
+                id, ms, one_place ? "in one place," : "near", Place(pc));
+    lock.lock();
+  }
+
+  static std::string Place(uintptr_t pc) {
+#if defined(_WIN32)
+    HMODULE module = nullptr;
+    if (pc && GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                     GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                 reinterpret_cast<LPCSTR>(pc), &module)) {
+      char path[MAX_PATH] = {};
+      GetModuleFileNameA(module, path, MAX_PATH - 1);
+      const std::string_view full(path);
+      const std::string_view name = full.substr(full.find_last_of('\\') + 1);
+      return fmt::format("{}+0x{:X}", name, pc - reinterpret_cast<uintptr_t>(module));
+    }
+#endif
+    return "an unknown place";
+  }
+
+  void Keep() {
+    rex::thread::set_current_thread_name("Guest Turns");
+    Lock lock(mutex);
+    while (!free) {
+      if (order.running()) {
+        const int32_t stuck_ms = REXCVAR_GET(guest_turns_stuck_ms);
+        const int look_ms = std::clamp(stuck_ms / 5, 10, 50);
+        keeper.wait_for(lock, std::chrono::milliseconds(look_ms));
+        if (order.running() && !free) Watch(lock);
+        continue;
+      }
+      if (arriving > 0 && Real::now() >= arrive_until) {
+        arriving = 0;
+        lock.unlock();
+        REXLOG_WARN("guest_threads_in_turn: a helper thread didn't start in time");
+        lock.lock();
+      }
+      if (draining && !gpu_late && Real::now() - drain_start >= kGpuLate) {
+        gpu_late = true;
+        lock.unlock();
+        REXLOG_WARN("guest_threads_in_turn: the GPU has worked for {} s; the game goes on meanwhile, "
+                    "this run is no longer exact",
+                    kGpuLate.count());
+        lock.lock();
+      }
+      Settle();
+      if (order.running() || free) continue;
+      if (!started || arriving > 0 || draining) {
+        keeper.wait_for(lock, std::chrono::milliseconds(50));
+        continue;
+      }
+      const Choice next = order.Next(GpuBusy());
+      if (next.what != Choice::What::kTime && next.what != Choice::What::kPollTime) {
+        keeper.wait_for(lock, std::chrono::milliseconds(50));
+        continue;
+      }
+      // Short sleeps: a host thread's signal may give somebody the turn meanwhile.
+      const auto left = std::min<Real::duration>(RealUntil(next.until), std::chrono::milliseconds(1));
+      lock.unlock();
+      if (left > std::chrono::microseconds(100)) {
+        rex::thread::Nap(std::chrono::duration_cast<std::chrono::microseconds>(left));
+      } else {
+        std::this_thread::yield();
+      }
+      lock.lock();
+    }
+  }
+};
+
+// Never destroyed: threads may still be in here when the statics go.
+Baton& B() {
+  static auto* baton = new Baton();
+  return *baton;
+}
+
+thread_local Record* t_me = nullptr;
+
+// A thread that isn't the guest's, or has no record yet.
+struct Outsider {
+  Record* record = nullptr;
+  ~Outsider() {
+    if (!record) return;
+    Baton& b = B();
+    Lock lock(b.mutex);
+    b.order.EndThread(*record);
+    b.Settle();
+    if (t_me == record) t_me = nullptr;
+  }
+};
+thread_local Outsider t_outsider;
+
+Record& Me() {
+  if (t_me) return *t_me;
+  Baton& b = B();
+  auto* r = new Record();
+  {
+    Lock lock(b.mutex);
+    b.records.push_back(r);
+    b.order.AddThread(*r, 0x80000000u + ++b.outsiders, 0, Lane::kHelper);
+    r->wants_turn = false;
+  }
+  t_outsider.record = r;
+  t_me = r;
+  return *r;
+}
+
+// The turn as the thread itself sees it, without the lock. Astray: takes it back first.
+bool HasTurnNow(Record* me) {
+  if (!me) return false;
+  if (me->turn.load(std::memory_order_relaxed)) return true;
+  if (!me->astray.load(std::memory_order_relaxed)) return false;
+  Baton& b = B();
+  Lock lock(b.mutex);
+  b.Regain(*me, lock);
+  return b.order.running() == me;
+}
+
+Waited WaitFor(Object* const* objects, size_t n, bool all, bool alertable, uint64_t timeout,
+               uint64_t due, bool helper) {
+  Baton& b = B();
+  Record& me = Me();
+  Lock lock(b.mutex);
+  b.Regain(me, lock);
+  if (b.free) {
+    lock.unlock();
+    if (!timeout) return {WaitEnd::kTimeout, 0};
+    // Not a busy loop for a thread that doesn't look whether the title ends.
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    return {WaitEnd::kSignalled, 0};
+  }
+  if (me.arriving) {  // counts as there with the end of this call's lock: it waits by then
+    me.arriving = false;
+    if (b.arriving > 0) --b.arriving;
+  }
+  const bool had = b.order.running() == &me;
+  b.Flush(me);
+  if (b.order.TryTake(me, objects, n, all)) {
+    const Waited waited{me.end, me.index};
+    if (helper && !had) b.Acquire(me, lock);
+    return waited;
+  }
+  if (!timeout) {
+    if (alertable && b.order.TakeAlert(me)) return {WaitEnd::kAlerted, 0};
+    if (had && (me.looks += kFailedLook) >= kLooksPerTurn) b.Pass(me, lock, Reason::kPoll);
+    return {WaitEnd::kTimeout, 0};
+  }
+  if (timeout != kNever) due = b.order.now() + timeout;
+  me.wants_turn = had || helper;
+  if (!b.order.StartWait(me, objects, n, all, alertable, due, n ? Reason::kWait : Reason::kDelay)) {
+    const Waited waited{me.end, 0};
+    if (helper && !had) b.Acquire(me, lock);
+    return waited;
+  }
+  me.turn.store(false, std::memory_order_relaxed);
+  b.Settle();
+  b.Sleep(me, lock);
+  // Without an end: let go.
+  return {me.end == WaitEnd::kNone ? WaitEnd::kSignalled : me.end, me.index};
+}
+
+template <typename F>
+auto WithObject(F&& change) {
+  Baton& b = B();
+  Record& me = Me();
+  Lock lock(b.mutex);
+  b.Regain(me, lock);
+  b.NoteOutside(me);
+  const auto result = change(b.order, me);
+  b.Settle();
+  return result;
+}
+
+}  // namespace
+
+const std::atomic<bool>* OnFlag() {
+  return &g_on;
+}
+
+void Start() {
+  if (!REXCVAR_GET(guest_threads_in_turn) || g_on.load()) return;
+  Baton& b = B();
+  {
+    Lock lock(b.mutex);
+    if (b.free) {
+      REXLOG_WARN("guest_threads_in_turn: only for the first title of a run");
+      return;
+    }
+    b.order.AdvanceTo(kStartTicks);
+    b.pin_gpu = REXCVAR_GET(guest_turns_pin_gpu);
+  }
+  g_on.store(true);
+  std::thread([] { B().Keep(); }).detach();
+  REXLOG_INFO("guest_threads_in_turn: on, {} the GPU pinned, {} guest frames a second (0 = as "
+              "frame_rate_limit)",
+              b.pin_gpu ? "with" : "without", REXCVAR_GET(guest_turns_fps));
+}
+
+void LetGo() {
+  if (!g_on.exchange(false)) return;
+  Baton& b = B();
+  Lock lock(b.mutex);
+  b.free = true;
+  b.listener = nullptr;
+  for (Record* r : b.records) {
+    // A suspended one stays: it must not start to run the title's code now.
+    if (r->state != State::kEnded && !r->suspends) b.Wake(*r);
+  }
+  b.gpu.notify_all();
+  b.keeper.notify_all();
+}
+
+Thread* AddThread(uint32_t id, int32_t priority, Lane lane, bool suspended) {
+  Baton& b = B();
+  auto* r = new Record();
+  Lock lock(b.mutex);
+  b.records.push_back(r);
+  b.order.AddThread(*r, id, priority, lane);
+  if (suspended) b.order.Suspend(*r);
+  if (lane == Lane::kGuest) {
+    b.order.MakeReady(*r);
+    b.Settle();
+  } else {
+    r->wants_turn = false;
+  }
+  return r;
+}
+
+void Enter(Thread* thread) {
+  if (!thread) return;
+  Baton& b = B();
+  Record& me = Of(*thread);
+  t_me = &me;
+#if defined(_WIN32)
+  DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &me.handle,
+                  THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, 0);
+#endif
+  if (me.lane != Lane::kGuest) return;
+  Lock lock(b.mutex);
+  if (b.free) return;
+  b.Sleep(me, lock);
+}
+
+void End() {
+  Record* me = t_me;
+  if (!me) return;
+  t_me = nullptr;
+  Baton& b = B();
+  Lock lock(b.mutex);
+  b.Flush(*me);
+  me->turn.store(false, std::memory_order_relaxed);
+  me->astray.store(false, std::memory_order_relaxed);
+#if defined(_WIN32)
+  // Under the lock: the keeper may be looking at it.
+  if (me->handle) CloseHandle(me->handle);
+  me->handle = nullptr;
+#endif
+  b.order.EndThread(*me);
+  b.Settle();
+}
+
+void EndOther(Thread* thread) {
+  if (!thread) return;
+  Baton& b = B();
+  Lock lock(b.mutex);
+  b.order.EndThread(*thread);
+  b.Settle();
+}
+
+void SetPriority(Thread* thread, int32_t priority) {
+  if (!thread) return;
+  Baton& b = B();
+  Lock lock(b.mutex);
+  b.order.SetPriority(*thread, priority);
+}
+
+uint32_t Suspend(Thread* thread) {
+  if (!thread) return 0;
+  Baton& b = B();
+  Record& me = Me();
+  Lock lock(b.mutex);
+  b.Regain(me, lock);
+  const uint32_t before = thread->suspends;
+  b.order.Suspend(*thread);
+  if (thread == &me && b.order.running() == &me) b.Offer(me, lock, Reason::kSuspend);
+  return before;
+}
+
+uint32_t Resume(Thread* thread) {
+  if (!thread) return 0;
+  return WithObject([&](TurnOrder& order, Record&) { return order.Resume(*thread); });
+}
+
+void Alert(Thread* thread) {
+  if (!thread) return;
+  WithObject([&](TurnOrder& order, Record&) {
+    order.Alert(*thread);
+    return 0;
+  });
+}
+
+void ClearAlert() {
+  Record* me = t_me;
+  if (!me) return;
+  Baton& b = B();
+  Lock lock(b.mutex);
+  if (me->fired.empty()) b.order.TakeAlert(*me);
+}
+
+std::vector<void*> TakeFired() {
+  std::vector<void*> cookies;
+  Record* me = t_me;
+  if (!me) return cookies;
+  Baton& b = B();
+  Lock lock(b.mutex);
+  for (Object* o : me->fired) cookies.push_back(o->cookie);
+  me->fired.clear();
+  return cookies;
+}
+
+bool HasTurn() {
+  return HasTurnNow(t_me);
+}
+
+Object* NewObject(Kind kind, int32_t count, int32_t limit) {
+  auto* o = new Object();
+  o->kind = kind;
+  o->count = count;
+  o->limit = limit;
+  return o;
+}
+
+void Delete(Object* object) {
+  if (!object) return;
+  WithObject([&](TurnOrder& order, Record&) {
+    order.Forget(*object);
+    return 0;
+  });
+  delete object;
+}
+
+bool SetEvent(Object* object) {
+  return WithObject([&](TurnOrder& order, Record&) { return order.SetEvent(*object); });
+}
+
+bool ResetEvent(Object* object) {
+  return WithObject([&](TurnOrder& order, Record&) { return order.ResetEvent(*object); });
+}
+
+void PulseEvent(Object* object) {
+  WithObject([&](TurnOrder& order, Record&) {
+    order.PulseEvent(*object);
+    return 0;
+  });
+}
+
+bool ReleaseSemaphore(Object* object, int32_t units, int32_t* before) {
+  return WithObject(
+      [&](TurnOrder& order, Record&) { return order.ReleaseSemaphore(*object, units, before); });
+}
+
+bool ReleaseMutex(Object* object) {
+  return WithObject([&](TurnOrder& order, Record& me) { return order.ReleaseMutex(*object, me); });
+}
+
+void TakeMutex(Object* object) {
+  WithObject([&](TurnOrder& order, Record& me) { return order.TryTake(me, &object, 1, false); });
+}
+
+void SetTimer(Object* object, uint64_t due, uint64_t period, Thread* notify, void* cookie) {
+  WithObject([&](TurnOrder& order, Record&) {
+    // From the clock's time, not the caller's a little ahead of it: a turn is one moment.
+    order.SetTimer(*object, order.now() + due, period, notify, cookie);
+    return 0;
+  });
+}
+
+void CancelTimer(Object* object) {
+  WithObject([&](TurnOrder& order, Record&) {
+    order.CancelTimer(*object);
+    return 0;
+  });
+}
+
+Waited Wait(Object* const* objects, size_t n, bool all, bool alertable, uint64_t timeout) {
+  return WaitFor(objects, n, all, alertable, timeout, kNever, false);
+}
+
+uint64_t FromGuestTimeout(const int64_t* timeout_100ns) {
+  if (!timeout_100ns) return kNever;
+  const int64_t t = *timeout_100ns;
+  // The most negative time-out is "for ever" too, and would not fit in ticks.
+  constexpr int64_t kLongest = int64_t(1) << 58;
+  if (t <= 0) return t < -kLongest ? kNever : uint64_t(-t) * kTicksPer100ns;
+  const uint64_t now_100ns = kSystemTimeBase + ReadClock() / kTicksPer100ns;
+  if (uint64_t(t) <= now_100ns) return 0;
+  if (t > kLongest) return kNever;
+  return (uint64_t(t) - now_100ns) * kTicksPer100ns;
+}
+
+void Pass(Reason reason) {
+  Record* me = t_me;
+  if (!HasTurnNow(me)) {
+    std::this_thread::yield();
+    return;
+  }
+  Baton& b = B();
+  Lock lock(b.mutex);
+  if (b.order.running() != me || b.free) return;
+  b.Pass(*me, lock, reason);
+}
+
+void SpinPause(uint32_t site) {
+  Record* me = t_me;
+  if (!HasTurnNow(me)) {
+    CpuRelaxHint();
+    return;
+  }
+  // The same pause twice in a row is a wait. A lock's delay of several different pauses isn't yet;
+  // it yields itself when the lock stays taken.
+  if (site != me->spin_site) {
+    me->spin_site = site;
+    me->spin_count = 0;
+    return;
+  }
+  Pass(Reason::kSpin);
+}
+
+void SpinHint(uint32_t site) {
+  Record* me = t_me;
+  if (!HasTurnNow(me)) {
+    CpuRelaxHint();
+    return;
+  }
+  if (site != me->spin_site) {
+    me->spin_site = site;
+    me->spin_count = 0;
+    return;
+  }
+  if (++me->spin_count % kHintsPerTurn == 0) Pass(Reason::kSpin);
+}
+
+void Look(uint32_t weight) {
+  Record* me = t_me;
+  if (!HasTurnNow(me)) return;
+  if ((me->looks += weight) < kLooksPerTurn) return;
+  me->looks = 0;
+  Pass(Reason::kPoll);
+}
+
+void SleepFor(std::chrono::milliseconds time) {
+  if (On()) {
+    Wait(nullptr, 0, false, false, uint64_t(time.count()) * kTicksPerMs);
+  } else {
+    rex::thread::Sleep(time);
+  }
+}
+
+uint64_t ReadClock() {
+  Record* me = t_me;
+  Baton& b = B();
+  if (!HasTurnNow(me)) return b.now.load(std::memory_order_relaxed);
+  if (++me->reads >= kReadsPerTurn) {
+    me->reads = 0;
+    Pass(Reason::kPoll);
+  }
+  // Two reads never give the same time.
+  return b.now.load(std::memory_order_relaxed) + ++me->charge;
+}
+
+void Charge(uint64_t ticks) {
+  Record* me = t_me;
+  if (!HasTurnNow(me)) return;
+  me->charge += ticks;
+  if (me->charge < kTicksPerMs) return;
+  Baton& b = B();
+  Lock lock(b.mutex);
+  if (b.order.running() != me || b.free) return;
+  b.Offer(*me, lock, Reason::kTime);
+}
+
+uint64_t SystemTimeBase() {
+  return kSystemTimeBase;
+}
+
+void SetClockListener(void (*listener)(void*, uint64_t), void* context) {
+  Baton& b = B();
+  Lock lock(b.mutex);
+  b.listener = b.free ? nullptr : listener;
+  b.listener_context = context;
+}
+
+void FrameEnd(double fps) {
+  Baton& b = B();
+  Record& me = Me();
+  Lock lock(b.mutex);
+  b.Regain(me, lock);
+  if (b.free) return;
+  ++b.stats.frame;
+  if (b.order.running() != &me) return;
+  b.Flush(me);
+  if (fps <= 0) fps = 30;
+  const double step_fps = REXCVAR_GET(guest_turns_fps) > 0 ? REXCVAR_GET(guest_turns_fps) : fps;
+  const double speed = std::max(1.0, fps / step_fps);
+  if (speed != b.speed) {
+    b.anchor_real = Real::now() + b.RealUntil(b.order.now());
+    b.anchor_ticks = b.order.now();
+    b.speed = speed;
+  }
+  const uint64_t step = uint64_t(double(kTicksPerSecond) / step_fps);
+  b.frame_due = b.frame_due ? b.frame_due + step : b.order.now() + step;
+  if (b.frame_due <= b.order.now()) {
+    // Late in guest time: no wait, and the frames after this one aren't rushed.
+    b.frame_due = b.order.now();
+    b.Pass(me, lock, Reason::kFrame);
+    return;
+  }
+  me.wants_turn = true;
+  b.order.StartWait(me, nullptr, 0, false, false, b.frame_due, Reason::kFrame);
+  me.turn.store(false, std::memory_order_relaxed);
+  b.Settle();
+  b.Sleep(me, lock);
+}
+
+void ExpectHelper() {
+  Baton& b = B();
+  Lock lock(b.mutex);
+  ++b.arriving;
+  b.arrive_until = Real::now() + kHelperLate;
+}
+
+void HelperBegin() {
+  Me().arriving = true;
+}
+
+void HelperGone() {
+  Baton& b = B();
+  Lock lock(b.mutex);
+  if (b.arriving > 0) --b.arriving;
+  b.Settle();
+}
+
+void HelperDelayUntil(uint64_t due) {
+  WaitFor(nullptr, 0, false, false, kNever, due, true);
+}
+
+Waited HelperWait(Object* object, uint64_t timeout) {
+  return WaitFor(&object, 1, false, false, timeout, kNever, true);
+}
+
+Hold::Hold() {
+  if (!On()) return;
+  Baton& b = B();
+  Record& me = Me();
+  Lock lock(b.mutex);
+  b.Regain(me, lock);
+  if (b.free || b.order.running() == &me) return;
+  thread_ = &me;
+  b.Acquire(me, lock);
+}
+
+Hold::~Hold() {
+  if (!thread_) return;
+  Baton& b = B();
+  Record& me = Of(*thread_);
+  Lock lock(b.mutex);
+  if (b.free) return;
+  b.Flush(me);
+  me.turn.store(false, std::memory_order_relaxed);
+  me.astray.store(false, std::memory_order_relaxed);
+  me.wants_turn = false;
+  b.order.Leave(me, Reason::kOutside);
+  b.Settle();
+  // Its interrupt had to wait for other threads, and the drain it came in is over: the GPU's work
+  // goes on with the next one.
+  if (b.pin_gpu && &me == b.gpu_thread) {
+    b.gpu.wait(lock, [&] { return b.gpu_open || b.free; });
+  }
+}
+
+Away::Away() {
+  if (!On() || !HasTurn()) return;
+  Baton& b = B();
+  Record& me = *t_me;
+  Lock lock(b.mutex);
+  if (b.free || b.order.running() != &me) return;
+  thread_ = &me;
+  b.Flush(me);
+  me.turn.store(false, std::memory_order_relaxed);
+  b.order.Leave(me, Reason::kOutside);
+  b.Settle();
+}
+
+Away::~Away() {
+  if (!thread_) return;
+  Baton& b = B();
+  Lock lock(b.mutex);
+  if (b.free) return;
+  ++b.stats.outside;
+  b.Acquire(Of(*thread_), lock);
+}
+
+void GpuAttach() {
+  Baton& b = B();
+  Record& me = Me();
+  Lock lock(b.mutex);
+  b.gpu_thread = &me;
+  if (b.arriving > 0) --b.arriving;
+  b.Settle();
+}
+
+void GpuSubmitted() {
+  Baton& b = B();
+  Lock lock(b.mutex);
+  ++b.gpu_submitted;
+}
+
+uint64_t GpuSeen() {
+  Baton& b = B();
+  Lock lock(b.mutex);
+  return b.gpu_submitted;
+}
+
+void GpuBegin() {
+  Baton& b = B();
+  Lock lock(b.mutex);
+  if (!b.pin_gpu) return;
+  b.gpu.wait(lock, [&] { return b.gpu_open || b.free; });
+}
+
+void GpuDone(uint64_t seen) {
+  Baton& b = B();
+  Lock lock(b.mutex);
+  if (b.gpu_done == seen && !b.gpu_late) return;
+  b.gpu_done = seen;
+  if (b.gpu_late) {
+    b.gpu_late = false;
+    b.gpu_open = b.draining;
+  }
+  b.Settle();
+}
+
+void GpuStall() {
+  Baton& b = B();
+  Lock lock(b.mutex);
+  if (!b.pin_gpu || b.free) {
+    lock.unlock();
+    rex::thread::Nap(std::chrono::microseconds(100));
+    return;
+  }
+  b.gpu_stalled = true;
+  b.gpu_late = false;
+  const uint64_t round = b.gpu_round;
+  b.Settle();
+  b.gpu.wait(lock, [&] { return b.gpu_round != round || b.free; });
+}
+
+void DrainGpu() {
+  Baton& b = B();
+  Record* me = t_me;
+  if (!HasTurnNow(me)) return;
+  Lock lock(b.mutex);
+  if (b.free || b.order.running() != me || !b.GpuBusy()) return;
+  b.drain_wanted = true;
+  b.Offer(*me, lock, Reason::kWait);
+}
+
+Stats GetStats() {
+  Baton& b = B();
+  Lock lock(b.mutex);
+  Stats s = b.stats;
+  s.now = b.order.now();
+  s.order_hash = b.order.order_hash();
+  s.work_hash = b.order.work_hash();
+  s.grants = b.order.grants();
+  s.poll_grants = b.order.poll_grants();
+  return s;
+}
+
+void TraceHandovers(bool on) {
+  Baton& b = B();
+  Lock lock(b.mutex);
+  b.trace = on;
+}
+
+std::vector<Handover> TakeHandovers() {
+  Baton& b = B();
+  Lock lock(b.mutex);
+  std::vector<Handover> list;
+  list.swap(b.handovers);
+  return list;
+}
+
+}  // namespace rex::thread::turns

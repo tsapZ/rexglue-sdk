@@ -16,6 +16,7 @@
 #include <rex/chrono/clock.h>
 #include <rex/cvar.h>
 #include <rex/math.h>
+#include <rex/thread/guest_turns.h>
 
 REXCVAR_DEFINE_BOOL(clock_no_scaling, false, "Clock",
                     "Disable clock scaling (inverted: false = scaling enabled)");
@@ -64,6 +65,9 @@ void RecomputeGuestTickScalar() {
 // Update the guest timer for all threads.
 // Return a copy of the value so locking is reduced.
 uint64_t UpdateGuestClock() {
+  // guest_threads_in_turn: counted, not measured.
+  if (rex::thread::turns::On()) return rex::thread::turns::ReadClock();
+
   uint64_t host_tick_count = Clock::QueryHostTickCount();
 
   if (REXCVAR_GET(clock_no_scaling)) {
@@ -90,7 +94,7 @@ uint64_t UpdateGuestClock() {
 
 // Offset of the current guest system file time relative to the guest base time.
 inline uint64_t QueryGuestSystemTimeOffset() {
-  if (REXCVAR_GET(clock_no_scaling)) {
+  if (REXCVAR_GET(clock_no_scaling) && !rex::thread::turns::On()) {
     return Clock::QueryHostSystemTime() - guest_system_time_base_;
   }
 
@@ -161,7 +165,7 @@ uint64_t Clock::QueryGuestTickCount() {
 }
 
 uint64_t Clock::QueryGuestSystemTime() {
-  if (REXCVAR_GET(clock_no_scaling)) {
+  if (REXCVAR_GET(clock_no_scaling) && !rex::thread::turns::On()) {
     return Clock::QueryHostSystemTime();
   }
 

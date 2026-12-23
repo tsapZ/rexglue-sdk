@@ -111,6 +111,7 @@ class TurnOrder {
  public:
   uint64_t now() const { return now_; }
   Thread* running() const { return running_; }
+  Reason last_reason() const { return last_reason_; }  // why the last one gave up its turn
 
   // Threads. The caller owns the memory. id: the stable order among equals (creation order).
   void AddThread(Thread& t, uint32_t id, int32_t priority, Lane lane);

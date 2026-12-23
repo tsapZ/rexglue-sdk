@@ -32,6 +32,7 @@
 #include <rex/system/xmemory.h>
 #include <rex/system/xthread.h>
 #include <rex/thread.h>
+#include <rex/thread/guest_turns.h>
 
 REXCVAR_DEFINE_STRING(game_data_root, "", "Runtime", "Override game data path");
 REXCVAR_DEFINE_STRING(user_data_root, "", "Runtime", "Override user data path");
@@ -117,6 +118,12 @@ X_STATUS Runtime::Setup(RuntimeConfig config) {
   chrono::Clock::set_guest_tick_frequency(50000000);
   chrono::Clock::set_guest_system_time_base(chrono::Clock::QueryHostSystemTime());
   chrono::Clock::set_guest_time_scalar(1.0);
+
+  // Guest threads in turn: before the first kernel object, which is made for one mode or the other.
+  rex::thread::turns::Start();
+  if (rex::thread::turns::On()) {
+    chrono::Clock::set_guest_system_time_base(rex::thread::turns::SystemTimeBase());
+  }
 
   // Enable threading affinity configuration
   thread::EnableAffinityConfiguration();
@@ -273,6 +280,9 @@ void Runtime::Shutdown() {
   if (instance_ == this) {
     instance_ = nullptr;
   }
+
+  // The threads that are waited for below may be waiting for a turn themselves.
+  rex::thread::turns::LetGo();
 
   if (graphics_system_) {
     graphics_system_->Shutdown();
