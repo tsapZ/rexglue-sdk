@@ -26,6 +26,7 @@
 
 REXCVAR_DECLARE(bool, draw_resolution_scaled_pixel_position_centered);
 REXCVAR_DECLARE(std::string, draw_resolution_scaled_pixel_position_corner_shaders);
+REXCVAR_DECLARE(std::string, draw_resolution_guest_grid_shaders);
 
 namespace rex::graphics {
 
@@ -604,6 +605,24 @@ ShaderTranslator::~ShaderTranslator() = default;
 void ShaderTranslator::Reset() {
   errors_.clear();
   std::memset(&previous_vfetch_full_, 0, sizeof(previous_vfetch_full_));
+}
+
+bool ShaderTranslator::IsGuestGridShader() const {
+  const std::string list = REXCVAR_GET(draw_resolution_guest_grid_shaders);
+  const uint64_t ucode_hash = current_shader().ucode_data_hash();
+  size_t start = 0;
+  while (start < list.size()) {
+    size_t end = list.find_first_of(",; ", start);
+    if (end == std::string::npos) end = list.size();
+    if (end > start) {
+      const std::string item = list.substr(start, end - start);
+      char* item_end = nullptr;
+      const uint64_t hash = std::strtoull(item.c_str(), &item_end, 16);
+      if (item_end && *item_end == '\0' && hash == ucode_hash) return true;
+    }
+    start = end + 1;
+  }
+  return false;
 }
 
 bool ShaderTranslator::PixelPositionCentered() const {
