@@ -322,6 +322,9 @@ X_STATUS XObject::WaitMultiple(uint32_t count, XObject** objects, uint32_t wait_
                                uint32_t wait_reason, uint32_t processor_mode, uint32_t alertable,
                                uint64_t* opt_timeout) {
   if (turns::On()) {
+    // An empty list: the host refuses that wait and the guest goes on with the answers below. Waited for, it never ended: Spyro's
+    // Adventure's game thread stood still in a level load (sub_82846398 with no handles, 2026-12-23).
+    if (!count) return wait_type ? X_STATUS_UNSUCCESSFUL : X_STATUS_ABANDONED_WAIT_0;
     std::vector<turns::Object*> turn_objects;
     for (uint32_t i = 0; i < count; ++i) {
       if (objects[i]->turn_object_) turn_objects.push_back(objects[i]->turn_object_);
