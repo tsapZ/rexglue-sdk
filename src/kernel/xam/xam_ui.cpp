@@ -24,6 +24,7 @@ REXCVAR_DEFINE_BOOL(headless, false, "Kernel",
 #include <rex/types.h>
 #include <rex/system/xtypes.h>
 #include <rex/thread.h>
+#include <rex/thread/guest_turns.h>
 #include <rex/ui/imgui_dialog.h>
 #include <rex/ui/imgui_drawer.h>
 #include <rex/ui/window.h>
@@ -90,6 +91,7 @@ X_RESULT xeXamDispatchDialog(T* dialog, std::function<X_RESULT(T*)> close_callba
     rex::thread::Fence fence;
     rex::ui::WindowedAppContext* app_context = REX_KERNEL_STATE()->emulator()->app_context();
     if (app_context) {
+      rex::thread::turns::Away away;  // the player takes as long as it takes
       // Counted (xam_dialogs_shown_), and the game's input held, before the UI thread shows it: from the dialog's
       // first frame on (xam_input.cpp, HideInputDuringDialog).
       XamInputDialogOpened();
@@ -108,7 +110,7 @@ X_RESULT xeXamDispatchDialog(T* dialog, std::function<X_RESULT(T*)> close_callba
     return result;
   };
   auto post = []() {
-    rex::thread::Sleep(std::chrono::milliseconds(100));
+    rex::thread::turns::SleepFor(std::chrono::milliseconds(100));
     // Broadcast XN_SYS_UI = false
     REX_KERNEL_STATE()->BroadcastNotification(0x9, false);
   };
@@ -139,6 +141,7 @@ X_RESULT xeXamDispatchDialogEx(T* dialog,
     });
     rex::thread::Fence fence;
     if (app_context) {
+      rex::thread::turns::Away away;  // the player takes as long as it takes
       // Counted, and the game's input held, before the UI thread shows it (see xeXamDispatchDialog).
       XamInputDialogOpened();
       const bool shown =
@@ -156,7 +159,7 @@ X_RESULT xeXamDispatchDialogEx(T* dialog,
     return result;
   };
   auto post = []() {
-    rex::thread::Sleep(std::chrono::milliseconds(100));
+    rex::thread::turns::SleepFor(std::chrono::milliseconds(100));
     // Broadcast XN_SYS_UI = false
     REX_KERNEL_STATE()->BroadcastNotification(0x9, false);
   };
@@ -180,7 +183,7 @@ X_RESULT xeXamDispatchHeadless(std::function<X_RESULT()> run_callback, uint32_t 
     REX_KERNEL_STATE()->BroadcastNotification(0x9, true);
   };
   auto post = []() {
-    rex::thread::Sleep(std::chrono::milliseconds(100));
+    rex::thread::turns::SleepFor(std::chrono::milliseconds(100));
     REXKRNL_DEBUG("xeXamDispatchHeadless: Broadcasting XN_SYS_UI = false");
     // Broadcast XN_SYS_UI = false
     REX_KERNEL_STATE()->BroadcastNotification(0x9, false);
@@ -203,7 +206,7 @@ X_RESULT xeXamDispatchHeadlessEx(std::function<X_RESULT(uint32_t&, uint32_t&)> r
     REX_KERNEL_STATE()->BroadcastNotification(0x9, true);
   };
   auto post = []() {
-    rex::thread::Sleep(std::chrono::milliseconds(100));
+    rex::thread::turns::SleepFor(std::chrono::milliseconds(100));
     // Broadcast XN_SYS_UI = false
     REX_KERNEL_STATE()->BroadcastNotification(0x9, false);
   };

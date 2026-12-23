@@ -37,6 +37,7 @@
 #include <rex/system/xtimer.h>
 #include <rex/system/xtypes.h>
 #include <rex/thread/atomic.h>
+#include <rex/thread/guest_turns.h>
 #include <rex/thread/mutex.h>
 #include <rex/cvar.h>
 #include <rex/thread.h>
@@ -402,7 +403,9 @@ u32 KeDelayExecutionThread_entry(u32 processor_mode, u32 alertable, mapped_u64 i
 // thread at 94 % of a core (Core of Light #136, a Steam Deck's fan at 5300 rpm at 60 FPS; 2026-12-03).
 // rex::thread::BackoffYield keeps the first millisecond of a wait a plain yield and naps after that.
 u32 NtYieldExecution_entry() {
-  if (REXCVAR_GET(guest_yield_backoff)) {
+  if (rex::thread::turns::On()) {
+    rex::thread::turns::Pass(rex::thread::turns::Reason::kYield);
+  } else if (REXCVAR_GET(guest_yield_backoff)) {
     rex::thread::BackoffYield();
   } else {
     rex::thread::MaybeYield();
@@ -986,7 +989,11 @@ uint32_t xeKeKfAcquireSpinLock(PPCContext* ctx, X_KSPINLOCK* lock, bool change_i
   const uint32_t self = rex::byte_swap(pcr_addr);
   assert_true(lock->prcb_of_owner.value != self);  // self-deadlock detection
   while (!rex::thread::atomic_cas(0u, self, &lock->prcb_of_owner.value)) {
-    rex::thread::MaybeYield();
+    if (rex::thread::turns::On()) {
+      rex::thread::turns::Pass(rex::thread::turns::Reason::kLock);
+    } else {
+      rex::thread::MaybeYield();
+    }
   }
   return old_irql;
 }
@@ -1082,6 +1089,7 @@ u32 KeTryToAcquireSpinLockAtRaisedIrql_entry(mapped_u32 lock_ptr) {
   auto* ctx = current_ppc_context();
   uint32_t pcr_addr = static_cast<uint32_t>(ctx->r13.u64);
   if (!rex::thread::atomic_cas(0u, rex::byte_swap(pcr_addr), &lock->prcb_of_owner.value)) {
+    if (rex::thread::turns::On()) rex::thread::turns::Look(rex::thread::turns::kFailedLook);
     return 0;
   }
   return 1;
@@ -1145,7 +1153,7 @@ void NtQueueApcThread_entry(u32 thread_handle, mapped_void apc_routine,
   }
   // Match Edge/Canary behavior: callback is only a wakeup hint.
   // APC delivery happens via alertable wait handling.
-  thread->thread()->QueueUserCallback([]() {});
+  thread->HintApc();
 }
 
 void KeInitializeApc_entry(ppc_ptr_t<XAPC> apc, mapped_void thread_ptr, mapped_void kernel_routine,
