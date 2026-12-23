@@ -13,7 +13,10 @@
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 
 #include <atomic>
+#include <array>
 #include <cstring>
+#include <map>
+#include <mutex>
 
 #if REX_PLATFORM_MAC
 #include <sys/select.h>
@@ -528,8 +531,20 @@ void NetDll_XNetInAddrToString_entry(u32 caller, u32 in_addr, mapped_string stri
   rex::string::copy_truncating(string_out, "666.666.666.666", string_size);
 }
 
-// The id of the session key the game registered last.
-uint8_t last_system_link_key_id[8] = {};
+// Enough of a session key's id to tell two apart in the log.
+std::string LogKeyId(const void* id) {
+  const auto* bytes = static_cast<const uint8_t*>(id);
+  return bytes ? fmt::format("{:02X}{:02X}", bytes[6], bytes[7]) : std::string("none");
+}
+
+// The session keys' ids. On the console an address belongs to the session it was made for, and XNetInAddrToXnAddr
+// gives that session's id back. A game can have two keys at once: one that joins a friend while it makes a
+// session of its own took the friend's answer for a stranger's when only the last key was known, and gave up
+// (Skylanders SuperChargers, 2 of 32 joins).
+using SystemLinkKeyId = std::array<uint8_t, 8>;
+std::mutex system_link_keys_mutex;
+SystemLinkKeyId last_system_link_key_id = {};                    // registered last: for an address nobody used yet
+std::map<uint32_t, SystemLinkKeyId> system_link_address_key_ids;  // by address, in the network's byte order
 
 // This converts a XNet address to an IN_ADDR. The IN_ADDR is used for
 // subsequent socket calls (like a handle to a XNet address)
@@ -538,7 +553,11 @@ u32 NetDll_XNetXnAddrToInAddr_entry(u32 caller, ppc_ptr_t<XNADDR> xn_addr, mappe
   if (system_link::enabled() && xn_addr && in_addr) {
     // No keys and no encryption here: the address the sockets use is the address itself.
     std::memcpy(in_addr, &xn_addr->ina, 4);
-    REXKRNL_INFO("system link: XNetXnAddrToInAddr {}", LogAddress(ntohl(xn_addr->ina.s_addr)));
+    if (xid) {
+      std::lock_guard lock(system_link_keys_mutex);
+      std::memcpy(system_link_address_key_ids[xn_addr->ina.s_addr].data(), xid, sizeof(SystemLinkKeyId));
+    }
+    REXKRNL_INFO("system link: XNetXnAddrToInAddr {} key {}", LogAddress(ntohl(xn_addr->ina.s_addr)), LogKeyId(xid));
     return 0;
   }
   return 1;
@@ -555,7 +574,11 @@ u32 NetDll_XNetInAddrToXnAddr_entry(u32 caller, mapped_void in_addr, ppc_ptr_t<X
       FillSystemLinkAddress(xn_addr, ipv4);
     }
     if (xid) {
-      std::memcpy(xid, last_system_link_key_id, sizeof(last_system_link_key_id));
+      std::lock_guard lock(system_link_keys_mutex);
+      const auto known = system_link_address_key_ids.find(htonl(ipv4));
+      std::memcpy(xid,
+                  known != system_link_address_key_ids.end() ? known->second.data() : last_system_link_key_id.data(),
+                  sizeof(SystemLinkKeyId));
     }
     REXKRNL_DEBUG("system link: XNetInAddrToXnAddr {}", LogAddress(ipv4));  // SuperChargers: 14 a second while connected
     return 0;
@@ -571,7 +594,7 @@ u32 NetDll_XNetCreateKey_entry(u32 caller, mapped_void xid, mapped_void key) {
   system_link::fill_random(xid, 8);
   static_cast<uint8_t*>(xid)[0] &= 0x1F;
   system_link::fill_random(key, 16);
-  REXKRNL_INFO("system link: XNetCreateKey");
+  REXKRNL_INFO("system link: XNetCreateKey {}", LogKeyId(xid));
   return 0;
 }
 
@@ -579,17 +602,34 @@ u32 NetDll_XNetRegisterKey_entry(u32 caller, mapped_void xid, mapped_void key) {
   if (!system_link::enabled() || !xid) {
     return 1;
   }
-  std::memcpy(last_system_link_key_id, xid, sizeof(last_system_link_key_id));
-  REXKRNL_INFO("system link: XNetRegisterKey");
+  std::lock_guard lock(system_link_keys_mutex);
+  std::memcpy(last_system_link_key_id.data(), xid, sizeof(SystemLinkKeyId));
+  REXKRNL_INFO("system link: XNetRegisterKey {}", LogKeyId(xid));
   return 0;
 }
 
 u32 NetDll_XNetUnregisterKey_entry(u32 caller, mapped_void xid) {
-  return system_link::enabled() ? 0 : 1;
+  if (!system_link::enabled()) {
+    return 1;
+  }
+  if (xid) {
+    // The addresses made for this session are gone with it.
+    SystemLinkKeyId id;
+    std::memcpy(id.data(), xid, sizeof(id));
+    std::lock_guard lock(system_link_keys_mutex);
+    std::erase_if(system_link_address_key_ids, [&](const auto& entry) { return entry.second == id; });
+  }
+  REXKRNL_INFO("system link: XNetUnregisterKey {}", LogKeyId(xid));
+  return 0;
 }
 
 u32 NetDll_XNetUnregisterInAddr_entry(u32 caller, u32 in_addr) {
-  return system_link::enabled() ? 0 : 1;
+  if (!system_link::enabled()) {
+    return 1;
+  }
+  std::lock_guard lock(system_link_keys_mutex);
+  system_link_address_key_ids.erase(htonl(uint32_t(in_addr)));
+  return 0;
 }
 
 u32 NetDll_XNetConnect_entry(u32 caller, u32 in_addr) {
