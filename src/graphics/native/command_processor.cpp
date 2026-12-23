@@ -1024,6 +1024,11 @@ void NativeCommandProcessor::FlushShaderStorage() {
   // Called before std::_Exit, which skips ShutdownContext: an in-flight background write must be
   // joined here or it could be killed mid-file. The task takes pipeline_cache_mutex_ itself and
   // never pipeline_cache_writer_mutex_, so holding the writer mutex across the join is safe.
+  // The stored pipelines not made yet are dropped first: their creation would keep the cache lock
+  // from the write below, and the next start creates them anyway.
+  if (pipeline_creation_) {
+    pipeline_creation_->DropPreloads();
+  }
   std::lock_guard<std::mutex> writer_lock(pipeline_cache_writer_mutex_);
   if (pipeline_cache_writer_.valid()) {
     pipeline_cache_writer_.get();
@@ -1446,7 +1451,11 @@ void NativeCommandProcessor::ClearCachesKeepingPipelines(bool keep_pipelines) {
   if (keep_pipelines) {
     // A pipeline outlives the draw binding layouts it was created with: the bindings made next
     // are defined identically, so they stay compatible. Creation jobs still read those layouts,
-    // so they finish before the bindings are cleared below.
+    // so they finish before the bindings are cleared below. Not the stored ones nobody draws with
+    // yet: waiting for the whole list could take seconds, and a draw that needs one asks again.
+    if (pipeline_creation_) {
+      pipeline_creation_->DropPreloads();
+    }
     WaitForPipelineJobs();
   } else {
     // Waits for the creation jobs, then destroys the pipelines; the creation threads stay for the
