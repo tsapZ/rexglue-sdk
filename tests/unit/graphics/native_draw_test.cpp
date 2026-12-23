@@ -11,6 +11,9 @@
 
 #include <rex/graphics/pipeline/texture/util.h>
 
+// Before draw_input.h: the device header chooses the Vulkan API set for the whole file.
+#include "../../../src/graphics/native/gpu_pass_timer.h"
+
 #include "../../../src/graphics/native/draw_input.h"
 
 using namespace rex::graphics;
@@ -2217,3 +2220,23 @@ TEST_CASE("Native resolve rectangles scale depth and 64bpp color targets", "[gpu
   }
 }
 
+
+TEST_CASE("Native GPU timestamps count only their valid bits", "[gpu][native]") {
+  CHECK(native::TimestampDeltaNs(100, 350, 64, 1.0) == 250);
+  CHECK(native::TimestampDeltaNs(100, 350, 64, 2.5) == 625);
+  // A 36-bit counter (Intel) that wrapped between the two, with garbage above its valid bits.
+  constexpr uint64_t kGarbage = uint64_t(0xABC) << 36;
+  CHECK(native::TimestampDeltaNs((uint64_t(1) << 36) - 10, kGarbage | 20, 36, 1.0) == 30);
+
+  native::GpuPassTimes sum;
+  native::GpuPassTimes window;
+  window.pass_ns[size_t(native::GpuPass::kDepth)] = 5;
+  window.total_ns = 9;
+  window.untimed_passes = 1;
+  sum.Add(window);
+  sum.Add(window);
+  CHECK(sum.pass_ns[size_t(native::GpuPass::kDepth)] == 10);
+  CHECK(sum.pass_ns[size_t(native::GpuPass::kColor)] == 0);
+  CHECK(sum.total_ns == 18);
+  CHECK(sum.untimed_passes == 2);
+}

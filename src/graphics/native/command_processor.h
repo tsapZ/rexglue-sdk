@@ -26,6 +26,7 @@
 #include "depth_resolve.h"
 #include "draw_input.h"
 #include "draw_pass.h"
+#include "gpu_pass_timer.h"
 #include "image_readback.h"
 #include "index_cache.h"
 #include "memexport_tracker.h"
@@ -427,8 +428,9 @@ class NativeCommandProcessor : public CommandProcessor {
     uint64_t fence_wait_us = 0;
     uint64_t resolve_captures = 0;
     // Command processor thread wall time in IssueDraw, RecordPending and the presenter's guest
-    // output refresh.
-    uint64_t draw_us = 0;
+    // output refresh. The draws are summed in nanoseconds: thousands of them per frame take a
+    // microsecond or a few each, so rounding every one down would lose most of their time.
+    uint64_t draw_ns = 0;
     uint64_t record_us = 0;
     uint64_t swap_us = 0;
     // Write watches: guest writes that hit a watched page (each one a fault on a guest thread
@@ -447,6 +449,8 @@ class NativeCommandProcessor : public CommandProcessor {
     // was still being created at the wait deadline.
     uint64_t draws_dropped = 0;
     uint64_t draws_deferred = 0;
+    // GPU time of the submissions that were retired in this window.
+    GpuPassTimes gpu;
 
     void Add(const FrameStats& other);
   };
@@ -455,6 +459,9 @@ class NativeCommandProcessor : public CommandProcessor {
   FrameStats total_stats_;
   bool debug_stats_enabled_ = false;
   void RefreshDebugStatsEnabled();
+  // Records nothing while debug_stats_enabled_ is false.
+  GpuPassTimer gpu_pass_timer_;
+  static_assert(GpuPassTimer::kSlotCount == kMaxFramesInFlight);
   // Vertex/pixel shader hash pairs whose memexport draws were logged once.
   std::unordered_set<uint64_t> logged_memexport_shaders_;
   // Written by the physical memory invalidation callbacks on guest threads.
