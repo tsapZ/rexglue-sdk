@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 
@@ -57,6 +58,50 @@ SDLAudioDriver::~SDLAudioDriver() {
 }
 
 bool SDLAudioDriver::Initialize() {
+  if (OpenDevice()) return true;
+  // A PC with no sound device (nothing plugged in, a monitor without speakers, a container) must not
+  // end the game: Spyro's Adventure stops with a trap when its audio client is refused (2026-12-23).
+  if (sdl_stream_) {
+    SDL_DestroyAudioStream(sdl_stream_);
+    sdl_stream_ = nullptr;
+  }
+  return StartSilent();
+}
+
+bool SDLAudioDriver::StartSilent() {
+  SDL_AudioSpec spec = {};
+  spec.freq = frame_frequency_;
+  spec.format = SDL_AUDIO_F32LE;
+  spec.channels = 2;
+  sdl_device_channels_ = 2;
+  sdl_stream_ = SDL_CreateAudioStream(&spec, &spec);
+  if (!sdl_stream_) {
+    REXAPU_ERROR("SDL_CreateAudioStream() for a silent output failed: {}", SDL_GetError());
+    return false;
+  }
+  REXAPU_WARN("audio: no sound device, the game goes on without sound (connect one and start the "
+              "game again)");
+  silent_running_ = true;
+  silent_thread_ = std::thread([this] { SilentLoop(); });
+  return true;
+}
+
+void SDLAudioDriver::SilentLoop() {
+  using Clock = std::chrono::steady_clock;
+  const int len = static_cast<int>(sizeof(float) * channel_samples_ * sdl_device_channels_);
+  const auto period = std::chrono::nanoseconds(1000000000ull * channel_samples_ / frame_frequency_);
+  auto next = Clock::now();
+  while (silent_running_) {
+    SDLCallback(this, sdl_stream_, len, len);
+    SDL_ClearAudioStream(sdl_stream_);
+    next += period;
+    // After a stop (a debugger, a sleeping PC) go on from now, not with everything missed at once.
+    if (Clock::now() - next > std::chrono::milliseconds(100)) next = Clock::now();
+    std::this_thread::sleep_until(next);
+  }
+}
+
+bool SDLAudioDriver::OpenDevice() {
   // Set audio category for proper OS audio handling
   SDL_SetHint(SDL_HINT_AUDIO_CATEGORY, "playback");
 
@@ -184,6 +229,8 @@ uint32_t SDLAudioDriver::wanted_queued_frames() const {
 }
 
 void SDLAudioDriver::Shutdown() {
+  silent_running_ = false;
+  if (silent_thread_.joinable()) silent_thread_.join();
   if (sdl_stream_) {
     SDL_DestroyAudioStream(sdl_stream_);
     sdl_stream_ = nullptr;
