@@ -64,6 +64,7 @@ std::unordered_map<std::string, size_t>& GetRegistryIndex() {
 struct PendingValues {
   std::optional<std::string> cmdline;
   std::optional<std::string> config;
+  std::optional<SessionValue> session;  // HoldForSession
 };
 
 std::unordered_map<std::string, PendingValues>& GetPendingValuesStorage() {
@@ -85,8 +86,12 @@ enum class ApplyResult { kApplied, kSkipped, kRejected };
 ApplyResult SetFlagFromSource(std::string_view name, std::string_view value, Source source);
 
 bool Outranks(Source source, const FlagEntry& entry) {
+  // Held for a session: only the program's default where the player chose nothing, as without it.
+  if (entry.own && source != Source::kProgram) return false;
   return source >= entry.source;
 }
+
+bool Hold(FlagEntry& entry, const SessionValue& value);
 
 // Unvalidated apply, for the command line and environment paths.
 bool ApplyFromSource(FlagEntry& entry, std::string_view value, Source source) {
@@ -259,6 +264,9 @@ std::optional<size_t> RegisterFlag(FlagEntry entry) {
       if (pending_it->second.cmdline) {
         ApplyFromSource(stored, *pending_it->second.cmdline, Source::kCommandLine);
       }
+      if (pending_it->second.session && !Hold(stored, *pending_it->second.session)) {
+        REXLOG_WARN("cvar: '{}' does not take the session's value", stored.name);
+      }
       pending.erase(pending_it);
     }
   }
@@ -312,6 +320,9 @@ ApplyResult SetFlagFromSource(std::string_view name, std::string_view value, Sou
   auto& entry = GetRegistryStorage()[it->second];
 
   if (!Outranks(source, entry)) {
+    if (entry.own && source == Source::kRuntime) {
+      REXLOG_INFO("cvar: '{}' can't change while two copies of the game play linked", name);
+    }
     return ApplyResult::kSkipped;
   }
 
@@ -352,6 +363,74 @@ bool SetFlagByName(std::string_view name, std::string_view value) {
 
 bool SetFlagAsProgramDefault(std::string_view name, std::string_view value) {
   return SetFlagFromSource(name, value, Source::kProgram) == ApplyResult::kApplied;
+}
+
+namespace {
+
+// The registry's lock is held.
+bool Hold(FlagEntry& entry, const SessionValue& value) {
+  if (entry.type == FlagType::Command) return false;
+  const bool given = value.chosen || !value.value.empty();
+  const std::string text = given ? value.value : entry.default_value;
+  // The setter takes any text for a switch and reads what it doesn't know as off.
+  if (entry.type == FlagType::Boolean && text != "true" && text != "false" && text != "1" &&
+      text != "0") {
+    return false;
+  }
+  // The compiled-in default always counts: some are outside their own flag's constraints.
+  if (text != entry.default_value && !ValidateConstraints(entry, text)) return false;
+  const HeldOwnValue own = entry.own ? *entry.own : HeldOwnValue{entry.getter(), entry.source};
+  if (!entry.setter(text)) return false;
+  entry.own = own;
+  entry.source = value.chosen                  ? Source::kConfig
+                 : text == entry.default_value ? Source::kDefault
+                                               : Source::kProgram;
+  return true;
+}
+
+}  // namespace
+
+SessionValue ReadForSession(std::string_view name) {
+  std::lock_guard lock(GetRegistryMutex());
+  SessionValue result{std::string(name)};
+  if (auto it = GetRegistryIndex().find(result.name); it != GetRegistryIndex().end()) {
+    const FlagEntry& entry = GetRegistryStorage()[it->second];
+    result.chosen = entry.source >= Source::kConfig;
+    result.value = entry.getter();
+    return result;
+  }
+  // As RegisterFlag replays it.
+  std::optional<std::string> value;
+  const auto pending = GetPendingValuesStorage().find(result.name);
+  if (pending != GetPendingValuesStorage().end()) value = pending->second.cmdline;
+  if (!value) value = rex::platform::env::get(FlagNameToEnvVar(name));
+  if (!value && pending != GetPendingValuesStorage().end()) value = pending->second.config;
+  result.chosen = value.has_value();
+  result.value = value.value_or(std::string());
+  return result;
+}
+
+bool HoldForSession(const SessionValue& value) {
+  std::lock_guard lock(GetRegistryMutex());
+  auto it = GetRegistryIndex().find(value.name);
+  if (it == GetRegistryIndex().end()) {
+    GetPendingValuesStorage()[value.name].session = value;
+    return true;
+  }
+  FlagEntry& entry = GetRegistryStorage()[it->second];
+  if (!Hold(entry, value)) return false;
+  auto callbacks = GetCallbackStorage().find(value.name);
+  if (callbacks != GetCallbackStorage().end()) {
+    const std::string now = entry.getter();
+    for (const auto& callback : callbacks->second) callback(value.name, now);
+  }
+  return true;
+}
+
+bool IsHeldForSession(std::string_view name) {
+  std::lock_guard lock(GetRegistryMutex());
+  auto it = GetRegistryIndex().find(std::string(name));
+  return it != GetRegistryIndex().end() && GetRegistryStorage()[it->second].own.has_value();
 }
 
 bool SetFlagFromCommandLine(std::string_view name, std::string_view value) {
@@ -513,6 +592,7 @@ void ResetToDefault(std::string_view name) {
     return;
   }
   auto& entry = GetRegistryStorage()[it->second];
+  if (entry.own) return;  // held for a session
   entry.setter(entry.default_value);
   entry.source = Source::kDefault;
 }
@@ -520,6 +600,7 @@ void ResetToDefault(std::string_view name) {
 void ResetAllToDefaults() {
   std::lock_guard lock(GetRegistryMutex());
   for (auto& entry : GetRegistryStorage()) {
+    if (entry.own) continue;  // held for a session
     entry.setter(entry.default_value);
     entry.source = Source::kDefault;
   }
@@ -573,9 +654,15 @@ std::string EscapeTomlBasicString(std::string_view s) {
 
 namespace {
 
+// What belongs in the settings file: while a flag is held for a session, the player's own value.
+std::string OwnValue(const FlagEntry& entry) {
+  return entry.own ? entry.own->value : entry.getter();
+}
+
 // A value the user chose (see SerializeUserSettingsToTOML in cvar.h).
 bool IsUserChoice(const FlagEntry& entry) {
-  return entry.source == Source::kConfig || entry.source == Source::kRuntime;
+  const Source source = entry.own ? entry.own->source : entry.source;
+  return source == Source::kConfig || source == Source::kRuntime;
 }
 
 std::string SerializeEntries(bool user_only);
@@ -595,7 +682,7 @@ namespace {
 std::string SerializeEntries(bool user_only) {
   std::lock_guard lock(GetRegistryMutex());
   auto skip = [user_only](const FlagEntry& entry) {
-    return entry.getter() == entry.default_value || (user_only && !IsUserChoice(entry));
+    return OwnValue(entry) == entry.default_value || (user_only && !IsUserChoice(entry));
   };
 
   // Group by each cvar's own category (set where it's REXCVAR_DEFINE'd) so the file reads the
@@ -616,9 +703,9 @@ std::string SerializeEntries(bool user_only) {
     for (const auto& entry : GetRegistryStorage()) {
       if (entry.category != category || skip(entry)) continue;
       if (entry.type == FlagType::String) {
-        body += entry.name + " = \"" + EscapeTomlBasicString(entry.getter()) + "\"\n";
+        body += entry.name + " = \"" + EscapeTomlBasicString(OwnValue(entry)) + "\"\n";
       } else {
-        body += entry.name + " = " + entry.getter() + "\n";
+        body += entry.name + " = " + OwnValue(entry) + "\n";
       }
     }
     if (body.empty()) continue;
@@ -634,11 +721,11 @@ std::string SerializeToTOML(std::string_view category) {
   std::lock_guard lock(GetRegistryMutex());
   std::string result;
   for (const auto& entry : GetRegistryStorage()) {
-    if (entry.category == category && entry.getter() != entry.default_value) {
+    if (entry.category == category && OwnValue(entry) != entry.default_value) {
       if (entry.type == FlagType::String) {
-        result += entry.name + " = \"" + EscapeTomlBasicString(entry.getter()) + "\"\n";
+        result += entry.name + " = \"" + EscapeTomlBasicString(OwnValue(entry)) + "\"\n";
       } else {
-        result += entry.name + " = " + entry.getter() + "\n";
+        result += entry.name + " = " + OwnValue(entry) + "\n";
       }
     }
   }
@@ -861,7 +948,7 @@ void FinalizeInit() {
   std::lock_guard lock(g_mutex);
   g_finalized = true;
   for (const auto& [name, values] : GetPendingValuesStorage()) {
-    (void)values;
+    if (!values.cmdline && !values.config) continue;  // only HoldForSession's
     REXLOG_WARN("Config: unknown cvar '{}'", name);
   }
   REXLOG_DEBUG("cvar: initialization finalized");
@@ -904,6 +991,7 @@ ScopedLifecycleOverride::~ScopedLifecycleOverride() {
 }
 
 void ResetAllForTesting() {
+  for (auto& entry : GetRegistryStorage()) entry.own.reset();
   ResetAllToDefaults();
   ClearPendingRestartFlags();
   GetPendingValuesStorage().clear();

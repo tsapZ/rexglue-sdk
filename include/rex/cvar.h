@@ -169,6 +169,12 @@ struct Constraints {
   bool HasAllowedValues() const { return !allowed_values.empty(); }
 };
 
+// The player's own value of a flag that is held for a session (HoldForSession).
+struct HeldOwnValue {
+  std::string value;
+  Source source = Source::kDefault;
+};
+
 struct FlagEntry {
   std::string name;
   FlagType type;
@@ -182,6 +188,7 @@ struct FlagEntry {
   std::string default_value;
   bool is_debug_only = false;
   Source source = Source::kDefault;
+  std::optional<HeldOwnValue> own;  // set while the flag is held for a session
 };
 
 std::vector<FlagEntry>& GetRegistry();
@@ -210,6 +217,25 @@ bool SetFlagAsProgramDefault(std::string_view name, std::string_view value);
 // value is rejected (unparseable, or outside the flag's constraints); a value
 // skipped because a higher-priority source already won returns true.
 bool SetFlagFromCommandLine(std::string_view name, std::string_view value);
+
+// Values for one session only: two copies of a game that calculate the same need the same settings
+// (rex/system/guest_turns_session.h), so one of them plays with the other one's.
+struct SessionValue {
+  std::string name;
+  // Whether the player chose it (settings file, environment, command line, at runtime). If not, a
+  // program's default still replaces `value`, and an empty one means the compiled-in default.
+  bool chosen = false;
+  std::string value;
+};
+// The flag as it is now. Also for a flag that isn't registered yet (a plugin's): then from what the
+// settings file and the command line say about it, and `value` is empty when they don't.
+SessionValue ReadForSession(std::string_view name);
+// The flag has this value until the process ends. Nothing changes it meanwhile, except a program's
+// default (SetFlagAsProgramDefault) where the player chose none. SaveConfig goes on writing the
+// player's own value, so the next start has it back. A flag that isn't registered yet gets it when
+// it is. Returns false, and changes nothing, when the flag doesn't take the value.
+bool HoldForSession(const SessionValue& value);
+bool IsHeldForSession(std::string_view name);
 
 std::string GetFlagByName(std::string_view name);
 
