@@ -326,3 +326,4 @@ inline void ppc_trap(PPCContext& ctx, u8* base, u16 trap_type) {
 // gives the host core away when the wait goes on (rex/thread/spin_pause.h, Core of Light #136).
 // site: the cctpl's guest address.
 #define REX_SPIN_PAUSE(site) rex::thread::GuestSpinPause(site)
+#define REX_SPIN_HINT(site) rex::thread::GuestSpinHint(site)

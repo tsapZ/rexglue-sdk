@@ -49,8 +49,9 @@ bool build_eieio(BuilderContext& ctx) {
 }
 
 bool build_db16cyc(BuilderContext& ctx) {
-  // Xenon-specific 16-cycle delay hint, no effect in recompiled code
-  (void)ctx;
+  // Xenon "wait 16 cycles", in loops that wait for another thread. No effect in recompiled code,
+  // except that guest threads in turn (rex/thread/guest_turns.h) must give up their turn there.
+  ctx.println("\tREX_SPIN_HINT(0x{:08X});", ctx.base);
   return true;
 }
 
