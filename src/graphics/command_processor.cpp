@@ -42,6 +42,7 @@
 #include <rex/stream.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/user_module.h>
+#include <rex/thread/guest_turns.h>
 
 REXCVAR_DEFINE_BOOL(gpu_msaa_fill_at_1x, true, "GPU",
                     "Run Direct3D's 4x MSAA fills (clears drawn with its embedded shaders) at the sample count "
@@ -393,6 +394,7 @@ bool CommandProcessor::Initialize() {
   }
 
   worker_running_ = true;
+  if (rex::thread::turns::On()) rex::thread::turns::ExpectHelper();
   worker_thread_ = system::object_ref<system::XHostThread>(
       new system::XHostThread(kernel_state_, 128 * 1024, 0, [this]() {
         WorkerThreadMain();
@@ -524,6 +526,8 @@ bool CommandProcessor::ReadBackResolvedMemory(uint32_t physical_address, uint32_
   if (system::XThread::IsInThread(worker_thread_.get())) {
     return ReadBackNotedResolves(physical_address, length);
   }
+  // Guest threads in turn: first what the guest gave the GPU before this read, all of it.
+  if (rex::thread::turns::On()) rex::thread::turns::DrainGpu();
   std::unique_lock<std::mutex> lock(readback_request_mutex_);
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
   // One request at a time.
@@ -582,6 +586,8 @@ void CommandProcessor::SetDesiredSwapPostEffect(SwapPostEffect swap_post_effect)
 }
 
 void CommandProcessor::WorkerThreadMain() {
+  namespace turns = rex::thread::turns;
+  if (turns::On()) turns::GpuAttach();
   if (!SetupContext()) {
     rex::FatalError("Unable to setup command processor internal state");
     return;
@@ -602,6 +608,9 @@ void CommandProcessor::WorkerThreadMain() {
       ServeReadBackRequest();
     }
 
+    // Guest threads in turn: how much of the guest's work this round knows of. Read before the
+    // write pointer, so work that comes in between is only counted as not done yet.
+    uint64_t turns_seen = turns::On() ? turns::GpuSeen() : 0;
     uint32_t write_ptr_index = write_ptr_index_.load();
     if (write_ptr_index == 0xBAADF00D || read_ptr_index_ == write_ptr_index) {
       SCOPE_profile_cpu_i("gpu", "rex::graphics::CommandProcessor::Stall");
@@ -614,7 +623,9 @@ void CommandProcessor::WorkerThreadMain() {
       while (worker_running_ && !has_pending_fns_.load(std::memory_order_acquire) &&
              !HasReadBackRequest() && ring_generation_.load() == ring_generation_seen_ &&
              (write_ptr_index == 0xBAADF00D || read_ptr_index_ == write_ptr_index)) {
+        if (turns::On()) turns::GpuDone(turns_seen);
         rex::thread::Wait(write_ptr_index_event_.get(), REX_PLATFORM_WIN32);
+        if (turns::On()) turns_seen = turns::GpuSeen();
         write_ptr_index = write_ptr_index_.load();
       }
       ReturnFromWait();
@@ -634,6 +645,8 @@ void CommandProcessor::WorkerThreadMain() {
       }
     }
     assert_true(read_ptr_index_ != write_ptr_index);
+
+    if (turns::On()) turns::GpuBegin();
 
     // Execute. Note that we handle wraparound transparently.
     read_ptr_index_ = ExecutePrimaryBuffer(read_ptr_index_, write_ptr_index);
@@ -720,6 +733,7 @@ void CommandProcessor::InitializeRingBuffer(uint32_t ptr, uint32_t size_log2) {
   // its read pointer to 0 when it sees the new generation (it owns that pointer).
   write_ptr_index_ = 0xBAADF00D;
   ring_generation_.fetch_add(1);
+  if (rex::thread::turns::On()) rex::thread::turns::GpuSubmitted();
   write_ptr_index_event_->Set();
 }
 
@@ -735,6 +749,7 @@ void CommandProcessor::EnableReadPointerWriteBack(uint32_t ptr, uint32_t block_s
 
 void CommandProcessor::UpdateWritePointer(uint32_t value) {
   write_ptr_index_ = value;
+  if (rex::thread::turns::On()) rex::thread::turns::GpuSubmitted();
   write_ptr_index_event_->Set();
 }
 
@@ -1473,7 +1488,14 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
         ServeReadBackRequest();
       }
       // Wait.
-      if (wait >= 0x100) {
+      if (rex::thread::turns::On()) {
+        // Guest threads in turn: nothing changes before a guest thread had a turn.
+        rex::thread::turns::GpuStall();
+        rex::thread::SyncMemory();
+        if (!worker_running_) {
+          return false;
+        }
+      } else if (wait >= 0x100) {
         PrepareForWait();
         if (!REXCVAR_GET(vsync)) {
           // User wants it fast and dangerous.

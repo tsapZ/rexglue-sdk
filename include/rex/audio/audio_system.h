@@ -61,6 +61,7 @@ class AudioSystem : public system::IAudioSystem {
   virtual void Initialize();
 
   void WorkerThreadMain();
+  void WorkerTurns();
 
   virtual X_STATUS CreateDriver(size_t index, rex::thread::Semaphore* semaphore,
                                 AudioDriver** out_driver) = 0;
@@ -94,6 +95,7 @@ class AudioSystem : public system::IAudioSystem {
   rex::thread::WaitHandle* wait_handles_[kMaximumClientCount + 1];
 
   bool paused_ = false;
+  bool pause_told_ = false;  // WorkerTurns
   rex::thread::Fence pause_fence_;
   std::unique_ptr<rex::thread::Event> resume_event_;
 };

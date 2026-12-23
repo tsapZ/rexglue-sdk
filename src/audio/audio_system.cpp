@@ -18,6 +18,7 @@
 #include <rex/audio/flags.h>
 #include <rex/audio/xma/decoder.h>
 #include <rex/dbg.h>
+#include <rex/chrono/clock.h>
 #include <rex/logging.h>
 #include <rex/math.h>
 #include <rex/memory/ring_buffer.h>
@@ -25,6 +26,7 @@
 #include <rex/string/buffer.h>
 #include <rex/system/thread_state.h>
 #include <rex/thread.h>
+#include <rex/thread/guest_turns.h>
 #include <rex/cvar.h>
 
 REXCVAR_DEFINE_INT32(
@@ -96,6 +98,7 @@ X_STATUS AudioSystem::Setup(system::KernelState* kernel_state) {
   }
 
   worker_running_ = true;
+  if (rex::thread::turns::On()) rex::thread::turns::ExpectHelper();
   worker_thread_ = system::object_ref<system::XHostThread>(
       new system::XHostThread(kernel_state, 128 * 1024, 0, [this]() {
         WorkerThreadMain();
@@ -108,9 +111,40 @@ X_STATUS AudioSystem::Setup(system::KernelState* kernel_state) {
   return X_STATUS_SUCCESS;
 }
 
+// Guest threads in turn: the game's mixer runs once for every block's playing time on the counted
+// clock, not when the sound output asks. A new client first gets as many calls as it may queue, as
+// without the mode. What the output has no room for is dropped (SubmitFrame).
+void AudioSystem::WorkerTurns() {
+  namespace turns = rex::thread::turns;
+  turns::HelperBegin();
+  const uint64_t start = chrono::Clock::QueryGuestTickCount();
+  bool known[kMaximumClientCount] = {};
+  for (uint64_t block = 1; worker_running_ && turns::On(); ++block) {
+    turns::HelperDelayUntil(start + block * 256 * turns::kTicksPerSecond / 48000);
+    if (paused_ && !pause_told_) {
+      pause_told_ = true;
+      pause_fence_.Signal();
+    }
+    if (paused_) continue;
+    pause_told_ = false;
+    for (size_t i = 0; i < kMaximumClientCount; ++i) {
+      for (uint32_t calls = clients_[i].in_use && !known[i] ? queued_frames_ : 1; calls; --calls) {
+        if (!worker_running_ || !turns::On()) return;
+        // Read anew each time: the callback before may have ended the client.
+        known[i] = clients_[i].in_use;
+        if (!known[i] || !clients_[i].callback) break;
+        uint64_t args[] = {clients_[i].wrapped_callback_arg};
+        function_dispatcher_->Execute(worker_thread_->thread_state(), clients_[i].callback, args,
+                                      rex::countof(args));
+      }
+    }
+  }
+}
+
 void AudioSystem::WorkerThreadMain() {
   // Initialize driver and ringbuffer.
   Initialize();
+  if (rex::thread::turns::On()) WorkerTurns();
 
   // How long the guest's mixer takes for one block of sound (256 samples at 48 kHz, 5.33 ms of playing time). The
   // endpoint's gaps alone (sdl_audio_driver.cpp) don't show a mixer that is only just fast enough, which stutters as
@@ -321,6 +355,12 @@ void AudioSystem::SubmitFrame(size_t index, uint32_t samples_ptr) {
   auto global_lock = global_critical_region_.Acquire();
   assert_true(index < kMaximumClientCount);
   assert_true(clients_[index].driver != NULL);
+  // In turn nobody asked for this block: it needs a free place first.
+  if (rex::thread::turns::On() &&
+      rex::thread::Wait(client_semaphores_[index].get(), false, std::chrono::milliseconds(0)) !=
+          rex::thread::WaitResult::kSuccess) {
+    return;
+  }
   (clients_[index].driver)->SubmitFrame(samples_ptr);
 }
 

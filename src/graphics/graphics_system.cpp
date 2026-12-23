@@ -29,6 +29,7 @@
 #include <rex/stream.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/xthread.h>
+#include <rex/thread/guest_turns.h>
 #include <rex/ui/graphics_provider.h>
 #include <rex/ui/window.h>
 #include <rex/ui/windowed_app_context.h>
@@ -164,6 +165,7 @@ X_STATUS GraphicsSystem::SetupGuestGpu(runtime::FunctionDispatcher* function_dis
   // sped up simulation, and setting frame_rate_limit instead did nothing to fix it, since that
   // cvar only throttles host present and this thread never looked at it.
   vsync_worker_running_ = true;
+  if (rex::thread::turns::On()) rex::thread::turns::ExpectHelper();
   vsync_worker_thread_ = system::object_ref<system::XHostThread>(
       new system::XHostThread(kernel_state_, 128 * 1024, 0, [this]() {
         system::X_VIDEO_MODE video_mode;
@@ -173,8 +175,7 @@ X_STATUS GraphicsSystem::SetupGuestGpu(runtime::FunctionDispatcher* function_dis
         constexpr auto kRateCheckInterval = std::chrono::milliseconds(20);
         const uint64_t guest_tick_frequency = chrono::Clock::guest_tick_frequency();
         const uint64_t host_tick_frequency = chrono::Clock::QueryHostTickFrequency();
-        uint64_t last_frame_time = chrono::Clock::QueryGuestTickCount();
-        while (vsync_worker_running_) {
+        const auto interval_now = [&]() {
           // If frame_rate_limit asks for more than the configured video_mode_refresh_rate, raise
           // the guest vblank rate to match automatically -- otherwise this thread would still only
           // mark vblank at the old (lower) rate, silently capping anything paced off vblank
@@ -191,8 +192,22 @@ X_STATUS GraphicsSystem::SetupGuestGpu(runtime::FunctionDispatcher* function_dis
           // guest_vblank_rate (above): a faster vblank for a game that paces by real time.
           refresh_rate_hz =
               std::max(refresh_rate_hz, std::min(REXCVAR_GET(guest_vblank_rate), 1000.0));
-          const uint64_t interval_ticks =
-              std::max(uint64_t(1), uint64_t(double(guest_tick_frequency) / refresh_rate_hz));
+          return std::max(uint64_t(1), uint64_t(double(guest_tick_frequency) / refresh_rate_hz));
+        };
+        if (rex::thread::turns::On()) {
+          // Guest threads in turn: a vblank at every multiple of the counted time, in this
+          // thread's own turn.
+          rex::thread::turns::HelperBegin();
+          uint64_t due = chrono::Clock::QueryGuestTickCount();
+          while (vsync_worker_running_ && rex::thread::turns::On()) {
+            due += interval_now();
+            rex::thread::turns::HelperDelayUntil(due);
+            if (vsync_worker_running_ && rex::thread::turns::On()) MarkVblank();
+          }
+        }
+        uint64_t last_frame_time = chrono::Clock::QueryGuestTickCount();
+        while (vsync_worker_running_) {
+          const uint64_t interval_ticks = interval_now();
           const auto host_now = HostClock::now();
           const uint64_t current_time = chrono::Clock::QueryGuestTickCount();
           while (current_time - last_frame_time >= interval_ticks) {
