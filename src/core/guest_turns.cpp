@@ -385,8 +385,7 @@ struct Baton {
         gpu_stalled ? ", stalled" : "", gpu_open ? ", open" : "", draining ? ", draining" : "", gpu_late ? ", late" : "");
     for (const Record* r : records) {
       if (r->state == State::kEnded) continue;
-      text += fmt::format("
-  thread {:X} lane {} priority {} state {} reason {} suspends {}{}{}", r->id, int(r->lane), r->priority,
+      text += fmt::format("\n  thread {:X} lane {} priority {} state {} reason {} suspends {}{}{}", r->id, int(r->lane), r->priority,
                           int(r->state), int(r->reason), r->suspends, r->passed ? " passed" : "", r->alertable ? " alertable" : "");
       if (r->state != State::kWaiting) continue;
       if (r->due != kNever) text += fmt::format(" due in {} ms", int64_t(r->due - order.now()) / int64_t(kTicksPerMs));
