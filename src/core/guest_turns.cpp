@@ -128,6 +128,10 @@ struct Baton {
   Real::time_point watched_since{};
   uintptr_t pc_low = 0, pc_high = 0;
   std::set<uintptr_t> told;
+  // Its look at frames that do not end (WatchFrames).
+  uint64_t still_frame = 0, still_serial = 0, still_now = 0;
+  Real::time_point still_since{};
+  int still_told = 0;
 
   void Wake(Record& r) {
     r.go.store(1, std::memory_order_release);
@@ -362,10 +366,48 @@ struct Baton {
     return "an unknown place";
   }
 
+  // Five seconds without the end of a frame: who waits for what, a few times in a run. A hang where nobody keeps the turn has no other sign.
+  void WatchFrames(Lock& lock) {
+    const auto time = Real::now();
+    if (stats.frame != still_frame || !started) {
+      still_frame = stats.frame;
+      still_since = time;
+      still_serial = serial;
+      still_now = order.now();
+      return;
+    }
+    if (time - still_since < std::chrono::seconds(5) || still_told >= 4) return;
+    ++still_told;
+    std::string text = fmt::format(
+        "guest_threads_in_turn: no frame ended for 5 s after frame {}; meanwhile {} turns given, {} ms of guest time; "
+        "gpu {} of {} done{}{}{}{}",
+        stats.frame, serial - still_serial, (order.now() - still_now) / kTicksPerMs, gpu_done, gpu_submitted,
+        gpu_stalled ? ", stalled" : "", gpu_open ? ", open" : "", draining ? ", draining" : "", gpu_late ? ", late" : "");
+    for (const Record* r : records) {
+      if (r->state == State::kEnded) continue;
+      text += fmt::format("
+  thread {:X} lane {} priority {} state {} reason {} suspends {}{}{}", r->id, int(r->lane), r->priority,
+                          int(r->state), int(r->reason), r->suspends, r->passed ? " passed" : "", r->alertable ? " alertable" : "");
+      if (r->state != State::kWaiting) continue;
+      if (r->due != kNever) text += fmt::format(" due in {} ms", int64_t(r->due - order.now()) / int64_t(kTicksPerMs));
+      for (const Object* o : r->objects) {
+        text += fmt::format(" [kind {} count {} waiters {}{}]", int(o->kind), o->count, o->waiters,
+                            o->owner ? fmt::format(" owner {:X}", o->owner->id) : std::string());
+      }
+    }
+    still_since = time;
+    still_serial = serial;
+    still_now = order.now();
+    lock.unlock();
+    REXLOG_WARN("{}", text);
+    lock.lock();
+  }
+
   void Keep() {
     rex::thread::set_current_thread_name("Guest Turns");
     Lock lock(mutex);
     while (!free) {
+      WatchFrames(lock);
       if (order.running()) {
         const int32_t stuck_ms = REXCVAR_GET(guest_turns_stuck_ms);
         const int look_ms = std::clamp(stuck_ms / 5, 10, 50);
