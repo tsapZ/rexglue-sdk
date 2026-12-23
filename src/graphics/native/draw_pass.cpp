@@ -655,6 +655,36 @@ bool DrawBindings::Initialize(uint32_t shared_count, uint32_t vertex_image_count
   return vk.vkCreatePipelineLayout(handle, &info, nullptr, &pipeline_layout) == VK_SUCCESS;
 }
 
+DrawBindings* GetOrCreateDrawBindings(const ui::vulkan::VulkanDevice& device,
+                                      DrawBindingCache& cache,
+                                      const std::array<uint32_t, 5>& key) {
+  if (DrawBindings* const found = cache.FindOrNull(key)) {
+    return found;
+  }
+  auto layout = std::make_unique<DrawBindings>(device);
+  const VkDescriptorSetLayout set0_shared = cache.shared_set0_count == key[0]
+                                                ? cache.shared_set0_layout
+                                                : VkDescriptorSetLayout(VK_NULL_HANDLE);
+  if (!layout->Initialize(key[0], key[1], key[2], key[3], key[4], set0_shared,
+                          cache.shared_set1_layout)) {
+    return nullptr;
+  }
+  if (cache.shared_set0_layout == VK_NULL_HANDLE) {
+    cache.layout_device = &device;
+    cache.shared_set0_layout = layout->layouts[0];
+    cache.shared_set0_count = key[0];
+    cache.shared_set0_pool = std::move(layout->pools[0]);
+    layout->owns_prefix_layouts[0] = false;
+  }
+  if (cache.shared_set1_layout == VK_NULL_HANDLE) {
+    cache.layout_device = &device;
+    cache.shared_set1_layout = layout->layouts[1];
+    cache.shared_set1_pool = std::move(layout->pools[1]);
+    layout->owns_prefix_layouts[1] = false;
+  }
+  return cache.Insert(key, std::move(layout));
+}
+
 DrawPass::DrawPass(DrawPass&& other) noexcept
     : device_(other.device_), allocator_(other.allocator_) {
   *this = std::move(other);
@@ -831,30 +861,9 @@ bool DrawPass::Initialize(const DrawInput& input, const IndexBinding& index_bind
   binding_cache_ = &binding_cache;
   set0_from_cache_ = false;
   set1_from_cache_ = false;
-  bindings_ = binding_cache.FindOrNull(binding_key);
+  bindings_ = GetOrCreateDrawBindings(*device_, binding_cache, binding_key);
   if (!bindings_) {
-    auto layout = std::make_unique<DrawBindings>(*device_);
-    const VkDescriptorSetLayout set0_shared =
-        binding_cache.shared_set0_count == binding_key[0] ? binding_cache.shared_set0_layout
-                                                          : VkDescriptorSetLayout(VK_NULL_HANDLE);
-    if (!layout->Initialize(binding_key[0], binding_key[1], binding_key[2], binding_key[3],
-                            binding_key[4], set0_shared, binding_cache.shared_set1_layout)) {
-      return false;
-    }
-    if (binding_cache.shared_set0_layout == VK_NULL_HANDLE) {
-      binding_cache.layout_device = device_;
-      binding_cache.shared_set0_layout = layout->layouts[0];
-      binding_cache.shared_set0_count = binding_key[0];
-      binding_cache.shared_set0_pool = std::move(layout->pools[0]);
-      layout->owns_prefix_layouts[0] = false;
-    }
-    if (binding_cache.shared_set1_layout == VK_NULL_HANDLE) {
-      binding_cache.layout_device = device_;
-      binding_cache.shared_set1_layout = layout->layouts[1];
-      binding_cache.shared_set1_pool = std::move(layout->pools[1]);
-      layout->owns_prefix_layouts[1] = false;
-    }
-    bindings_ = binding_cache.Insert(binding_key, std::move(layout));
+    return false;
   }
   if (shared_vertex_buffer != VK_NULL_HANDLE) {
     sets_[0] = (shared_buffer_count == binding_cache.shared_set0_count &&
@@ -1200,54 +1209,22 @@ bool DrawPass::Initialize(const DrawInput& input, const IndexBinding& index_bind
     return false;
   }
 
-  const auto& depth = input.depth_stencil;
-  const auto& front = depth.front;
-  const auto& back = depth.back;
-  DrawPipelineKey key{};
-  key.vertex = &vertex;
-  key.pixel = pixel;
-  key.state0 = (uint64_t(input.topology) & 0xFu) |
-               (uint64_t(input.primitive_restart != 0) << 4) |
-               ((uint64_t(input.cull) & 0x3u) << 5) |
-               ((uint64_t(input.front_face) & 0x1u) << 7) |
-               ((uint64_t(input.color_count) & 0x7u) << 8) |
-               ((uint64_t(input.samples) & 0xFu) << 11) |
-               (uint64_t(depth.depthTestEnable != 0) << 15) |
-               (uint64_t(depth.depthWriteEnable != 0) << 16) |
-               ((uint64_t(depth.depthCompareOp) & 0x7u) << 17) |
-               (uint64_t(depth.stencilTestEnable != 0) << 20) |
-               ((uint64_t(front.failOp) & 0x7u) << 21) |
-               ((uint64_t(front.passOp) & 0x7u) << 24) |
-               ((uint64_t(front.depthFailOp) & 0x7u) << 27) |
-               ((uint64_t(front.compareOp) & 0x7u) << 30) |
-               ((uint64_t(back.failOp) & 0x7u) << 33) |
-               ((uint64_t(back.passOp) & 0x7u) << 36) |
-               ((uint64_t(back.depthFailOp) & 0x7u) << 39) |
-               ((uint64_t(back.compareOp) & 0x7u) << 42) |
-               ((uint64_t(shared_buffer_count) & 0x3Fu) << 45) |
-               (uint64_t(input.edram_depth_clear_color != 0) << 51) |
-               (uint64_t(input.depth_clamp_enable != 0) << 52) |
-               (uint64_t(input.rasterizer_discard != 0) << 53) |
-               (uint64_t(edram_clear_uint_shader_ != EdramClearColorUintShader::kNone) << 54);
-  key.state1 = uint64_t(uint32_t(input.depth_format));
-  for (uint32_t i = 0; i < input.color_count; ++i) {
-    const auto& color = input.blend[i];
-    key.colors[i] = (uint64_t(uint32_t(input.color_formats[i])) & 0xFFFFu) |
-                    (uint64_t(color.blendEnable != 0) << 16) |
-                    ((uint64_t(color.srcColorBlendFactor) & 0x1Fu) << 17) |
-                    ((uint64_t(color.dstColorBlendFactor) & 0x1Fu) << 22) |
-                    ((uint64_t(color.colorBlendOp) & 0x7u) << 27) |
-                    ((uint64_t(color.srcAlphaBlendFactor) & 0x1Fu) << 30) |
-                    ((uint64_t(color.dstAlphaBlendFactor) & 0x1Fu) << 35) |
-                    ((uint64_t(color.alphaBlendOp) & 0x7u) << 40) |
-                    ((uint64_t(color.colorWriteMask) & 0xFu) << 43);
-  }
+  const DrawPipelineKey key =
+      MakeDrawPipelineKey(input, vertex, pixel, shared_buffer_count, edram_clear_uint_shader_);
   PendingPipeline* const cached = pipelines.FindOrNull(key);
   if (cached && !(cached->Failed() && cached->CanRetryAtFrame(frame_serial))) {
     // Ready, or still being created for an earlier draw with the same key: reused rather than
     // created again, and waited for when this draw is recorded. A failed entry is created again
     // a few times before its failure is kept, but only on a frame after the attempt was made, so
     // a draw on the same frame reuses the failed entry and is skipped.
+    if (cached->preloaded) {
+      // The first draw with a stored pipeline: if it still waits for its turn, it goes ahead of
+      // the ones no draw has asked for.
+      cached->preloaded = false;
+      if (pipeline_creation) {
+        pipeline_creation->Promote(*cached);
+      }
+    }
     pending_pipeline_ = cached;
     ops_guard.committed = true;
     return true;
@@ -1283,21 +1260,8 @@ bool DrawPass::Initialize(const DrawInput& input, const IndexBinding& index_bind
     // creation moved to threads. Nothing is cached: the key is tried again by the next draw.
     return false;
   }
-  job->assembly.topology = input.topology;
-  job->assembly.primitiveRestartEnable = input.primitive_restart;
-  job->raster.depthClampEnable = input.depth_clamp_enable ? VK_TRUE : VK_FALSE;
-  job->raster.rasterizerDiscardEnable = input.rasterizer_discard ? VK_TRUE : VK_FALSE;
-  job->raster.depthBiasEnable = depth_bias_enable_ ? VK_TRUE : VK_FALSE;
-  job->raster.frontFace = input.front_face;
-  job->raster.cullMode = input.cull;
-  job->multisample.rasterizationSamples = input.samples;
-  job->depth_stencil = input.depth_stencil;
-  job->attachments = input.blend;
-  job->blend.attachmentCount = input.color_count;
-  job->color_formats = input.color_formats;
-  job->rendering.colorAttachmentCount = input.color_count;
-  job->rendering.depthAttachmentFormat = input.depth_format;
-  job->rendering.stencilAttachmentFormat = input.depth_format;
+  // The same state as when the pipeline is created from the stored list.
+  job->SetStateFromKey();
   // The pointers in the create-info point into the job, which the cache keeps alive until the
   // pipeline cache is cleared, so the job can be handed to a creation thread.
   job->attempt = cached ? cached->attempt + 1 : 0;

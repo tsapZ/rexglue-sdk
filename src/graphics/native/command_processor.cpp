@@ -537,6 +537,11 @@ void NativeCommandProcessor::LogFrameStats(const FrameStats& stats, uint64_t fra
 }
 
 void NativeCommandProcessor::DestroyCachedPipelines() {
+  if (pipeline_creation_) {
+    // Nobody will draw with the stored pipelines that are not made yet.
+    pipeline_creation_->DropPreloads();
+  }
+  preload_start_.reset();
   // A creation thread reads the pipeline cache and the layouts of the bindings through its job;
   // let every accepted job finish before any of that is destroyed. The queue itself stays alive
   // (this is not a shutdown), so pipelines can be created again for the next title or after a
@@ -613,6 +618,7 @@ void NativeCommandProcessor::ShutdownContext() {
   target_cache_.reset();
   texture_cache_.reset();
   SavePipelineCache();
+  pipeline_storage_.Close();
   {
     std::lock_guard<std::shared_timed_mutex> lock(pipeline_cache_mutex_);
     pipeline_cache_path_.clear();
@@ -687,9 +693,16 @@ void NativeCommandProcessor::InitializeShaderStorage(const std::filesystem::path
   SavePipelineCache();
   // A merge's destination needs external synchronization and the jobs read the cache, the
   // layouts and the shader binaries. This thread is the only producer of jobs and is here, so
-  // waiting once is enough; the exclusive lock below then keeps FlushShaderStorage's data read
-  // and this merge from overlapping.
+  // waiting once is enough; the exclusive lock then keeps FlushShaderStorage's data read and the
+  // merge from overlapping.
   WaitForPipelineJobs();
+  LoadPipelineCache(cache_root, title_id);
+  // With the cache loaded, most of these only have to be looked up in it.
+  PreloadStoredPipelines(cache_root, title_id);
+}
+
+void NativeCommandProcessor::LoadPipelineCache(const std::filesystem::path& cache_root,
+                                               uint32_t title_id) {
   // The path is read by FlushShaderStorage on the UI thread, and the merge target is the cache
   // pipeline creation uses, so both change under the cache mutex.
   std::lock_guard<std::shared_timed_mutex> lock(pipeline_cache_mutex_);
@@ -743,6 +756,137 @@ void NativeCommandProcessor::InitializeShaderStorage(const std::filesystem::path
                 pipeline_cache_path_.string());
   }
   vk.vkDestroyPipelineCache(device, stored, nullptr);
+}
+
+void NativeCommandProcessor::PreloadStoredPipelines(const std::filesystem::path& cache_root,
+                                                    uint32_t title_id) {
+  const auto start = std::chrono::steady_clock::now();
+  const auto& properties = vulkan_device_->properties();
+  PipelineStorage::Contents stored;
+  pipeline_storage_.Open(cache_root, title_id,
+                         {SpirvShaderTranslator::Modification::kVersion, properties.vendorID,
+                          properties.deviceID},
+                         stored);
+  // Without creation threads this thread would make them all before the game starts.
+  if (stored.pipelines.empty() || !pipeline_creation_) {
+    return;
+  }
+  std::unordered_map<uint64_t, SpirvShader*> shaders;
+  for (const StoredShader& shader : stored.shaders) {
+    shaders.emplace(shader.hash, FindOrCreateShader(shader.type, shader.hash, shader.ucode.data(),
+                                                    uint32_t(shader.ucode.size())));
+  }
+  string::StringBuffer disassembly;
+  uint32_t translated = 0;
+  const auto translate = [&](uint64_t hash, uint64_t modification) -> const Shader::Translation* {
+    const auto found = shaders.find(hash);
+    if (found == shaders.end()) {
+      return nullptr;
+    }
+    SpirvShader& shader = *found->second;
+    if (!shader.is_ucode_analyzed()) {
+      shader.AnalyzeUcode(disassembly);
+    }
+    auto* translation = shader.GetOrCreateTranslation(modification);
+    if (!translation->is_translated()) {
+      ++translated;
+      translator_->TranslateAnalyzedShader(*translation);
+    }
+    return translation->is_valid() ? translation : nullptr;
+  };
+  const uint32_t shared_count = uint32_t(1) << translator_->GetSharedMemoryStorageBufferCountLog2();
+  size_t queued = 0;
+  for (const StoredPipeline& pipeline : stored.pipelines) {
+    if (!IsStoredPipelineUsable(pipeline.state0, shared_count, msaa_2x_supported_)) {
+      continue;
+    }
+    const auto* vertex = translate(pipeline.vertex_hash, pipeline.vertex_modification);
+    const auto* pixel = pipeline.pixel_hash
+                            ? translate(pipeline.pixel_hash, pipeline.pixel_modification)
+                            : nullptr;
+    if (!vertex || (pipeline.pixel_hash && !pixel)) {
+      continue;
+    }
+    // The layout is the one a draw with these shaders asks for.
+    std::array<uint32_t, 4> binding_counts{};
+    const auto& vertex_shader = static_cast<const SpirvShader&>(vertex->shader());
+    binding_counts[0] = uint32_t(vertex_shader.GetTextureBindingsAfterTranslation().size());
+    binding_counts[1] = uint32_t(vertex_shader.GetSamplerBindingsAfterTranslation().size());
+    if (pixel) {
+      const auto& pixel_shader = static_cast<const SpirvShader&>(pixel->shader());
+      binding_counts[2] = uint32_t(pixel_shader.GetTextureBindingsAfterTranslation().size());
+      binding_counts[3] = uint32_t(pixel_shader.GetSamplerBindingsAfterTranslation().size());
+    }
+    if (binding_counts != pipeline.binding_counts) {
+      continue;
+    }
+    const DrawPipelineKey key{vertex, pixel, pipeline.state0, pipeline.state1, pipeline.colors};
+    if (pipelines_.FindOrNull(key)) {
+      continue;
+    }
+    DrawBindings* const bindings =
+        GetOrCreateDrawBindings(*vulkan_device_, draw_bindings_,
+                                {shared_count, binding_counts[0], binding_counts[1],
+                                 binding_counts[2], binding_counts[3]});
+    if (!bindings) {
+      continue;
+    }
+    auto job = std::make_shared<PendingPipeline>(key);
+    job->device = vulkan_device_->device();
+    job->pipeline_cache = pipeline_cache_;
+    job->layout = bindings->pipeline_layout;
+    job->stage_count = pixel ? 2 : 1;
+    job->pipeline.stageCount = job->stage_count;
+    job->pipeline.layout = job->layout;
+    if (!CopyShaderBinary(*vertex, job->vs_code) ||
+        (pixel && !CopyShaderBinary(*pixel, job->ps_code))) {
+      continue;
+    }
+    job->SetStateFromKey();
+    job->preloaded = true;
+    pipelines_.Insert(key, job);
+    pipeline_creation_->PushPreload(std::move(job));
+    ++queued;
+  }
+  if (queued) {
+    preload_start_ = std::chrono::steady_clock::now();
+  }
+  REXGPU_INFO(
+      "Native Vulkan: creating {} of {} stored pipelines ahead of the draws, {} shaders translated "
+      "in {} ms",
+      queued, stored.pipelines.size(), translated,
+      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
+                                                            start)
+          .count());
+}
+
+void NativeCommandProcessor::StorePipeline(const DrawPipelineKey& key, const DrawInput& input,
+                                           const Shader::Translation& vertex,
+                                           const Shader::Translation* pixel) {
+  StoredPipeline stored;
+  stored.vertex_hash = vertex.shader().ucode_data_hash();
+  stored.vertex_modification = vertex.modification();
+  if (pixel) {
+    stored.pixel_hash = pixel->shader().ucode_data_hash();
+    stored.pixel_modification = pixel->modification();
+  }
+  stored.state0 = key.state0;
+  stored.state1 = key.state1;
+  stored.colors = key.colors;
+  stored.binding_counts = {uint32_t(input.vertex_texture_bindings.size()),
+                           uint32_t(input.vertex_samplers.size()),
+                           uint32_t(input.texture_bindings.size()),
+                           uint32_t(input.samplers.size())};
+  const auto get_ucode = [](const Shader& shader) {
+    return PipelineStorage::ShaderUcode{shader.type(), shader.ucode_data_hash(),
+                                        std::span(shader.ucode_data())};
+  };
+  if (pixel) {
+    const auto pixel_ucode = get_ucode(pixel->shader());
+    pipeline_storage_.Add(stored, get_ucode(vertex.shader()), &pixel_ucode);
+  } else {
+    pipeline_storage_.Add(stored, get_ucode(vertex.shader()), nullptr);
+  }
 }
 
 namespace {
@@ -857,6 +1001,7 @@ void NativeCommandProcessor::SavePipelineCache(bool background) {
     // exhaustion), the swap must still complete; the next attempt is backed off by IssueSwap.
     try {
       pipeline_cache_writer_ = std::async(std::launch::async, [this] {
+        pipeline_storage_.Flush();
         std::unique_lock<std::shared_timed_mutex> cache_lock(pipeline_cache_mutex_,
                                                              std::try_to_lock);
         if (!cache_lock.owns_lock()) {
@@ -869,6 +1014,7 @@ void NativeCommandProcessor::SavePipelineCache(bool background) {
     }
     return;
   }
+  pipeline_storage_.Flush();
   // Synchronous: the background write is joined, so the data can be read and written here.
   std::unique_lock<std::shared_timed_mutex> cache_lock(pipeline_cache_mutex_);
   WritePipelineCacheLocked(cache_lock, false);
@@ -882,6 +1028,7 @@ void NativeCommandProcessor::FlushShaderStorage() {
   if (pipeline_cache_writer_.valid()) {
     pipeline_cache_writer_.get();
   }
+  pipeline_storage_.Flush();
   std::unique_lock<std::shared_timed_mutex> cache_lock(pipeline_cache_mutex_,
                                                        std::chrono::milliseconds(250));
   if (!cache_lock.owns_lock()) {
@@ -1063,30 +1210,33 @@ Shader* NativeCommandProcessor::LoadShader(xenos::ShaderType shader_type,
       return last_shader_[stage];
     }
   }
-  const uint64_t hash = XXH3_64bits(host_address, byte_count);
+  auto* ptr = FindOrCreateShader(shader_type, XXH3_64bits(host_address, byte_count), host_address,
+                                 dword_count);
+  if (cacheable_addr) {
+    register_cached_shader(ptr);
+  }
+  return ptr;
+}
+
+SpirvShader* NativeCommandProcessor::FindOrCreateShader(xenos::ShaderType type, uint64_t hash,
+                                                        const uint32_t* ucode,
+                                                        uint32_t dword_count) {
   const auto [first, last] = shaders_.equal_range(hash);
   for (auto it = first; it != last; ++it) {
     auto& shader = *it->second;
-    if (shader.type() == shader_type && shader.ucode_dword_count() == dword_count &&
-        std::equal(shader.ucode_data().begin(), shader.ucode_data().end(), host_address,
+    if (shader.type() == type && shader.ucode_dword_count() == dword_count &&
+        std::equal(shader.ucode_data().begin(), shader.ucode_data().end(), ucode,
                    [](uint32_t cached, uint32_t guest) {
                      if constexpr (std::endian::native == std::endian::little) {
                        return cached == rex::byte_swap(guest);
                      }
                      return cached == guest;
                    })) {
-      if (cacheable_addr) {
-        register_cached_shader(&shader);
-      }
       return &shader;
     }
   }
-  auto shader = std::make_unique<SpirvShader>(shader_type, hash, host_address, dword_count);
-  auto* ptr = shaders_.emplace(hash, std::move(shader))->second.get();
-  if (cacheable_addr) {
-    register_cached_shader(ptr);
-  }
-  return ptr;
+  return shaders_.emplace(hash, std::make_unique<SpirvShader>(type, hash, ucode, dword_count))
+      ->second.get();
 }
 
 std::span<const uint8_t> NativeCommandProcessor::ReadPhysical(uint32_t address, size_t size) {
@@ -2652,6 +2802,7 @@ size_t NativeCommandProcessor::AddPendingPass(const DrawInput& input,
                                               const PreuploadedConstants* preuploaded_constants) {
   auto& pass = pending_passes_.emplace_back(*vulkan_device_, vma_allocator_);
   const uint32_t shared_count = uint32_t(1) << translator_->GetSharedMemoryStorageBufferCountLog2();
+  const size_t pipeline_count = pipelines_.size();
   if (!pass.Initialize(input, index_binding, inline_indices, vertex, pixel, shared_count,
                        pipeline_cache_, pipelines_, draw_bindings_, *draw_uploads_, clock_.next,
                        clock_.retired, guest_frame_count() + 1,
@@ -2660,6 +2811,10 @@ size_t NativeCommandProcessor::AddPendingPass(const DrawInput& input,
                        depth_resolve_.get(), &pending_texture_ops_)) {
     pending_passes_.pop_back();
     return SIZE_MAX;
+  }
+  // The clears of aliased EDRAM have a fragment shader of the renderer's own and are few.
+  if (pipelines_.size() != pipeline_count && !input.edram_depth_clear_color) {
+    StorePipeline(pass.pending_pipeline()->key, input, vertex, pixel);
   }
   return pending_passes_.size() - 1;
 }
@@ -5047,6 +5202,13 @@ void NativeCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t width,
   // Creation threads compile while the next frame is queued: count what finished, without
   // waiting for the jobs the frame that is starting will need.
   TakePipelineStats();
+  if (preload_start_ && pipeline_creation_ && pipeline_creation_->PreloadsDone()) {
+    REXGPU_INFO("Native Vulkan: the stored pipelines were ready after {:.1f} s, at frame {}",
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - *preload_start_)
+                    .count(),
+                guest_frame_count());
+    preload_start_.reset();
+  }
   if (index_cache_ && (guest_frame_count() % 60) == 0) {
     index_cache_->ClearRecentInvalidations();
   }

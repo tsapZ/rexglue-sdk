@@ -74,6 +74,12 @@ struct PendingPipeline {
   // Frame serial of the attempt above; a retry waits for a later frame so the attempts are spread
   // out instead of all being spent in the frame that first saw the failure.
   uint64_t attempt_frame = 0;
+  // Made from the stored list and not drawn with yet. Only the thread issuing draws uses it.
+  bool preloaded = false;
+
+  // Fills the create-info with the state the key describes. The shaders, the layout and the cache
+  // are not part of it.
+  void SetStateFromKey();
 
   // Creation. Begin is called by the creation thread (or by the recording thread in synchronous
   // mode); Complete publishes the result and wakes every waiter.
@@ -190,8 +196,11 @@ void CreatePendingPipelineJob(const ui::vulkan::VulkanDevice& vulkan_device, Pen
                               std::shared_timed_mutex* pipeline_cache_mutex);
 
 // A small pool of threads creating graphics pipelines. Jobs are independent; a job is run by
-// exactly one thread, so creation calls never wait for each other. WaitAll only waits for the
-// jobs it has accepted, and the destructor drains them before returning.
+// exactly one thread, so creation calls never wait for each other. The pipelines of draws come
+// before the ones created ahead of them from the stored list, and one thread (if there are more)
+// never takes one of the latter, so a draw does not wait for a long creation nobody needs yet.
+// WaitAll only waits for the jobs it has accepted, and the destructor drains the ones of draws
+// before returning.
 class PipelineCreationQueue {
  public:
   // Called with a job taken from the queue. Jobs must call PendingPipeline::Complete exactly
@@ -207,19 +216,36 @@ class PipelineCreationQueue {
   size_t thread_count() const { return threads_.size(); }
 
   void Push(std::shared_ptr<PendingPipeline> job);
+  // Queues a pipeline no draw needs yet.
+  void PushPreload(std::shared_ptr<PendingPipeline> job);
+  // A draw needs this one now: moves it behind the other draws' jobs if it is still waiting among
+  // the preloads.
+  void Promote(const PendingPipeline& job);
+  // Fails the preloads that were not started, so nobody waits for them any more.
+  void DropPreloads();
+  // Whether no preload is queued or running.
+  bool PreloadsDone();
   // Blocks until no job is queued or running.
   void WaitAll();
 
  private:
   void Run();
+  bool CanTakePreload() const {
+    return !preloads_.empty() &&
+           (threads_wanted_ < 2 || running_preloads_ < threads_wanted_ - 1);
+  }
 
   Creator creator_;
+  // Set before the threads start, unlike threads_.size().
+  const size_t threads_wanted_;
   std::vector<std::unique_ptr<rex::thread::Thread>> threads_;
   std::mutex mutex_;
   std::condition_variable cond_;
   std::condition_variable idle_cond_;
   std::deque<std::shared_ptr<PendingPipeline>> jobs_;
+  std::deque<std::shared_ptr<PendingPipeline>> preloads_;
   size_t running_ = 0;
+  size_t running_preloads_ = 0;
   bool stopping_ = false;
 };
 

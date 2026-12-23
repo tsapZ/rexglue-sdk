@@ -537,6 +537,85 @@ constexpr uint32_t kDepthOneWord = 0xFFFFFF00u;
 
 }  // namespace
 
+TEST_CASE("Native pipeline state comes back out of the key it is stored as", "[gpu][native]") {
+  native::DrawInput input;
+  input.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+  input.primitive_restart = true;
+  input.cull = VK_CULL_MODE_BACK_BIT;
+  input.front_face = VK_FRONT_FACE_CLOCKWISE;
+  input.samples = VK_SAMPLE_COUNT_4_BIT;
+  input.depth_clamp_enable = true;
+  input.depth_format = VK_FORMAT_D32_SFLOAT_S8_UINT;
+  auto& depth = input.depth_stencil;
+  depth.depthTestEnable = VK_TRUE;
+  depth.depthCompareOp = VK_COMPARE_OP_GREATER_OR_EQUAL;
+  depth.stencilTestEnable = VK_TRUE;
+  // The highest values of each field, and the masks and the reference, which are dynamic.
+  depth.front = {VK_STENCIL_OP_DECREMENT_AND_WRAP, VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_INVERT,
+                 VK_COMPARE_OP_ALWAYS, 1, 2, 3};
+  depth.back = {VK_STENCIL_OP_ZERO, VK_STENCIL_OP_DECREMENT_AND_WRAP, VK_STENCIL_OP_KEEP,
+                VK_COMPARE_OP_NOT_EQUAL, 4, 5, 6};
+  input.color_count = 2;
+  input.color_formats[0] = VK_FORMAT_R8G8B8A8_UNORM;
+  input.color_formats[1] = VK_FORMAT_R16G16B16A16_SFLOAT;
+  input.blend[0] = {VK_TRUE,
+                    VK_BLEND_FACTOR_SRC_ALPHA_SATURATE,
+                    VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA,
+                    VK_BLEND_OP_MAX,
+                    VK_BLEND_FACTOR_DST_ALPHA,
+                    VK_BLEND_FACTOR_CONSTANT_ALPHA,
+                    VK_BLEND_OP_REVERSE_SUBTRACT,
+                    VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_A_BIT};
+  input.blend[1].colorWriteMask = 0xF;
+
+  // Only their addresses go into the key.
+  const std::array<uint32_t, 3> ucode{};
+  Shader shader(xenos::ShaderType::kVertex, 1, ucode.data(), ucode.size());
+  const auto& translation = *shader.GetOrCreateTranslation(0);
+  const native::DrawPipelineKey key = native::MakeDrawPipelineKey(
+      input, translation, nullptr, 4, native::EdramClearColorUintShader::kNone);
+  CHECK(key.vertex == &translation);
+  CHECK(((key.state0 >> 45) & 0x3F) == 4);
+  native::PendingPipeline job(key);
+  job.SetStateFromKey();
+  CHECK(job.assembly.topology == input.topology);
+  CHECK(job.assembly.primitiveRestartEnable == VK_TRUE);
+  CHECK(job.raster.cullMode == input.cull);
+  CHECK(job.raster.frontFace == input.front_face);
+  CHECK(job.raster.depthClampEnable == VK_TRUE);
+  CHECK(job.raster.rasterizerDiscardEnable == VK_FALSE);
+  CHECK(job.raster.depthBiasEnable == VK_TRUE);
+  CHECK(job.multisample.rasterizationSamples == input.samples);
+  CHECK(job.depth_stencil.sType == depth.sType);
+  CHECK(job.depth_stencil.depthTestEnable == VK_TRUE);
+  CHECK(job.depth_stencil.depthWriteEnable == VK_FALSE);
+  CHECK(job.depth_stencil.depthCompareOp == depth.depthCompareOp);
+  CHECK(job.depth_stencil.stencilTestEnable == VK_TRUE);
+  const auto same_face = [](const VkStencilOpState& a, const VkStencilOpState& b) {
+    return a.failOp == b.failOp && a.passOp == b.passOp && a.depthFailOp == b.depthFailOp &&
+           a.compareOp == b.compareOp;
+  };
+  CHECK(same_face(job.depth_stencil.front, depth.front));
+  CHECK(same_face(job.depth_stencil.back, depth.back));
+  CHECK(job.blend.attachmentCount == 2);
+  CHECK(job.rendering.colorAttachmentCount == 2);
+  CHECK(job.rendering.depthAttachmentFormat == input.depth_format);
+  CHECK(job.rendering.stencilAttachmentFormat == input.depth_format);
+  for (uint32_t i = 0; i < 2; ++i) {
+    const auto& actual = job.attachments[i];
+    const auto& expected = input.blend[i];
+    CHECK(job.color_formats[i] == input.color_formats[i]);
+    CHECK(actual.blendEnable == expected.blendEnable);
+    CHECK(actual.srcColorBlendFactor == expected.srcColorBlendFactor);
+    CHECK(actual.dstColorBlendFactor == expected.dstColorBlendFactor);
+    CHECK(actual.colorBlendOp == expected.colorBlendOp);
+    CHECK(actual.srcAlphaBlendFactor == expected.srcAlphaBlendFactor);
+    CHECK(actual.dstAlphaBlendFactor == expected.dstAlphaBlendFactor);
+    CHECK(actual.alphaBlendOp == expected.alphaBlendOp);
+    CHECK(actual.colorWriteMask == expected.colorWriteMask);
+  }
+}
+
 TEST_CASE("Native target cache test device and 4x pitch", "[gpu][native][vulkan]") {
   REQUIRE_VULKAN();
   CHECK(xenos::GetSurfacePitchTiles(kPitch, xenos::MsaaSamples::k1X, false) == 16);

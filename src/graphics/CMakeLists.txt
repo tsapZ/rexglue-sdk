@@ -185,6 +185,7 @@ if(REXGLUE_BUILD_NATIVE_GPU)
         native/index_cache.cpp
         native/output_gamma.cpp
         native/pipeline_creation.cpp
+        native/pipeline_storage.cpp
         native/image_readback.cpp
         native/shared_vertex_memory.cpp
         native/target_cache.cpp
