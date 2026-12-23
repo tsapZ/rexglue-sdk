@@ -127,6 +127,17 @@ class Away {
   Thread* thread_ = nullptr;
 };
 
+// For a wait on the host that belongs to the order (the other copy's line, guest_turns_link): the
+// calling thread keeps its turn however long it takes, nobody goes on meanwhile, and it isn't taken
+// for stuck.
+class KeepTurn {
+ public:
+  KeepTurn();
+  ~KeepTurn();
+  KeepTurn(const KeepTurn&) = delete;
+  KeepTurn& operator=(const KeepTurn&) = delete;
+};
+
 // The GPU's command thread. Pinned (guest_turns_pin_gpu), it only works while no guest thread does:
 // when all wait or poll, and at DrainGpu(). What it writes, and its interrupts, then come at fixed
 // places. Not pinned it runs freely, and only its interrupts wait for a turn.

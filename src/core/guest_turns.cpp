@@ -126,6 +126,7 @@ struct Baton {
   // The keeper's look at a turn that doesn't end.
   uint64_t watched_serial = 0;
   Real::time_point watched_since{};
+  int keeps = 0;  // KeepTurn scopes open now
   uintptr_t pc_low = 0, pc_high = 0;
   std::set<uintptr_t> told;
   // Its look at frames that do not end (WatchFrames).
@@ -317,7 +318,7 @@ struct Baton {
     const int32_t stuck_ms = REXCVAR_GET(guest_turns_stuck_ms);
     Record* r = static_cast<Record*>(order.running());
     const auto time = Real::now();
-    if (watched_serial != serial) {
+    if (watched_serial != serial || keeps) {
       watched_serial = serial;
       watched_since = time;
       pc_low = ~uintptr_t(0);
@@ -369,7 +370,7 @@ struct Baton {
   // Five seconds without the end of a frame: who waits for what, a few times in a run. A hang where nobody keeps the turn has no other sign.
   void WatchFrames(Lock& lock) {
     const auto time = Real::now();
-    if (stats.frame != still_frame || !started) {
+    if (stats.frame != still_frame || !started || keeps) {
       still_frame = stats.frame;
       still_since = time;
       still_serial = serial;
@@ -958,6 +959,19 @@ Hold::~Hold() {
   if (b.pin_gpu && &me == b.gpu_thread) {
     b.gpu.wait(lock, [&] { return b.gpu_open || b.free; });
   }
+}
+
+KeepTurn::KeepTurn() {
+  Baton& b = B();
+  Lock lock(b.mutex);
+  ++b.keeps;
+}
+
+KeepTurn::~KeepTurn() {
+  Baton& b = B();
+  Lock lock(b.mutex);
+  --b.keeps;
+  b.watched_since = Real::now();  // the wait doesn't count
 }
 
 Away::Away() {

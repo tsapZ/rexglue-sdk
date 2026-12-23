@@ -4,6 +4,7 @@
  */
 
 #include <rex/system/guest_turns_link.h>
+#include <rex/thread/guest_turns.h>
 
 #include <algorithm>
 #include <chrono>
@@ -126,6 +127,7 @@ GuestTurnsLink* GuestTurnsLink::Get() {
       REXSYS_ERROR("guest_turns_link: host:<port> or join:<port>, not '{}'", name);
       return nullptr;
     }
+    const rex::thread::turns::KeepTurn keep;
     const int64_t s = Find(host, uint16_t(port));
     if (s < 0) {
       REXSYS_ERROR("guest_turns_link: the other copy did not come");
@@ -166,6 +168,7 @@ std::optional<std::string> GuestTurnsLink::Receive() {
       return line;
     }
     if (gone_) return std::nullopt;
+    const rex::thread::turns::KeepTurn keep;
     char part[4096];
 #if REX_PLATFORM_WIN32
     const int n = recv(SOCKET(socket_), part, sizeof(part), 0);
