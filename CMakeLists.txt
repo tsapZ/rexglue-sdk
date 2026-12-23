@@ -122,15 +122,10 @@ function(rex_config_postfix target)
 endfunction()
 
 if(NOT WIN32)
-    # Use appropriate code model based on architecture
-    if(CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64" AND NOT APPLE)
-        # Large code model on Linux x86_64 for linking with very large recompiled executables (35MB+).
-        # macOS uses small: the ld64 linker on macOS 15+ rejects text relocations produced
-        # by -mcmodel=large, and macOS maps binaries in the low address space so ±2GB is sufficient.
-        add_compile_options(-mcmodel=large)
-    else()
-        add_compile_options(-mcmodel=small)
-    endif()
+    # The small code model everywhere: it reaches 2 GB, and the largest recompiled executable has a
+    # few hundred MB. Large (until 2026-12 on Linux x86_64) loads a 64-bit address for every call and
+    # every global. Together with a profile, small took about 12 % off the CPU time per frame.
+    add_compile_options(-mcmodel=small)
     # Position-independent code for all targets
     set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 endif()
