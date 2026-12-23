@@ -1,0 +1,339 @@
+/**
+ * The log and the input of guest threads in turn (guest_turns_log.h). Everything in here runs on
+ * the thread that has the turn, so it needs no lock of its own.
+ *
+ * The log, one record a line (scripts/compare_guest_turns.py finds the first difference):
+ *   F frame time order work handovers polls lent drains outside | real ms    every frame
+ *   M frame blocks hash        guest memory, every guest_turns_log_every frames
+ *   B address hash             a 64 KB block that changed since the last M (P...: physical memory)
+ *   H thread reason time       guest_turns_log 2: every hand-over of the frame, before its F
+ * order: a running hash of who got the turn why and when. work: the same without the turns in which
+ * a thread only looked again, whose number may differ. lent, outside: see turns::Stats.
+ */
+
+#include <rex/system/guest_turns_log.h>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstring>
+#include <deque>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include <fmt/format.h>
+#include <rex/cvar.h>
+#include <rex/hash.h>
+#include <rex/logging.h>
+#include <rex/runtime.h>
+#include <rex/system/kernel_state.h>
+#include <rex/system/xmemory.h>
+#include <rex/thread/guest_turns.h>
+
+REXCVAR_DEFINE_INT32(guest_turns_log, 0, "Kernel",
+                     "guest_threads_in_turn: write a log to compare two runs by (1 = hashes for "
+                     "every frame and of guest memory, 2 = also every hand-over)")
+    .range(0, 2)
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_STRING(guest_turns_log_file, "", "Kernel",
+                      "guest_turns_log: the file (empty = guest_turns.log in the user data folder)")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_INT32(guest_turns_log_every, 30, "Kernel",
+                     "guest_turns_log: hash guest memory every so many frames (0 = never)")
+    .range(0, 100000);
+REXCVAR_DEFINE_STRING(guest_turns_input_save, "", "Kernel",
+                      "guest_threads_in_turn: save the controllers' input, by guest frame, to this "
+                      "file")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_STRING(guest_turns_input_play, "", "Kernel",
+                      "guest_threads_in_turn: play the input saved in this file instead of the "
+                      "controllers'")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
+namespace rex::system {
+namespace {
+
+namespace turns = rex::thread::turns;
+using Real = std::chrono::steady_clock;
+
+constexpr uint32_t kBlockShift = 16;
+constexpr size_t kVirtualBlocks = size_t(1) << (32 - kBlockShift);
+constexpr size_t kPhysicalBlocks = size_t(0x20000000) >> kBlockShift;
+
+uint64_t g_frame = 0;
+
+class Log {
+ public:
+  void Frame(KernelState* kernel_state) {
+    const int32_t level = REXCVAR_GET(guest_turns_log);
+    if (level <= 0) return;
+    if (!opened_) Open(kernel_state, level);
+    if (!file_) return;
+    const int32_t every = REXCVAR_GET(guest_turns_log_every);
+    const bool memory = every > 0 && g_frame % uint64_t(every) == 0;
+    // What the GPU still has to write belongs to this frame. Before the stats: it is a hand-over.
+    if (memory) turns::DrainGpu();
+    std::string out;
+    if (level >= 2) {
+      for (const turns::Handover& h : turns::TakeHandovers()) {
+        out += fmt::format("H {:X} {} {}\n", h.id, int(h.reason), h.now);
+      }
+    }
+    const turns::Stats s = turns::GetStats();
+    const auto real = Real::now();
+    const double ms = std::chrono::duration<double, std::milli>(real - last_).count();
+    last_ = real;
+    out += fmt::format("F {} {} {:016X} {:016X} {} {} {} {} {} | {:.1f}\n", g_frame, s.now,
+                       s.order_hash, s.work_hash, s.grants, s.poll_grants, s.lent, s.drains,
+                       s.outside, ms);
+    if (memory) HashMemory(*kernel_state->memory(), out);
+    file_ << out;
+    if (memory) file_.flush();
+  }
+
+ private:
+  void Open(KernelState* kernel_state, int32_t level) {
+    opened_ = true;
+    std::filesystem::path path = REXCVAR_GET(guest_turns_log_file);
+    if (path.empty()) path = kernel_state->emulator()->user_data_root() / "guest_turns.log";
+    file_.open(path, std::ios::binary | std::ios::trunc);
+    if (!file_) {
+      REXSYS_ERROR("guest_turns_log: can't write the log file");
+      return;
+    }
+    file_ << "guest_turns 1\n";
+    last_ = Real::now();
+    turns::TraceHandovers(level >= 2);
+  }
+
+  // Mixes [address, address + size) into the hashes of its blocks.
+  void Add(const uint8_t* host, uint32_t address, uint64_t size, size_t first_block) {
+    while (size) {
+      const uint32_t in_block = address & ((1u << kBlockShift) - 1);
+      const uint64_t part = std::min<uint64_t>(size, (1u << kBlockShift) - in_block);
+      uint64_t& hash = blocks_[first_block + (address >> kBlockShift)];
+      hash = XXH3_64bits_withSeed(host, size_t(part), hash ^ (in_block + 1));
+      host += part;
+      size -= part;
+      address += uint32_t(part);
+    }
+  }
+
+  template <typename F>
+  static void ForCommitted(memory::BaseHeap* heap, F&& region) {
+    if (!heap) return;
+    const uint64_t end = uint64_t(heap->heap_base()) + heap->heap_size();
+    for (uint64_t address = heap->heap_base(); address < end;) {
+      memory::HeapAllocationInfo info = {};
+      if (!heap->QueryRegionInfo(uint32_t(address), &info) || !info.region_size) return;
+      if (info.state & memory::kMemoryAllocationCommit) region(uint32_t(address), info);
+      address += info.region_size;
+    }
+  }
+
+  void HashMemory(memory::Memory& memory, std::string& out) {
+    blocks_.assign(kVirtualBlocks + kPhysicalBlocks, 0);
+    for (const uint32_t base : {0u, 0x40000000u, 0x80000000u, 0x90000000u}) {
+      ForCommitted(memory.LookupHeap(base),
+                   [&](uint32_t address, const memory::HeapAllocationInfo& info) {
+                     if (!(info.protect & memory::kMemoryProtectRead)) return;
+                     // The title's code and constants don't change, and the table of recompiled
+                     // functions behind them holds host addresses.
+                     if (base >= 0x80000000u && (!(info.protect & memory::kMemoryProtectWrite) ||
+                                                 memory.IsFunctionTable(address))) {
+                       return;
+                     }
+                     Add(memory.virtual_membase() + address, address, info.region_size, 0);
+                   });
+    }
+    ForCommitted(memory.GetPhysicalHeap(),
+                 [&](uint32_t address, const memory::HeapAllocationInfo& info) {
+                   Add(memory.physical_membase() + address, address, info.region_size,
+                       kVirtualBlocks);
+                 });
+    before_.resize(blocks_.size(), 0);
+    size_t used = 0;
+    std::string changed;
+    for (size_t i = 0; i < blocks_.size(); ++i) {
+      if (blocks_[i]) ++used;
+      if (blocks_[i] == before_[i]) continue;
+      const bool physical = i >= kVirtualBlocks;
+      const uint32_t address = uint32_t(physical ? i - kVirtualBlocks : i) << kBlockShift;
+      changed += fmt::format("B {}{:08X} {:08X}\n", physical ? "P" : "", address,
+                             uint32_t(blocks_[i] ^ (blocks_[i] >> 32)));
+    }
+    out += fmt::format("M {} {} {:016X}\n", g_frame, used,
+                       XXH3_64bits(blocks_.data(), blocks_.size() * sizeof(blocks_[0])));
+    out += changed;
+    before_.swap(blocks_);
+  }
+
+  bool opened_ = false;
+  std::ofstream file_;
+  Real::time_point last_{};
+  std::vector<uint64_t> blocks_, before_;
+};
+
+// One line of the input file: "frame read kind user result bytes". read: which read of that frame,
+// for the queues (0 else).
+struct Entry {
+  uint64_t frame = 0;
+  uint32_t read = 0;
+  uint32_t result = 0;
+  std::array<uint8_t, 32> bytes{};
+};
+
+constexpr uint32_t kNoResult = ~0u;
+constexpr uint32_t kNotConnected = 0x048F;  // X_ERROR_DEVICE_NOT_CONNECTED
+
+class Input {
+ public:
+  uint32_t State(char kind, uint32_t user, void* data, size_t size,
+                 const std::function<uint32_t()>& read) {
+    Source& s = Get(kind, user);
+    if (s.frame != g_frame) {
+      s.frame = g_frame;
+      if (playing_) {
+        while (!s.queue.empty() && s.queue.front().frame <= g_frame) {
+          s.now = s.queue.front();
+          s.queue.pop_front();
+        }
+        if (s.now.result == kNoResult) s.now.result = kNotConnected;
+      } else {
+        Entry e;
+        e.frame = g_frame;
+        e.result = read();
+        if (!e.result) std::memcpy(e.bytes.data(), data, size);
+        if (e.result != s.now.result || e.bytes != s.now.bytes) Save(kind, user, e, size);
+        s.now = e;
+      }
+    }
+    if (!s.now.result) std::memcpy(data, s.now.bytes.data(), size);
+    return s.now.result;
+  }
+
+  uint32_t Queue(char kind, uint32_t user, void* data, size_t size,
+                 const std::function<uint32_t()>& read) {
+    Source& s = Get(kind, user);
+    if (s.frame != g_frame) {
+      s.frame = g_frame;
+      s.reads = 0;
+    }
+    const uint32_t number = ++s.reads;
+    if (playing_) {
+      while (!s.queue.empty()) {
+        const Entry e = s.queue.front();
+        if (e.frame > g_frame || (e.frame == g_frame && e.read > number)) break;
+        s.queue.pop_front();
+        if (!e.result) {
+          std::memcpy(data, e.bytes.data(), size);
+          return 0;
+        }
+        s.now.result = e.result;
+      }
+      return s.now.result == kNoResult ? kNotConnected : s.now.result;
+    }
+    Entry e;
+    e.frame = g_frame;
+    e.read = number;
+    e.result = read();
+    if (!e.result) std::memcpy(e.bytes.data(), data, size);
+    if (!e.result || e.result != s.now.result) Save(kind, user, e, size);
+    if (e.result) s.now.result = e.result;
+    return e.result;
+  }
+
+ private:
+  struct Source {
+    uint64_t frame = ~uint64_t(0);
+    uint32_t reads = 0;
+    Entry now{.result = kNoResult};
+    std::deque<Entry> queue;  // still to play
+  };
+
+  Source& Get(char kind, uint32_t user) {
+    if (!opened_) Open();
+    return sources_[{kind, user}];
+  }
+
+  void Open() {
+    opened_ = true;
+    if (const std::string path = REXCVAR_GET(guest_turns_input_play); !path.empty()) {
+      std::ifstream in(std::filesystem::path(path), std::ios::binary);
+      size_t count = 0;
+      for (std::string line; std::getline(in, line);) {
+        std::istringstream words(line);
+        Entry e;
+        char kind = 0;
+        uint32_t user = 0;
+        std::string hex;
+        if (!(words >> e.frame >> e.read >> kind >> user >> e.result >> hex)) continue;
+        for (size_t i = 0; i + 1 < hex.size() && i / 2 < e.bytes.size(); i += 2) {
+          e.bytes[i / 2] = uint8_t(std::strtoul(hex.substr(i, 2).c_str(), nullptr, 16));
+        }
+        sources_[{kind, user}].queue.push_back(e);
+        ++count;
+      }
+      playing_ = count > 0;
+      if (playing_) {
+        REXSYS_INFO("guest_turns_input_play: {} entries, the controllers are ignored", count);
+      } else {
+        REXSYS_ERROR("guest_turns_input_play: nothing in the file, or no file");
+      }
+      return;
+    }
+    if (const std::string path = REXCVAR_GET(guest_turns_input_save); !path.empty()) {
+      file_.open(std::filesystem::path(path), std::ios::binary | std::ios::trunc);
+      if (!file_) REXSYS_ERROR("guest_turns_input_save: can't write the file");
+    }
+  }
+
+  void Save(char kind, uint32_t user, const Entry& e, size_t size) {
+    if (!file_.is_open()) return;
+    std::string hex;
+    for (size_t i = 0; i < size; ++i) hex += fmt::format("{:02X}", e.bytes[i]);
+    file_ << fmt::format("{} {} {} {} {} {}\n", e.frame, e.read, kind, user, e.result, hex)
+          << std::flush;
+  }
+
+  bool opened_ = false;
+  bool playing_ = false;
+  std::ofstream file_;
+  std::map<std::pair<char, uint32_t>, Source> sources_;
+};
+
+// Never destroyed: a guest thread may still be in here when the statics go.
+Log& TheLog() {
+  static auto* log = new Log();
+  return *log;
+}
+Input& TheInput() {
+  static auto* input = new Input();
+  return *input;
+}
+
+}  // namespace
+
+void GuestTurnsFrame(KernelState* kernel_state) {
+  if (!turns::HasTurn()) return;
+  TheLog().Frame(kernel_state);
+  ++g_frame;
+}
+
+uint32_t GuestTurnsInput(char kind, uint32_t user, void* data, size_t size,
+                         const std::function<uint32_t()>& read) {
+  if (!turns::On() || !turns::HasTurn()) return read();
+  return TheInput().State(kind, user, data, size, read);
+}
+
+uint32_t GuestTurnsInputQueue(char kind, uint32_t user, void* data, size_t size,
+                              const std::function<uint32_t()>& read) {
+  if (!turns::On() || !turns::HasTurn()) return read();
+  return TheInput().Queue(kind, user, data, size, read);
+}
+
+}  // namespace rex::system

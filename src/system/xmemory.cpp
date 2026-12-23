@@ -903,6 +903,14 @@ bool Memory::SetFunction(uint32_t guest_address, PPCFunc* host_function) {
   return true;
 }
 
+bool Memory::IsFunctionTable(uint32_t address) const {
+  std::lock_guard lock(function_tables_mutex_);
+  for (const FunctionTableEntry& entry : function_tables_) {
+    if (entry.table_base == address) return true;
+  }
+  return false;
+}
+
 bool Memory::HasAnyFunctionTable() const {
   std::lock_guard lock(function_tables_mutex_);
   return !function_tables_.empty();

@@ -29,6 +29,8 @@
 #include <rex/kernel/xboxkrnl/video.h>
 #include <rex/logging.h>
 #include <rex/system/frame_gate.h>
+#include <rex/system/guest_turns_log.h>
+#include <rex/thread/guest_turns.h>
 #include <rex/hook.h>
 #include <rex/types.h>
 #include <rex/runtime.h>
@@ -584,7 +586,13 @@ void VdSwap_entry(mapped_void buffer_ptr,      // ptr into primary ringbuffer
 
   // A menu holding the game still (frame_gate.h): the render thread waits here, before it hands
   // over the frame, holding nothing else.
-  rex::system::WaitWhileGuestFramesHeld();
+  if (rex::thread::turns::On()) {
+    while (rex::system::GuestFramesHeld() && rex::thread::turns::On()) {
+      rex::thread::turns::SleepFor(std::chrono::milliseconds(10));
+    }
+  } else {
+    rex::system::WaitWhileGuestFramesHeld();
+  }
 
   namespace xenos = rex::graphics::xenos;
 
@@ -655,6 +663,13 @@ void VdSwap_entry(mapped_void buffer_ptr,      // ptr into primary ringbuffer
   // See the frame_rate_limit comment near the top of this file: this reproduces the implicit
   // vblank-wait real Present() had, since nothing else in the guest's synchronous
   // Update+Render+Present loop otherwise waits on real time or vblank.
+  if (rex::thread::turns::On()) {
+    // Guest threads in turn: the same wait on the counted clock.
+    rex::system::GuestTurnsFrame(REX_KERNEL_STATE());
+    const int32_t limit = REXCVAR_GET(frame_rate_limit);
+    rex::thread::turns::FrameEnd(limit > 0 ? double(limit) : 30.0);
+    return;
+  }
   ThrottleGuestTickRate();
 }
 

@@ -48,6 +48,7 @@ set(REXSYSTEM_SOURCES
     texture_patch.cpp
     edram_layout.cpp
     frame_gate.cpp
+    guest_turns_log.cpp
     thread.cpp
     thread_state.cpp
     xex_module.cpp

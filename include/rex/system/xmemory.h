@@ -556,6 +556,8 @@ class Memory {
   // Returns false if guest_address is outside every registered module range.
   bool SetFunction(uint32_t guest_address, PPCFunc* host_function);
   bool HasAnyFunctionTable() const;
+  // Whether a table starts at this address.
+  bool IsFunctionTable(uint32_t address) const;
 
  private:
 #if REX_PLATFORM_MAC

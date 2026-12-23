@@ -20,8 +20,10 @@
 #include <rex/hook.h>
 #include <rex/types.h>
 #include <rex/runtime.h>
+#include <rex/system/guest_turns_log.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/xtypes.h>
+#include <rex/thread/guest_turns.h>
 
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 
@@ -45,11 +47,23 @@ rex::input::InputSystem* input_system() {
   // RegisterNotifyListener), so a game that looks for controllers on it (Spyro's Adventure's
   // "press A to join") never saw a pad plugged in later, nor the co-op add-on's network pad.
   static std::atomic<uint32_t> told{0};
-  const uint32_t now = is->devices_generation();
+  uint32_t now = 0;
+  GuestTurnsInput('G', 0, &now, sizeof(now), [&]() -> uint32_t {
+    now = is->devices_generation();
+    return X_ERROR_SUCCESS;
+  });
   if (told.exchange(now, std::memory_order_relaxed) != now) {
     REX_KERNEL_STATE()->BroadcastNotification(0x00000012, 0);
   }
   return is;
+}
+
+// Through GuestTurnsInput, as every read of the controllers: with guest threads in turn a game gets
+// new input once a frame.
+static X_RESULT ReadCapabilities(uint32_t user, uint32_t flags, X_INPUT_CAPABILITIES* caps) {
+  auto* is = input_system();
+  return GuestTurnsInput('C', user, caps, sizeof(*caps),
+                         [&]() -> uint32_t { return is->GetCapabilities(user, flags, caps); });
 }
 
 void XamResetInactivity_entry() {
@@ -79,8 +93,7 @@ u32 XamInputGetCapabilities_entry(u32 user_index, u32 flags, ppc_ptr_t<X_INPUT_C
     actual_user_index = 0;
   }
 
-  auto* is = input_system();
-  return is->GetCapabilities(actual_user_index, flags, caps);
+  return ReadCapabilities(actual_user_index, flags, caps);
 }
 
 u32 XamInputGetCapabilitiesEx_entry(u32 unk, u32 user_index, u32 flags,
@@ -101,8 +114,7 @@ u32 XamInputGetCapabilitiesEx_entry(u32 unk, u32 user_index, u32 flags,
   }
 
   (void)unk;  // Unused in this implementation
-  auto* is = input_system();
-  return is->GetCapabilities(actual_user_index, flags, caps);
+  return ReadCapabilities(actual_user_index, flags, caps);
 }
 
 // While a system dialog is open (the on-screen keyboard, a message box: xeXamIsUIActive) the title gets neutral
@@ -303,6 +315,12 @@ X_RESULT ReadKeystroke(bool any, uint32_t user, uint32_t flags, X_INPUT_KEYSTROK
   *out = X_INPUT_KEYSTROKE{};
   return X_ERROR_EMPTY;
 }
+
+X_RESULT PinnedKeystroke(bool any, uint32_t user, uint32_t flags, X_INPUT_KEYSTROKE* out) {
+  return GuestTurnsInputQueue('K', any ? 0xFF : user, out, sizeof(*out), [&]() -> uint32_t {
+    return ReadKeystroke(any, user, flags, out);
+  });
+}
 }  // namespace
 
 // From xam_ui.cpp's dialog dispatch, right before a dialog is shown and right after it closed. They count the open
@@ -372,11 +390,21 @@ u32 XamInputGetState_entry(u32 user_index, u32 flags, ppc_ptr_t<X_INPUT_STATE> i
   }
 
   auto* is = input_system();
-  const X_RESULT result = is->GetState(actual_user_index, input_state);
-  if (result == X_ERROR_SUCCESS && input_state) {
-    HideInputDuringDialog(actual_user_index, *input_state);
+  X_INPUT_STATE unused{};
+  X_INPUT_STATE* state = input_state;
+  if (!input_state) {
+    if (!rex::thread::turns::On()) {
+      return is->GetState(actual_user_index, nullptr);
+    }
+    state = &unused;
   }
-  return result;
+  return GuestTurnsInput('S', actual_user_index, state, sizeof(*state), [&]() -> uint32_t {
+    const X_RESULT result = is->GetState(actual_user_index, state);
+    if (result == X_ERROR_SUCCESS) {
+      HideInputDuringDialog(actual_user_index, *state);
+    }
+    return result;
+  });
 }
 
 // https://msdn.microsoft.com/en-us/library/windows/desktop/microsoft.directx_sdk.reference.xinputsetstate(v=vs.85).aspx
@@ -417,7 +445,7 @@ u32 XamInputGetKeystroke_entry(u32 user_index, u32 flags, ppc_ptr_t<X_INPUT_KEYS
 
   const bool any = (user_index & 0xFF) == 0xFF || (flags & XINPUT_FLAG_ANY_USER);
   // Nothing while a system dialog has the controller (see HideInputDuringDialog).
-  return ReadKeystroke(any, user_index, flags, keystroke);
+  return PinnedKeystroke(any, user_index, flags, keystroke);
 }
 
 // Same as non-ex, just takes a pointer to user index.
@@ -435,7 +463,7 @@ u32 XamInputGetKeystrokeEx_entry(mapped_u32 user_index_ptr, u32 flags,
   uint32_t user_index = *user_index_ptr;
   const bool any = (user_index & 0xFF) == 0xFF || (flags & XINPUT_FLAG_ANY_USER);
   // Nothing while a system dialog has the controller (see HideInputDuringDialog).
-  const X_RESULT result = ReadKeystroke(any, user_index, flags, keystroke);
+  const X_RESULT result = PinnedKeystroke(any, user_index, flags, keystroke);
   // Only a real keystroke names its player: X_ERROR_EMPTY / DEVICE_NOT_CONNECTED pass XSUCCEEDED (plain Win32
   // values), and the user index used to be set from whatever the buffer held then.
   if (result == X_ERROR_SUCCESS) {
