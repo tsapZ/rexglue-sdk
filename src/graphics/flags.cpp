@@ -52,6 +52,10 @@ REXCVAR_DEFINE_BOOL(texture_implicit_gradients, true, "GPU/Shader",
                     "Read 2D textures with the graphics card's own derivatives and a mip bias instead of handing over "
                     "derivatives scaled by that bias: the same mip level, and faster on many cards")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_BOOL(texture_plain_formats_first, true, "GPU/Shader",
+                    "After a texture read ask once whether any component is biased or gamma encoded, and only then look at "
+                    "each: most textures are neither. The picture is the same")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_STRING(draw_resolution_scaled_pixel_position_corner_shaders, "", "GPU/Shader",
                       "Pixel shaders (microcode hashes in hex) that read the pixel position as each "
                       "host pixel's corner even with draw_resolution_scaled_pixel_position_centered")

@@ -12,6 +12,7 @@
 #include <climits>
 #include <cmath>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <utility>
 
@@ -24,6 +25,7 @@
 #include <rex/math.h>
 
 REXCVAR_DECLARE(bool, texture_implicit_gradients);
+REXCVAR_DECLARE(bool, texture_plain_formats_first);
 
 namespace rex::graphics {
 
@@ -1950,6 +1952,29 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
         // to gamma-correct.
         spv::Id const_float_2 = builder_->makeFloatConstant(2.0f);
         spv::Id const_float_minus_1 = builder_->makeFloatConstant(-1.0f);
+        // As in dxbc_translator_fetch.cpp: one check for all of them first. With the swizzle in the image view the switch
+        // also picks the signed sample, so any sign but 0 needs it; otherwise only biased and gamma (the upper bit).
+        std::optional<SpirvBuilder::IfBuilder> if_any_sign;
+        spv::Id result_plain[4] = {};
+        if (REXCVAR_GET(texture_plain_formats_first) && used_result_nonzero_components) {
+          uint32_t sign_bits = 0;
+          for (uint32_t i = 0; i < 4; ++i) {
+            if (!(used_result_nonzero_components & (UINT32_C(1) << i))) {
+              continue;
+            }
+            sign_bits |= uint32_t(features_.image_view_format_swizzle ? 0b11 : 0b10)
+                         << (swizzled_signs_word_offset + i * 2);
+            result_plain[i] = features_.image_view_format_swizzle
+                                  ? builder_->createCompositeExtract(sample_result_unsigned, type_float_, i)
+                                  : result[i];
+          }
+          spv::Id any_sign = builder_->createBinOp(
+              spv::OpINotEqual, type_bool_,
+              builder_->createBinOp(spv::OpBitwiseAnd, type_uint_, swizzled_signs_word,
+                                    builder_->makeUintConstant(sign_bits)),
+              const_uint_0_);
+          if_any_sign.emplace(any_sign, spv::SelectionControlDontFlattenMask, *builder_);
+        }
         {
           uint32_t result_remaining_components = used_result_nonzero_components;
           uint32_t result_component_index;
@@ -2036,6 +2061,14 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
               sign_phi_op->addIdOperand(block_sign_head.getId());
               result[result_component_index] = sign_phi_op->getResultId();
               builder_->getBuildPoint()->addInstruction(std::move(sign_phi_op));
+            }
+          }
+        }
+        if (if_any_sign) {
+          if_any_sign->makeEndIf();
+          for (uint32_t i = 0; i < 4; ++i) {
+            if (used_result_nonzero_components & (UINT32_C(1) << i)) {
+              result[i] = if_any_sign->createMergePhi(result[i], result_plain[i]);
             }
           }
         }
