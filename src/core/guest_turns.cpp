@@ -74,7 +74,7 @@ struct Record : Thread {
   uint64_t charge = 0;  // guest time used in this turn and not yet on the clock
   uint32_t reads = 0;
   uint32_t looks = 0;
-  uint32_t spin_site = 0;
+  uint32_t pause_site = 0;  // the last cctpl
   uint32_t spin_count = 0;
   bool arriving = false;  // a helper that isn't at its first wait yet
 #if defined(_WIN32)
@@ -761,9 +761,9 @@ void SpinPause(uint32_t site) {
   }
   // The same pause twice in a row is a wait. A lock's delay of several different pauses isn't yet;
   // it yields itself when the lock stays taken.
-  if (site != me->spin_site) {
-    me->spin_site = site;
-    me->spin_count = 0;
+  // Its own memory of the place: the db16cyc between two rounds of the same wait must not hide it.
+  if (site != me->pause_site) {
+    me->pause_site = site;
     return;
   }
   Pass(Reason::kSpin);
@@ -775,11 +775,9 @@ void SpinHint(uint32_t site) {
     CpuRelaxHint();
     return;
   }
-  if (site != me->spin_site) {
-    me->spin_site = site;
-    me->spin_count = 0;
-    return;
-  }
+  // Whatever the place: one round of a wait has several of them (SSA's wait for the GPU, sub_822A05F0: a cctpl and eight db16cyc one after
+  // the other), so asking for the same one twice in a row never handed the turn over there (first game run, 2026-12-23).
+  (void)site;
   if (++me->spin_count % kHintsPerTurn == 0) Pass(Reason::kSpin);
 }
 
