@@ -49,6 +49,15 @@ REXCVAR_DEFINE_BOOL(texture_plain_formats_first, true, "GPU/Shader",
                     "After a texture read ask once whether any component is biased or gamma encoded, and only then look at "
                     "each: most textures are neither. The picture is the same")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+// Read by both shader translators (until 2026-12-23 only the DXBC one had them, and Vulkan's pictures at a scale kept what
+// they fix). Off with the guest texel's offsets: point reads of a magnified scaled texture then snap to its guest texels.
+REXCVAR_DEFINE_BOOL(draw_resolution_scaled_texture_offsets, true, "GPU/Shader",
+                    "Scale texture offsets with draw resolution");
+REXCVAR_DEFINE_STRING(draw_resolution_guest_grid_shaders, "", "GPU/Shader",
+                      "Pixel shaders (microcode hashes in hex, separated by commas) whose "
+                      "point-sampled reads of resolution-scaled textures all snap to the guest "
+                      "texels, as at the console's resolution: for passes that step a buffer from "
+                      "its neighbours one guest texel away (water ripple simulations)");
 // Pixel shaders that keep the corner, i / scale, while the centre is on: a shader that turns the
 // position into a table index, floor(position / n), wants every host pixel inside its own guest
 // pixel, as at scale 1. The centre, (i + 0.5) / scale - 0.5, puts the first host pixel of guest

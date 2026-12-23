@@ -21,6 +21,7 @@
 
 #include <rex/assert.h>
 #include <rex/cvar.h>
+#include <rex/graphics/flags.h>
 #include <rex/graphics/pipeline/shader/spirv_translator.h>
 #include <rex/math.h>
 
@@ -823,6 +824,24 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
           break;
       }
     }
+    // Point-sampled 2D fetches in pixel shaders with normalized coordinates from a
+    // resolution-scaled texture that is magnified beyond the scale snap to its guest texels
+    // (below), which needs the size. Only with the offsets in guest texels
+    // (draw_resolution_scaled_texture_offsets off), as the console's are. The conditions are the
+    // DXBC translator's.
+    const bool may_snap_to_guest_texels =
+        !REXCVAR_GET(draw_resolution_scaled_texture_offsets) && is_pixel_shader() &&
+        instr.opcode == ucode::FetchOpcode::kTextureFetch &&
+        !instr.attributes.unnormalized_coordinates &&
+        instr.dimension == xenos::FetchOpDimension::k2D &&
+        instr.attributes.mag_filter != xenos::TextureFilter::kLinear &&
+        (draw_resolution_scale_x_ > 1 || draw_resolution_scale_y_ > 1);
+    // A shader listed in draw_resolution_guest_grid_shaders snaps at any size, its reads at the
+    // target's own resolution too.
+    const bool snap_at_any_size = may_snap_to_guest_texels && IsGuestGridShader();
+    if (may_snap_to_guest_texels) {
+      size_needed_components |= 0b0011;
+    }
     if (instr.dimension == xenos::FetchOpDimension::k3DOrStacked && size_needed_components) {
       // Stacked and 3D textures have different size packing - need to get
       // whether the texture is 3D unconditionally.
@@ -980,10 +999,12 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
     }
     spv::Id texture_resolution_scaled = spv::NoResult;
     uint32_t revert_resolution_scale_axes =
-        uint32_t(draw_resolution_scale_x_ > 1) | (uint32_t(draw_resolution_scale_y_ > 1) << 1);
+        REXCVAR_GET(draw_resolution_scaled_texture_offsets)
+            ? uint32_t(draw_resolution_scale_x_ > 1) | (uint32_t(draw_resolution_scale_y_ > 1) << 1)
+            : 0;
     spv::Id const_texture_resolution_scale[] = {spv::NoResult, spv::NoResult};
     spv::Id const_texture_resolution_scale_reciprocal[] = {spv::NoResult, spv::NoResult};
-    if (revert_resolution_scale_axes) {
+    if (revert_resolution_scale_axes || may_snap_to_guest_texels) {
       id_vector_temp_.clear();
       id_vector_temp_.push_back(builder_->makeIntConstant(kSystemConstantTexturesResolutionScaled));
       spv::Id textures_resolution_scaled = builder_->createLoad(
@@ -1097,6 +1118,64 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
             coordinate_ref = builder_->createNoContractionBinOp(
                 spv::OpFAdd, type_float_, coordinate_ref, component_offset_normalized);
           }
+        }
+      }
+      if (may_snap_to_guest_texels) {
+        // The guest texel's own host texel, as the console would point-sample it, when a
+        // point-sampled resolution-scaled texture is magnified beyond the resolution scale, or in a
+        // shader stepping a buffer from its neighbours: see the DXBC translator for the cases
+        // (SuperChargers' shadow mask, Swap Force's water ripples).
+        spv::Id snap = texture_resolution_scaled;
+        if (!snap_at_any_size) {
+          // Guest texels per host pixel across the screen: 1 / scale for a read at the target's
+          // own resolution, half that for a half-resolution buffer.
+          builder_->addCapability(spv::CapabilityDerivativeControl);
+          spv::Id texels_per_pixel = builder_->createNoContractionBinOp(
+              spv::OpFMul, type_float_,
+              builder_->createUnaryOp(spv::OpDPdxCoarse, type_float_, coordinates[0]), size[0]);
+          snap = builder_->createBinOp(
+              spv::OpLogicalAnd, type_bool_, snap,
+              builder_->createBinOp(
+                  spv::OpFOrdLessThan, type_bool_,
+                  builder_->createUnaryBuiltinCall(type_float_, ext_inst_glsl_std_450_,
+                                                   GLSLstd450FAbs, texels_per_pixel),
+                  builder_->makeFloatConstant(0.75f / float(draw_resolution_scale_x_))));
+        }
+        if (instr.attributes.mag_filter == xenos::TextureFilter::kUseFetchConst) {
+          // The fetch constant's magnification filter (word 3 bits 19:20), point is 0.
+          id_vector_temp_.clear();
+          id_vector_temp_.push_back(const_int_0_);
+          id_vector_temp_.push_back(
+              builder_->makeIntConstant(int((fetch_constant_word_0_index + 3) >> 2)));
+          id_vector_temp_.push_back(
+              builder_->makeIntConstant(int((fetch_constant_word_0_index + 3) & 3)));
+          spv::Id fetch_constant_word_3 = builder_->createLoad(
+              builder_->createAccessChain(spv::StorageClassUniform, uniform_fetch_constants_,
+                                          id_vector_temp_),
+              spv::NoPrecision);
+          snap = builder_->createBinOp(
+              spv::OpLogicalAnd, type_bool_, snap,
+              builder_->createBinOp(
+                  spv::OpIEqual, type_bool_,
+                  builder_->createTriOp(spv::OpBitFieldUExtract, type_uint_, fetch_constant_word_3,
+                                        builder_->makeUintConstant(19),
+                                        builder_->makeUintConstant(2)),
+                  const_uint_0_));
+        }
+        const uint32_t snap_scales[] = {draw_resolution_scale_x_, draw_resolution_scale_y_};
+        for (uint32_t i = 0; i < 2; ++i) {
+          spv::Id snapped = builder_->createNoContractionBinOp(spv::OpFMul, type_float_,
+                                                               coordinates[i], size[i]);
+          snapped = builder_->createUnaryBuiltinCall(type_float_, ext_inst_glsl_std_450_,
+                                                     GLSLstd450Floor, snapped);
+          // Past the guest texel's centre by a quarter host texel, so one host texel is picked.
+          snapped = builder_->createNoContractionBinOp(
+              spv::OpFAdd, type_float_, snapped,
+              builder_->makeFloatConstant(0.5f + 0.25f / float(snap_scales[i])));
+          snapped =
+              builder_->createNoContractionBinOp(spv::OpFDiv, type_float_, snapped, size[i]);
+          coordinates[i] =
+              builder_->createTriOp(spv::OpSelect, type_float_, snap, snapped, coordinates[i]);
         }
       }
       if (instr.dimension == xenos::FetchOpDimension::k3DOrStacked) {

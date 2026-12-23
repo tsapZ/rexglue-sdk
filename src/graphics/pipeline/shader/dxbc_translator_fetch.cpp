@@ -26,38 +26,11 @@
 #include <rex/math.h>
 #include <rex/string.h>
 
-REXCVAR_DEFINE_BOOL(draw_resolution_scaled_texture_offsets, true, "GPU/Shader",
-                    "Scale texture offsets with draw resolution");
 REXCVAR_DECLARE(bool, texture_implicit_gradients);   // flags.cpp, for both translators
 REXCVAR_DECLARE(bool, texture_plain_formats_first);  // flags.cpp
-REXCVAR_DEFINE_STRING(draw_resolution_guest_grid_shaders, "", "GPU/Shader",
-                      "Pixel shaders (microcode hashes in hex, separated by commas) whose "
-                      "point-sampled reads of resolution-scaled textures all snap to the guest "
-                      "texels, as at the console's resolution: for passes that step a buffer from "
-                      "its neighbours one guest texel away (water ripple simulations)");
 
 namespace rex::graphics {
 using namespace ucode;
-
-namespace {
-// Whether draw_resolution_guest_grid_shaders lists the shader.
-bool IsGuestGridShader(uint64_t ucode_hash) {
-  const std::string list = REXCVAR_GET(draw_resolution_guest_grid_shaders);
-  size_t start = 0;
-  while (start < list.size()) {
-    size_t end = list.find_first_of(",; ", start);
-    if (end == std::string::npos) end = list.size();
-    if (end > start) {
-      const std::string item = list.substr(start, end - start);
-      char* item_end = nullptr;
-      const uint64_t hash = std::strtoull(item.c_str(), &item_end, 16);
-      if (item_end && *item_end == '\0' && hash == ucode_hash) return true;
-    }
-    start = end + 1;
-  }
-  return false;
-}
-}  // namespace
 
 void DxbcShaderTranslator::ProcessVertexFetchInstruction(
     const ParsedVertexFetchInstruction& instr) {
@@ -872,7 +845,7 @@ void DxbcShaderTranslator::ProcessTextureFetchInstruction(
   // A shader listed in draw_resolution_guest_grid_shaders snaps at any size, its reads at the
   // target's own resolution too.
   const bool snap_at_any_size =
-      may_snap_to_guest_texels && IsGuestGridShader(current_shader().ucode_data_hash());
+      may_snap_to_guest_texels && IsGuestGridShader();
   if (may_snap_to_guest_texels) {
     size_needed_components |= 0b0011;
   }
