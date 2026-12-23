@@ -301,9 +301,12 @@ bool NativeCommandProcessor::SetupContext() {
   }
   draw_resolution_scale_x_ = ClampResolutionScaleAxis(draw_resolution_scale_x_, guest_w, max_w);
   draw_resolution_scale_y_ = ClampResolutionScaleAxis(draw_resolution_scale_y_, guest_h, max_h);
+  // Guest 2x is drawn into real 2x targets (or, without them, not at all), never into 4x ones, so
+  // alpha to mask has to write the host samples of a 2x target. The other two flags are for the
+  // EDRAM in fragment shader interlock, which this renderer does not use.
   translator_ =
-      std::make_unique<Translator>(Translator::Features(vulkan_device_), false, false, false,
-                                   draw_resolution_scale_x_, draw_resolution_scale_y_);
+      std::make_unique<Translator>(Translator::Features(vulkan_device_), msaa_2x_supported_, false,
+                                   false, draw_resolution_scale_x_, draw_resolution_scale_y_);
   VkPipelineCacheCreateInfo pipeline_cache{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
   uint32_t pipeline_creation_thread_count = 0;
   if (REXCVAR_GET(native_pipeline_creation_threads) != 0) {
