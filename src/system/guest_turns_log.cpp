@@ -71,7 +71,7 @@ uint64_t g_frame = 0;
 
 std::mutex g_posted_mutex;
 std::vector<std::string> g_posted;  // GuestTurnsPost, until the end of the frame
-std::function<void(uint32_t, const std::string&)> g_handler;
+std::map<std::string, std::function<void(uint32_t, const std::string&)>> g_handlers;  // by channel
 
 class Log {
  public:
@@ -289,7 +289,9 @@ class Input {
       while (!events.empty() && events.front().first <= g_frame) {
         const std::string text = std::move(events.front().second);
         events.pop_front();
-        if (g_handler) g_handler(player, text);
+        const size_t space = text.find(' ');
+        const auto handler = g_handlers.find(text.substr(0, space));
+        if (handler != g_handlers.end()) handler->second(player, text.substr(space + 1));
       }
     }
     Compare();
@@ -537,13 +539,15 @@ bool GuestTurnsLinked() {
 
 uint32_t GuestTurnsPlayer() { return GuestTurnsLinked() && !GuestTurnsLink::WantedAsHost() ? 1 : 0; }
 
-void GuestTurnsPost(std::string text) {
+void GuestTurnsPost(const std::string& channel, const std::string& text) {
   std::lock_guard lock(g_posted_mutex);
-  g_posted.push_back(std::move(text));
+  g_posted.push_back(channel + ' ' + text);
 }
 
-void SetGuestTurnsHandler(std::function<void(uint32_t, const std::string&)> handler) {
-  g_handler = std::move(handler);
+void SetGuestTurnsHandler(const std::string& channel,
+                          std::function<void(uint32_t, const std::string&)> handler) {
+  std::lock_guard lock(g_posted_mutex);
+  g_handlers[channel] = std::move(handler);
 }
 
 }  // namespace rex::system

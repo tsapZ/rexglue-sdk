@@ -37,10 +37,12 @@ uint32_t GuestTurnsInputQueue(char kind, uint32_t user, void* data, size_t size,
 // Whether two copies are linked. Which player this copy is: 0 or 1.
 bool GuestTurnsLinked();
 uint32_t GuestTurnsPlayer();
-// From any thread. text: no line breaks; it comes to the handler of both copies as it is.
-void GuestTurnsPost(std::string text);
+// From any thread. channel: one word, whose handler gets it; text: no line breaks, it comes to both
+// copies as it is.
+void GuestTurnsPost(const std::string& channel, const std::string& text);
 // Called by the guest thread that ends the frame; player: whose copy posted it. Set it before the
 // game runs.
-void SetGuestTurnsHandler(std::function<void(uint32_t player, const std::string& text)> handler);
+void SetGuestTurnsHandler(const std::string& channel,
+                          std::function<void(uint32_t player, const std::string& text)> handler);
 
 }  // namespace rex::system
