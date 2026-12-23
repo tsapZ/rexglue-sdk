@@ -21,6 +21,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -30,6 +31,7 @@
 #include <rex/hash.h>
 #include <rex/logging.h>
 #include <rex/runtime.h>
+#include <rex/system/guest_turns_link.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/xmemory.h>
 #include <rex/thread/guest_turns.h>
@@ -189,11 +191,17 @@ struct Entry {
 
 constexpr uint32_t kNoResult = ~0u;
 constexpr uint32_t kNotConnected = 0x048F;  // X_ERROR_DEVICE_NOT_CONNECTED
+constexpr uint32_t kNothingNew = 0x10D2;    // X_ERROR_EMPTY
+constexpr uint32_t kLinkedPlayers = 2;
+constexpr size_t kKeystrokePlayer = 6;  // X_INPUT_KEYSTROKE::user_index
 
 class Input {
  public:
   uint32_t State(char kind, uint32_t user, void* data, size_t size,
-                 const std::function<uint32_t()>& read) {
+                 const std::function<uint32_t(uint32_t)>& read) {
+    if (GuestTurnsLink* link = GuestTurnsLink::Get()) {
+      return Linked(*link, kind, user, data, size, read);
+    }
     Source& s = Get(kind, user);
     if (s.frame != g_frame) {
       s.frame = g_frame;
@@ -206,7 +214,7 @@ class Input {
       } else {
         Entry e;
         e.frame = g_frame;
-        e.result = read();
+        e.result = read(user);
         if (!e.result) std::memcpy(e.bytes.data(), data, size);
         if (e.result != s.now.result || e.bytes != s.now.bytes) Save(kind, user, e, size);
         s.now = e;
@@ -217,7 +225,10 @@ class Input {
   }
 
   uint32_t Queue(char kind, uint32_t user, void* data, size_t size,
-                 const std::function<uint32_t()>& read) {
+                 const std::function<uint32_t(uint32_t)>& read) {
+    if (GuestTurnsLink* link = GuestTurnsLink::Get()) {
+      return LinkedQueue(*link, kind, user, data, size, read);
+    }
     Source& s = Get(kind, user);
     if (s.frame != g_frame) {
       s.frame = g_frame;
@@ -240,18 +251,153 @@ class Input {
     Entry e;
     e.frame = g_frame;
     e.read = number;
-    e.result = read();
+    e.result = read(user);
     if (!e.result) std::memcpy(e.bytes.data(), data, size);
     if (!e.result || e.result != s.now.result) Save(kind, user, e, size);
     if (e.result) s.now.result = e.result;
     return e.result;
   }
 
+  // The end of a frame, before the next one starts: tells the other copy that every input up to
+  // now + delay is on its way, and what this copy has calculated.
+  void EndFrame() {
+    GuestTurnsLink* link = GuestTurnsLink::Get();
+    if (!link || link->gone()) return;
+    const uint64_t work = turns::GetStats().work_hash;
+    link->Send(fmt::format("D {} {} {:X}", g_frame + link->delay(), g_frame, work));
+    own_work_.emplace_back(g_frame, work);
+    // Also when the game asks for no input (a load): neither copy gets further ahead than the delay.
+    while (last_known_ < g_frame + 1 && Take(*link)) {
+    }
+    Compare();
+    if (g_frame && g_frame % 600 == 0) {
+      REXSYS_INFO("guest_turns_link: frame {}, waited {:.0f} ms for the other copy in 600 frames, {}",
+                  g_frame, link->TakeWaited(),
+                  differs_ ? fmt::format("NOT the same since frame {}", *differs_)
+                           : fmt::format("the same up to frame {}", same_));
+    }
+  }
+
  private:
+  // One player's input in two linked copies. What this copy's own player does counts `delay` frames
+  // later, here as in the other copy; for the other player's this waits until it is known.
+  uint32_t Linked(GuestTurnsLink& link, char kind, uint32_t user, void* data, size_t size,
+                  const std::function<uint32_t(uint32_t)>& read) {
+    if (kind == 'G') {  // how often a controller came or went: the players are there from the start
+      std::memset(data, 0, size);
+      *static_cast<uint8_t*>(data) = 1;
+      return 0;
+    }
+    if (user >= kLinkedPlayers) return kNotConnected;
+    Source& s = sources_[{kind, user}];
+    if (s.frame != g_frame) {
+      s.frame = g_frame;
+      if (user == link.player()) {
+        Entry e;
+        e.frame = g_frame + link.delay();
+        e.result = read(0);
+        if (!e.result) std::memcpy(e.bytes.data(), data, size);
+        if (e.result != s.sent.result || e.bytes != s.sent.bytes) {
+          link.Send(Line(kind, user, e, size));
+          s.queue.push_back(e);
+          s.sent = e;
+        }
+      } else {
+        while (last_known_ < g_frame + 1 && Take(link)) {
+        }
+        if (link.gone()) {
+          s.queue.clear();
+          s.now.result = kNotConnected;
+        }
+      }
+      while (!s.queue.empty() && s.queue.front().frame <= g_frame) {
+        s.now = s.queue.front();
+        s.queue.pop_front();
+      }
+      if (s.now.result == kNoResult) s.now.result = kNotConnected;
+    }
+    if (!s.now.result) std::memcpy(data, s.now.bytes.data(), size);
+    return s.now.result;
+  }
+
+  // The same for a queue, one entry a call: both players', the first one's first.
+  uint32_t LinkedQueue(GuestTurnsLink& link, char kind, uint32_t user, void* data, size_t size,
+                       const std::function<uint32_t(uint32_t)>& read) {
+    const uint32_t me = link.player();
+    if (user != 0xFF && user >= kLinkedPlayers) return kNotConnected;
+    if (user == 0xFF || user == me) {
+      Source& own = sources_[{kind, me}];
+      if (own.frame != g_frame) {
+        own.frame = g_frame;
+        for (uint32_t i = 0; i < 32; ++i) {
+          Entry e;
+          e.frame = g_frame + link.delay();
+          e.read = i;
+          e.result = read(0);
+          if (e.result) break;
+          std::memcpy(e.bytes.data(), data, size);
+          if (size > kKeystrokePlayer) e.bytes[kKeystrokePlayer] = uint8_t(me);
+          link.Send(Line(kind, me, e, size));
+          own.queue.push_back(e);
+        }
+      }
+    }
+    while (last_known_ < g_frame + 1 && Take(link)) {
+    }
+    for (uint32_t player = 0; player < kLinkedPlayers; ++player) {
+      if (user != 0xFF && user != player) continue;
+      Source& s = sources_[{kind, player}];
+      if (s.queue.empty() || s.queue.front().frame > g_frame) continue;
+      std::memcpy(data, s.queue.front().bytes.data(), size);
+      s.queue.pop_front();
+      return 0;
+    }
+    return kNothingNew;
+  }
+
+  // One line of the other copy. False: it is gone.
+  bool Take(GuestTurnsLink& link) {
+    if (!last_known_) last_known_ = link.delay();  // before that nothing can count
+    if (last_known_ >= g_frame + 1) return true;
+    const std::optional<std::string> line = link.Receive();
+    if (!line) return false;
+    if (line->starts_with("D ")) {
+      std::istringstream words(line->substr(2));
+      uint64_t known = 0, frame = 0, work = 0;
+      words >> known >> frame >> std::hex >> work;
+      last_known_ = known + 1;
+      other_work_.emplace_back(frame, work);
+      Compare();
+      return true;
+    }
+    char kind = 0;
+    uint32_t user = 0;
+    Entry e;
+    if (Parse(*line, kind, user, e)) sources_[{kind, user}].queue.push_back(e);
+    return true;
+  }
+
+  // Both copies' hashes of what their threads did, frame by frame.
+  void Compare() {
+    while (!own_work_.empty() && !other_work_.empty()) {
+      const auto own = own_work_.front(), other = other_work_.front();
+      own_work_.pop_front();
+      other_work_.pop_front();
+      if (own == other) {
+        if (!differs_) same_ = own.first;
+      } else if (!differs_) {
+        differs_ = own.first;
+        REXSYS_WARN("guest_turns_link: the two copies are no longer the same from frame {} on",
+                    own.first);
+      }
+    }
+  }
+
   struct Source {
     uint64_t frame = ~uint64_t(0);
     uint32_t reads = 0;
     Entry now{.result = kNoResult};
+    Entry sent{.result = kNoResult};
     std::deque<Entry> queue;  // still to play
   };
 
@@ -266,15 +412,10 @@ class Input {
       std::ifstream in(std::filesystem::path(path), std::ios::binary);
       size_t count = 0;
       for (std::string line; std::getline(in, line);) {
-        std::istringstream words(line);
         Entry e;
         char kind = 0;
         uint32_t user = 0;
-        std::string hex;
-        if (!(words >> e.frame >> e.read >> kind >> user >> e.result >> hex)) continue;
-        for (size_t i = 0; i + 1 < hex.size() && i / 2 < e.bytes.size(); i += 2) {
-          e.bytes[i / 2] = uint8_t(std::strtoul(hex.substr(i, 2).c_str(), nullptr, 16));
-        }
+        if (!Parse(line, kind, user, e)) continue;
         sources_[{kind, user}].queue.push_back(e);
         ++count;
       }
@@ -292,13 +433,32 @@ class Input {
     }
   }
 
-  void Save(char kind, uint32_t user, const Entry& e, size_t size) {
-    if (!file_.is_open()) return;
+  static bool Parse(const std::string& line, char& kind, uint32_t& user, Entry& e) {
+    std::istringstream words(line);
+    std::string hex;
+    if (!(words >> e.frame >> e.read >> kind >> user >> e.result >> hex)) return false;
+    for (size_t i = 0; i + 1 < hex.size() && i / 2 < e.bytes.size(); i += 2) {
+      e.bytes[i / 2] = uint8_t(std::strtoul(hex.substr(i, 2).c_str(), nullptr, 16));
+    }
+    return true;
+  }
+
+  static std::string Line(char kind, uint32_t user, const Entry& e, size_t size) {
     std::string hex;
     for (size_t i = 0; i < size; ++i) hex += fmt::format("{:02X}", e.bytes[i]);
-    file_ << fmt::format("{} {} {} {} {} {}\n", e.frame, e.read, kind, user, e.result, hex)
-          << std::flush;
+    return fmt::format("{} {} {} {} {} {}", e.frame, e.read, kind, user, e.result, hex);
   }
+
+  void Save(char kind, uint32_t user, const Entry& e, size_t size) {
+    if (!file_.is_open()) return;
+    file_ << Line(kind, user, e, size) << '\n' << std::flush;
+  }
+
+  using Work = std::pair<uint64_t, uint64_t>;  // frame, hash
+  std::deque<Work> own_work_, other_work_;
+  std::optional<uint64_t> differs_;
+  uint64_t same_ = 0;
+  uint64_t last_known_ = 0;  // the first frame for which the other player's input isn't known yet
 
   bool opened_ = false;
   bool playing_ = false;
@@ -321,18 +481,19 @@ Input& TheInput() {
 void GuestTurnsFrame(KernelState* kernel_state) {
   if (!turns::HasTurn()) return;
   TheLog().Frame(kernel_state);
+  TheInput().EndFrame();
   ++g_frame;
 }
 
 uint32_t GuestTurnsInput(char kind, uint32_t user, void* data, size_t size,
-                         const std::function<uint32_t()>& read) {
-  if (!turns::On() || !turns::HasTurn()) return read();
+                         const std::function<uint32_t(uint32_t)>& read) {
+  if (!turns::On() || !turns::HasTurn()) return read(user);
   return TheInput().State(kind, user, data, size, read);
 }
 
 uint32_t GuestTurnsInputQueue(char kind, uint32_t user, void* data, size_t size,
-                              const std::function<uint32_t()>& read) {
-  if (!turns::On() || !turns::HasTurn()) return read();
+                              const std::function<uint32_t(uint32_t)>& read) {
+  if (!turns::On() || !turns::HasTurn()) return read(user);
   return TheInput().Queue(kind, user, data, size, read);
 }
 

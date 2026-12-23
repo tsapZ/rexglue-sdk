@@ -48,7 +48,7 @@ rex::input::InputSystem* input_system() {
   // "press A to join") never saw a pad plugged in later, nor the co-op add-on's network pad.
   static std::atomic<uint32_t> told{0};
   uint32_t now = 0;
-  GuestTurnsInput('G', 0, &now, sizeof(now), [&]() -> uint32_t {
+  GuestTurnsInput('G', 0, &now, sizeof(now), [&](uint32_t) -> uint32_t {
     now = is->devices_generation();
     return X_ERROR_SUCCESS;
   });
@@ -63,7 +63,7 @@ rex::input::InputSystem* input_system() {
 static X_RESULT ReadCapabilities(uint32_t user, uint32_t flags, X_INPUT_CAPABILITIES* caps) {
   auto* is = input_system();
   return GuestTurnsInput('C', user, caps, sizeof(*caps),
-                         [&]() -> uint32_t { return is->GetCapabilities(user, flags, caps); });
+                         [&](uint32_t pad) -> uint32_t { return is->GetCapabilities(pad, flags, caps); });
 }
 
 void XamResetInactivity_entry() {
@@ -317,8 +317,8 @@ X_RESULT ReadKeystroke(bool any, uint32_t user, uint32_t flags, X_INPUT_KEYSTROK
 }
 
 X_RESULT PinnedKeystroke(bool any, uint32_t user, uint32_t flags, X_INPUT_KEYSTROKE* out) {
-  return GuestTurnsInputQueue('K', any ? 0xFF : user, out, sizeof(*out), [&]() -> uint32_t {
-    return ReadKeystroke(any, user, flags, out);
+  return GuestTurnsInputQueue('K', any ? 0xFF : user, out, sizeof(*out), [&](uint32_t pad) -> uint32_t {
+    return ReadKeystroke(pad == 0xFF, pad, flags, out);
   });
 }
 }  // namespace
@@ -398,8 +398,8 @@ u32 XamInputGetState_entry(u32 user_index, u32 flags, ppc_ptr_t<X_INPUT_STATE> i
     }
     state = &unused;
   }
-  return GuestTurnsInput('S', actual_user_index, state, sizeof(*state), [&]() -> uint32_t {
-    const X_RESULT result = is->GetState(actual_user_index, state);
+  return GuestTurnsInput('S', actual_user_index, state, sizeof(*state), [&](uint32_t pad) -> uint32_t {
+    const X_RESULT result = is->GetState(pad, state);
     if (result == X_ERROR_SUCCESS) {
       HideInputDuringDialog(actual_user_index, *state);
     }
