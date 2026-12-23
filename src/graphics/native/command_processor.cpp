@@ -479,7 +479,7 @@ void NativeCommandProcessor::FrameStats::Add(const FrameStats& other) {
   fence_blocks += other.fence_blocks;
   fence_wait_us += other.fence_wait_us;
   resolve_captures += other.resolve_captures;
-  draw_us += other.draw_us;
+  draw_ns += other.draw_ns;
   record_us += other.record_us;
   swap_us += other.swap_us;
   watch_faults += other.watch_faults;
@@ -492,6 +492,7 @@ void NativeCommandProcessor::FrameStats::Add(const FrameStats& other) {
   pipeline_job_us += other.pipeline_job_us;
   draws_dropped += other.draws_dropped;
   draws_deferred += other.draws_deferred;
+  gpu.Add(other.gpu);
 }
 
 void NativeCommandProcessor::RefreshDebugStatsEnabled() {
@@ -506,6 +507,9 @@ void NativeCommandProcessor::AddWindowStatsToTotal() {
 }
 
 void NativeCommandProcessor::LogFrameStats(const FrameStats& stats, uint64_t frame) const {
+  const auto gpu_ms = [&stats](GpuPass pass) {
+    return stats.gpu.pass_ns[size_t(pass)] / 1000000;
+  };
   REXGPU_DEBUG(
       "Native Vulkan stats (frame {}): passes={} draws={} inline_res={} sep_res={} "
       "compute_color_res={} depth_res={} dont_care_color={} dont_care_depth={} "
@@ -513,16 +517,20 @@ void NativeCommandProcessor::LogFrameStats(const FrameStats& stats, uint64_t fra
       "fence_blocks={} fence_wait_ms={} record_ms={} resolve_captures={} "
       "draw_ms={} swap_ms={} watch_faults={} watch_fault_pages={} watch_arms={} "
       "watch_arm_pages={} pipelines_new={} pipeline_ms={} pipeline_max_ms={} "
-      "pipeline_jobs_ms={} draws_dropped={} draws_deferred={}",
+      "pipeline_jobs_ms={} draws_dropped={} draws_deferred={} gpu_ms={} gpu_color_ms={} "
+      "gpu_depth_ms={} gpu_color_res_ms={} gpu_depth_res_ms={} gpu_present_ms={} "
+      "gpu_untimed_passes={}",
       frame, stats.render_passes, stats.recorded_draws, stats.inline_resolves,
       stats.separate_resolves, stats.compute_color_resolves, stats.depth_resolves,
       stats.dont_care_color, stats.dont_care_depth, stats.load_clear_folded, stats.hoist_blocked,
       stats.memexport_fast, stats.memexport_full, stats.fence_blocks, stats.fence_wait_us / 1000,
       stats.record_us / 1000, stats.resolve_captures,
-      stats.draw_us / 1000, stats.swap_us / 1000, stats.watch_faults, stats.watch_fault_pages,
+      stats.draw_ns / 1000000, stats.swap_us / 1000, stats.watch_faults, stats.watch_fault_pages,
       stats.watch_arms, stats.watch_arm_pages, stats.pipelines_created, stats.pipeline_us / 1000,
       stats.pipeline_max_us / 1000, stats.pipeline_job_us / 1000, stats.draws_dropped,
-      stats.draws_deferred);
+      stats.draws_deferred, stats.gpu.total_ns / 1000000, gpu_ms(GpuPass::kColor),
+      gpu_ms(GpuPass::kDepth), gpu_ms(GpuPass::kColorResolve), gpu_ms(GpuPass::kDepthResolve),
+      gpu_ms(GpuPass::kPresent), stats.gpu.untimed_passes);
 }
 
 void NativeCommandProcessor::DestroyCachedPipelines() {
@@ -641,6 +649,7 @@ void NativeCommandProcessor::ShutdownContext() {
     vmaDestroyAllocator(vma_allocator_);
     vma_allocator_ = VK_NULL_HANDLE;
   }
+  gpu_pass_timer_.Shutdown();
   for (auto& frame : frames_) {
     vk.vkDestroyFence(device, frame.fence, nullptr);
     vk.vkDestroySemaphore(device, frame.sparse_bind_semaphore, nullptr);
@@ -1596,21 +1605,21 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
                                        IndexBufferInfo* index_buffer_info,
                                        bool /*major_mode_explicit*/) {
   struct DrawTimer {
-    uint64_t* total_us;
+    uint64_t* total_ns;
     std::chrono::steady_clock::time_point start{};
-    DrawTimer(uint64_t& total, bool enabled) : total_us(enabled ? &total : nullptr) {
+    DrawTimer(uint64_t& total, bool enabled) : total_ns(enabled ? &total : nullptr) {
       if (enabled) {
         start = std::chrono::steady_clock::now();
       }
     }
     ~DrawTimer() {
-      if (total_us) {
-        *total_us += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+      if (total_ns) {
+        *total_ns += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                   std::chrono::steady_clock::now() - start)
                                   .count());
       }
     }
-  } draw_timer{stats_.draw_us, debug_stats_enabled_};
+  } draw_timer{stats_.draw_ns, debug_stats_enabled_};
   const RegisterFile& regs = *register_file_;
   const auto mode = regs.Get<reg::RB_MODECONTROL>().edram_mode;
   if (mode == xenos::EdramMode::kCopy) {
@@ -4588,6 +4597,7 @@ bool NativeCommandProcessor::RecordDraws(std::span<const FrameCommand> commands,
                             0, 0, nullptr, 1, &barrier, 0, nullptr);
   }
   ++stats_.render_passes;
+  gpu_pass_timer_.BeginPass(draw.color_count ? GpuPass::kColor : GpuPass::kDepth);
   vk.vkCmdBeginRendering(command_buffer_, &rendering);
   DrawRenderState state;
   uint32_t recorded_draws = 0;
@@ -4635,6 +4645,7 @@ bool NativeCommandProcessor::RecordDraws(std::span<const FrameCommand> commands,
   }
   stats_.recorded_draws += recorded_draws;
   vk.vkCmdEndRendering(command_buffer_);
+  gpu_pass_timer_.EndPass();
   if (fold_inline) {
     inline_resolve->destination->Transition(command_buffer_,
                                             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
@@ -4759,6 +4770,7 @@ void NativeCommandProcessor::RecordResolve(const QueuedResolve& resolve) {
     if (!resolve.source->initialized()) {
       ExecuteDepthClear(resolve.source.get(), {{0, 0}, resolve.source->extent()}, {0.0f, 0});
     }
+    gpu_pass_timer_.BeginPass(GpuPass::kDepthResolve);
     constexpr auto compute = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
     TransitionTwoImages(command_buffer_, *vulkan_device_, *resolve.source,
                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, compute,
@@ -4769,12 +4781,14 @@ void NativeCommandProcessor::RecordResolve(const QueuedResolve& resolve) {
                            {resolve.source_offset, resolve.extent}, resolve.destination_offset,
                            resolve.source->samples() != VK_SAMPLE_COUNT_1_BIT, resolve.depth_sample,
                            resolve.depth_scale);
+    gpu_pass_timer_.EndPass();
     return;
   }
   const auto& vk = vulkan_device_->functions();
   if (!resolve.source->initialized()) {
     resolve.source->Clear(command_buffer_, {});
   }
+  gpu_pass_timer_.BeginPass(GpuPass::kColorResolve);
   if (resolve.color_descriptor != SIZE_MAX) {
     ++stats_.compute_color_resolves;
     constexpr auto compute = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
@@ -4825,6 +4839,7 @@ void NativeCommandProcessor::RecordResolve(const QueuedResolve& resolve) {
                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
     }
   }
+  gpu_pass_timer_.EndPass();
   resolve.destination->Transition(command_buffer_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                   kAllShaderReadStages, VK_ACCESS_SHADER_READ_BIT);
   if (resolve.clear_color) {
@@ -4916,6 +4931,7 @@ bool NativeCommandProcessor::RetireFrame(FrameSlot& frame) {
   // clock_.retired BEFORE clearing kept_textures / kept_images so purges and
   // descriptor-set reclamation see the updated retired submission.
   if (result == VK_SUCCESS) {
+    gpu_pass_timer_.Collect(uint32_t(&frame - frames_.data()), stats_.gpu);
     clock_.retired = std::max(clock_.retired, frame.submission);
     draw_uploads_->Reclaim(clock_.retired);
   }
@@ -5093,6 +5109,7 @@ bool NativeCommandProcessor::BeginCommands() {
     return false;
   }
   command_buffer_ = frame.command_buffer;
+  gpu_pass_timer_.Begin(*vulkan_device_, command_buffer_, current_frame_, debug_stats_enabled_);
   presented_.reset();
   return true;
 }
@@ -5299,6 +5316,7 @@ size_t NativeCommandProcessor::RecordPending() {
 
 bool NativeCommandProcessor::SubmitCommands() {
   const auto& vk = vulkan_device_->functions();
+  gpu_pass_timer_.End();
   if (vk.vkEndCommandBuffer(command_buffer_) != VK_SUCCESS) {
     AbandonRecording();
     return false;
@@ -5462,6 +5480,7 @@ bool NativeCommandProcessor::RenderGuestOutput(ui::Presenter::GuestOutputRefresh
     presented_resolve_address().reset();
   }
 
+  gpu_pass_timer_.BeginPass(GpuPass::kPresent);
   VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
   barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
   barrier.image = output.image();
