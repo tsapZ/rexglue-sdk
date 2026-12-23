@@ -13,6 +13,7 @@
 #include <cstring>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <rex/assert.h>
@@ -730,6 +731,42 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
     if (with_gpu_emulation) {
       XE_UI_VULKAN_FEATURE_2(features_EXT_robustness2, nullDescriptor)
     }
+  }
+
+  // The list above names what is there; what the renderer would use and this device lacks is the fact a problem report
+  // needs, in one line (features an extension brings count as missing without it).
+  if (with_gpu_emulation) {
+    const auto& p = device->properties_;
+    const std::pair<const char*, bool> wanted[] = {
+        {"geometryShader", p.geometryShader},
+        {"tessellationShader", p.tessellationShader},
+        {"sampleRateShading", p.sampleRateShading},
+        {"depthClamp", p.depthClamp},
+        {"fillModeNonSolid", p.fillModeNonSolid},
+        {"samplerAnisotropy", p.samplerAnisotropy},
+        {"independentBlend", p.independentBlend},
+        {"fullDrawIndexUint32", p.fullDrawIndexUint32},
+        {"vertexPipelineStoresAndAtomics", p.vertexPipelineStoresAndAtomics},
+        {"fragmentStoresAndAtomics", p.fragmentStoresAndAtomics},
+        {"shaderClipDistance", p.shaderClipDistance},
+        {"shaderCullDistance", p.shaderCullDistance},
+        {"sparseBinding", p.sparseBinding},
+        {"sparseResidencyBuffer", p.sparseResidencyBuffer},
+        {"samplerMirrorClampToEdge", p.samplerMirrorClampToEdge},
+        {"shaderDemoteToHelperInvocation", p.shaderDemoteToHelperInvocation},
+        {"dynamicRendering", p.dynamicRendering},
+        {"imageViewFormatReinterpretation", p.imageViewFormatReinterpretation},
+        {"imageViewFormatSwizzle", p.imageViewFormatSwizzle},
+        {"fragmentShaderSampleInterlock", p.fragmentShaderSampleInterlock},
+        {"nonSeamlessCubeMap", p.nonSeamlessCubeMap},
+        {"customBorderColors", p.customBorderColors},
+        {"nullDescriptor", p.nullDescriptor},
+    };
+    std::string missing;
+    for (const auto& [name, there] : wanted) {
+      if (!there) missing += (missing.empty() ? "" : ", ") + std::string(name);
+    }
+    REXLOG_INFO("Vulkan features missing: {}", missing.empty() ? "none" : missing);
   }
 
 #undef XE_UI_VULKAN_LIMIT
