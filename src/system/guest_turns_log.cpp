@@ -21,6 +21,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -67,6 +68,10 @@ constexpr size_t kVirtualBlocks = size_t(1) << (32 - kBlockShift);
 constexpr size_t kPhysicalBlocks = size_t(0x20000000) >> kBlockShift;
 
 uint64_t g_frame = 0;
+
+std::mutex g_posted_mutex;
+std::vector<std::string> g_posted;  // GuestTurnsPost, until the end of the frame
+std::function<void(uint32_t, const std::string&)> g_handler;
 
 class Log {
  public:
@@ -264,10 +269,28 @@ class Input {
     GuestTurnsLink* link = GuestTurnsLink::Get();
     if (!link || link->gone()) return;
     const uint64_t work = turns::GetStats().work_hash;
+    std::vector<std::string> posted;
+    {
+      std::lock_guard lock(g_posted_mutex);
+      posted.swap(g_posted);
+    }
+    for (std::string& text : posted) {
+      link->Send(fmt::format("E {} {}", g_frame + link->delay(), text));
+      events_[link->player()].emplace_back(g_frame + link->delay(), std::move(text));
+    }
     link->Send(fmt::format("D {} {} {:X}", g_frame + link->delay(), g_frame, work));
     own_work_.emplace_back(g_frame, work);
     // Also when the game asks for no input (a load): neither copy gets further ahead than the delay.
     while (last_known_ < g_frame + 1 && Take(*link)) {
+    }
+    // Both copies know all events up to this frame now.
+    for (uint32_t player = 0; player < kLinkedPlayers; ++player) {
+      auto& events = events_[player];
+      while (!events.empty() && events.front().first <= g_frame) {
+        const std::string text = std::move(events.front().second);
+        events.pop_front();
+        if (g_handler) g_handler(player, text);
+      }
     }
     Compare();
     if (g_frame && g_frame % 600 == 0) {
@@ -370,6 +393,14 @@ class Input {
       Compare();
       return true;
     }
+    if (line->starts_with("E ")) {
+      const size_t text = line->find(' ', 2);
+      if (text != std::string::npos) {
+        events_[1 - link.player()].emplace_back(std::strtoull(line->c_str() + 2, nullptr, 10),
+                                                line->substr(text + 1));
+      }
+      return true;
+    }
     char kind = 0;
     uint32_t user = 0;
     Entry e;
@@ -456,6 +487,7 @@ class Input {
 
   using Work = std::pair<uint64_t, uint64_t>;  // frame, hash
   std::deque<Work> own_work_, other_work_;
+  std::array<std::deque<std::pair<uint64_t, std::string>>, kLinkedPlayers> events_;
   std::optional<uint64_t> differs_;
   uint64_t same_ = 0;
   uint64_t last_known_ = 0;  // the first frame for which the other player's input isn't known yet
@@ -495,6 +527,23 @@ uint32_t GuestTurnsInputQueue(char kind, uint32_t user, void* data, size_t size,
                               const std::function<uint32_t(uint32_t)>& read) {
   if (!turns::On() || !turns::HasTurn()) return read(user);
   return TheInput().Queue(kind, user, data, size, read);
+}
+
+bool GuestTurnsLinked() {
+  // The settings alone, no waiting for the other copy: any thread may ask.
+  static const bool linked = turns::On() && GuestTurnsLink::Wanted();
+  return linked;
+}
+
+uint32_t GuestTurnsPlayer() { return GuestTurnsLinked() && !GuestTurnsLink::WantedAsHost() ? 1 : 0; }
+
+void GuestTurnsPost(std::string text) {
+  std::lock_guard lock(g_posted_mutex);
+  g_posted.push_back(std::move(text));
+}
+
+void SetGuestTurnsHandler(std::function<void(uint32_t, const std::string&)> handler) {
+  g_handler = std::move(handler);
 }
 
 }  // namespace rex::system

@@ -112,6 +112,9 @@ int64_t Find(bool host, uint16_t port) {
 GuestTurnsLink::GuestTurnsLink(int64_t socket, uint32_t player, uint64_t delay)
     : socket_(socket), player_(player), delay_(delay) {}
 
+bool GuestTurnsLink::Wanted() { return !REXCVAR_GET(guest_turns_link).empty(); }
+bool GuestTurnsLink::WantedAsHost() { return REXCVAR_GET(guest_turns_link).starts_with("host:"); }
+
 GuestTurnsLink* GuestTurnsLink::Get() {
   // Never destroyed: a guest thread may still be in here when the statics go.
   static GuestTurnsLink* link = []() -> GuestTurnsLink* {

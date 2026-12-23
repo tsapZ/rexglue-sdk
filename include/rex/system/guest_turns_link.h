@@ -17,6 +17,9 @@ class GuestTurnsLink {
   // The link guest_turns_link names, connected at the first call (waits for the other copy for up to
   // two minutes); null: no link, or none came about.
   static GuestTurnsLink* Get();
+  // What the setting asks for, without waiting for anybody.
+  static bool Wanted();
+  static bool WantedAsHost();
 
   // Which player this copy is: 0 the one that waits for the other ("host:<port>"), 1 the other.
   uint32_t player() const { return player_; }

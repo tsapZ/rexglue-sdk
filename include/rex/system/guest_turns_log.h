@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <string>
 
 namespace rex::system {
 
@@ -29,5 +30,17 @@ uint32_t GuestTurnsInput(char kind, uint32_t user, void* data, size_t size,
 // user 0xFF: any player.
 uint32_t GuestTurnsInputQueue(char kind, uint32_t user, void* data, size_t size,
                               const std::function<uint32_t(uint32_t)>& read);
+
+// With guest_turns_link, for what reaches the game from outside other than by the controllers (a
+// figure on the portal). Whoever changes such a thing posts it instead, and the handler makes the
+// change, in both copies at the end of the same guest frame.
+// Whether two copies are linked. Which player this copy is: 0 or 1.
+bool GuestTurnsLinked();
+uint32_t GuestTurnsPlayer();
+// From any thread. text: no line breaks; it comes to the handler of both copies as it is.
+void GuestTurnsPost(std::string text);
+// Called by the guest thread that ends the frame; player: whose copy posted it. Set it before the
+// game runs.
+void SetGuestTurnsHandler(std::function<void(uint32_t player, const std::string& text)> handler);
 
 }  // namespace rex::system
