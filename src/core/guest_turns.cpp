@@ -37,6 +37,11 @@ REXCVAR_DEFINE_BOOL(guest_turns_pin_gpu, true, "Kernel",
                     "guest_threads_in_turn: the GPU's command thread works only while no guest "
                     "thread does, so its results come at fixed places. Off = faster, not exact")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_BOOL(guest_turns_gpu_beside, true, "Kernel",
+                    "guest_turns_pin_gpu: the GPU's command thread works beside the guest threads, only "
+                    "what the guest can see of it waits for the fixed places. Off = it does not work "
+                    "while a guest thread does")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_INT32(guest_turns_stuck_ms, 250, "Kernel",
                      "guest_threads_in_turn: a thread that loops in one place this long without "
                      "giving up its turn loses it, so the game goes on but is no longer exact (0 = "
@@ -107,6 +112,7 @@ struct Baton {
   uint64_t frame_due = 0;
 
   bool pin_gpu = false;
+  bool gpu_beside = false;  // only with pin_gpu
   Record* gpu_thread = nullptr;
   uint64_t gpu_submitted = 0;
   uint64_t gpu_done = 0;
@@ -573,12 +579,13 @@ void Start() {
     }
     b.order.AdvanceTo(kStartTicks);
     b.pin_gpu = REXCVAR_GET(guest_turns_pin_gpu);
+    b.gpu_beside = b.pin_gpu && REXCVAR_GET(guest_turns_gpu_beside);
   }
   g_on.store(true);
   std::thread([] { B().Keep(); }).detach();
   REXLOG_INFO("guest_threads_in_turn: on, {} the GPU pinned, {} guest frames a second (0 = as "
               "frame_rate_limit)",
-              b.pin_gpu ? "with" : "without", REXCVAR_GET(guest_turns_fps));
+              b.gpu_beside ? "beside" : b.pin_gpu ? "with" : "without", REXCVAR_GET(guest_turns_fps));
 }
 
 void LetGo() {
@@ -1009,6 +1016,7 @@ void GpuSubmitted() {
   Baton& b = B();
   Lock lock(b.mutex);
   ++b.gpu_submitted;
+  if (b.gpu_beside) b.gpu.notify_all();
 }
 
 uint64_t GpuSeen() {
@@ -1020,8 +1028,26 @@ uint64_t GpuSeen() {
 void GpuBegin() {
   Baton& b = B();
   Lock lock(b.mutex);
-  if (!b.pin_gpu) return;
+  if (!b.pin_gpu || b.gpu_beside) return;
   b.gpu.wait(lock, [&] { return b.gpu_open || b.free; });
+}
+
+bool GpuBeside() {
+  static const bool beside = [] {
+    Baton& b = B();
+    Lock lock(b.mutex);
+    return b.gpu_beside;
+  }();
+  return beside;
+}
+
+bool GpuMayHandOut(uint64_t seen) {
+  Baton& b = B();
+  Lock lock(b.mutex);
+  // Now and then back to the caller: a host callback or the end of the game may wait for it.
+  b.gpu.wait_for(lock, std::chrono::milliseconds(2),
+                 [&] { return b.gpu_open || b.free || b.gpu_submitted != seen; });
+  return b.gpu_submitted == seen && (b.gpu_open || b.free);
 }
 
 void GpuDone(uint64_t seen) {

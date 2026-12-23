@@ -147,6 +147,12 @@ uint64_t GpuSeen();              // before it looks for work
 void GpuBegin();                 // before it works: waits until it may
 void GpuDone(uint64_t seen);     // it has nothing left of what it saw
 void GpuStall();                 // it waits for memory: returns when it may look again
+// With guest_turns_gpu_beside it works all the time and keeps what the guest can see (fences, the read
+// pointer, interrupts) until it may hand it out: at the same places where a pinned one works.
+bool GpuBeside();
+// It has nothing to do, or waits for memory. True: hand out what is kept now, then GpuDone() or
+// GpuStall(). False: more work came, or it is time to look again.
+bool GpuMayHandOut(uint64_t seen);
 void DrainGpu();                 // the guest waits for it
 
 // For the log (guest_turns_log.cpp).

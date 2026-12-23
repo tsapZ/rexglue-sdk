@@ -585,6 +585,92 @@ void CommandProcessor::SetDesiredSwapPostEffect(SwapPostEffect swap_post_effect)
   CallInThread([this, swap_post_effect]() { swap_post_effect_actual_ = swap_post_effect; });
 }
 
+void CommandProcessor::GiveToGuest(const GuestEffect& effect) {
+  if (rex::thread::turns::On() && rex::thread::turns::GpuBeside()) {
+    guest_effects_.push_back(effect);
+  } else {
+    MakeGuestEffect(effect);
+  }
+}
+
+void CommandProcessor::MakeGuestEffect(const GuestEffect& effect) {
+  switch (effect.kind) {
+    case GuestEffect::Kind::kStore:
+      memory::store(memory_->TranslatePhysical(effect.address), effect.value);
+      break;
+    case GuestEffect::Kind::kStoreCounter:
+      memory::store(memory_->TranslatePhysical(effect.address),
+                    GpuSwap(counter_, static_cast<xenos::Endian>(effect.value)));
+      break;
+    case GuestEffect::Kind::kExtents: {
+      // Let us hope we can fake this.
+      // This callback tells the driver the xy coordinates affected by a previous
+      // drawcall.
+      // https://www.google.com/patents/US20060055701
+      uint16_t extents[] = {
+          0 >> 3,                                    // min x
+          xenos::kTexture2DCubeMaxWidthHeight >> 3,  // max x
+          0 >> 3,                                    // min y
+          xenos::kTexture2DCubeMaxWidthHeight >> 3,  // max y
+          0,                                         // min z
+          1,                                         // max z
+      };
+      memory::copy_and_swap_16_unaligned(memory_->TranslatePhysical(effect.address), extents,
+                                         rex::countof(extents));
+      break;
+    }
+    case GuestEffect::Kind::kSampleCounts: {
+      const uint32_t kQueryFinished = rex::byte_swap(0xFFFFFEED);
+      auto* pSampleCounts = memory_->TranslatePhysical<xe_gpu_depth_sample_counts*>(effect.address);
+      if (!pSampleCounts) {
+        break;
+      }
+      // 0xFFFFFEED is written to this two locations by D3D only on D3DISSUE_END
+      // and used to detect a finished query.
+      bool is_end_via_z_pass =
+          pSampleCounts->ZPass_A == kQueryFinished || pSampleCounts->ZPass_B == kQueryFinished;
+      // Older versions of D3D also checks for ZFail (4D5307D5).
+      bool is_end_via_z_fail =
+          pSampleCounts->ZFail_A == kQueryFinished || pSampleCounts->ZFail_B == kQueryFinished;
+      std::memset(pSampleCounts, 0, sizeof(xe_gpu_depth_sample_counts));
+      if (is_end_via_z_pass || is_end_via_z_fail) {
+        pSampleCounts->ZPass_A = effect.value;
+        pSampleCounts->Total_A = effect.value;
+      }
+      break;
+    }
+    case GuestEffect::Kind::kInterrupt:
+      if (graphics_system_) {
+        graphics_system_->DispatchInterruptCallback(1, effect.address);
+      }
+      break;
+  }
+}
+
+void CommandProcessor::HandOutGuestEffects() {
+  // By number and as a copy: an interrupt's guest code may add to the list.
+  for (size_t i = 0; i < guest_effects_.size(); ++i) {
+    const GuestEffect effect = guest_effects_[i];
+    MakeGuestEffect(effect);
+  }
+  guest_effects_.clear();
+}
+
+uint32_t CommandProcessor::LoadWithGuestEffects(uint32_t address) {
+  for (auto effect = guest_effects_.rbegin(); effect != guest_effects_.rend(); ++effect) {
+    if (effect->address != address) {
+      continue;
+    }
+    if (effect->kind == GuestEffect::Kind::kStore) {
+      return effect->value;
+    }
+    if (effect->kind == GuestEffect::Kind::kStoreCounter) {
+      return GpuSwap(counter_, static_cast<xenos::Endian>(effect->value));
+    }
+  }
+  return *reinterpret_cast<volatile uint32_t*>(memory_->TranslatePhysical(address));
+}
+
 void CommandProcessor::WorkerThreadMain() {
   namespace turns = rex::thread::turns;
   if (turns::On()) turns::GpuAttach();
@@ -623,8 +709,17 @@ void CommandProcessor::WorkerThreadMain() {
       while (worker_running_ && !has_pending_fns_.load(std::memory_order_acquire) &&
              !HasReadBackRequest() && ring_generation_.load() == ring_generation_seen_ &&
              (write_ptr_index == 0xBAADF00D || read_ptr_index_ == write_ptr_index)) {
-        if (turns::On()) turns::GpuDone(turns_seen);
-        rex::thread::Wait(write_ptr_index_event_.get(), REX_PLATFORM_WIN32);
+        if (turns::On() && turns::GpuBeside()) {
+          // Everything is worked off. The guest hears of it when it waits; more work may come before.
+          if (turns::GpuMayHandOut(turns_seen)) {
+            HandOutGuestEffects();
+            turns::GpuDone(turns_seen);
+            rex::thread::Wait(write_ptr_index_event_.get(), REX_PLATFORM_WIN32);
+          }
+        } else {
+          if (turns::On()) turns::GpuDone(turns_seen);
+          rex::thread::Wait(write_ptr_index_event_.get(), REX_PLATFORM_WIN32);
+        }
         if (turns::On()) turns_seen = turns::GpuSeen();
         write_ptr_index = write_ptr_index_.load();
       }
@@ -654,8 +749,7 @@ void CommandProcessor::WorkerThreadMain() {
     // TODO(benvanik): use reader->Read_update_freq_ and only issue after moving
     //     that many indices.
     if (read_ptr_writeback_ptr_) {
-      memory::store_and_swap<uint32_t>(memory_->TranslatePhysical(read_ptr_writeback_ptr_),
-                                       read_ptr_index_);
+      GiveToGuest({GuestEffect::Kind::kStore, read_ptr_writeback_ptr_, rex::byte_swap(read_ptr_index_)});
     }
 
     // FIXME: We're supposed to process the WAIT_UNTIL register at this point,
@@ -789,7 +883,7 @@ void CommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
       // Enabled - write to address.
       uint32_t scratch_addr = regs.values[XE_GPU_REG_SCRATCH_ADDR];
       uint32_t mem_addr = scratch_addr + (scratch_reg * 4);
-      memory::store_and_swap<uint32_t>(memory_->TranslatePhysical(mem_addr), value);
+      GiveToGuest({GuestEffect::Kind::kStore, mem_addr, rex::byte_swap(value)});
     }
   } else {
     switch (index) {
@@ -1366,9 +1460,7 @@ bool CommandProcessor::ExecutePacketType3_INTERRUPT(memory::RingBuffer* reader, 
   uint32_t cpu_mask = reader->ReadAndSwap<uint32_t>();
   for (int n = 0; n < 6; n++) {
     if (cpu_mask & (1 << n)) {
-      if (graphics_system_) {
-        graphics_system_->DispatchInterruptCallback(1, n);
-      }
+      GiveToGuest({GuestEffect::Kind::kInterrupt, uint32_t(n), 0});
     }
   }
   return true;
@@ -1446,8 +1538,7 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
   do {
     uint32_t value = 0;
     if (is_memory) {
-      value =
-          *reinterpret_cast<uint32_t*>(memory_->TranslatePhysical(poll_reg_addr & ~uint32_t(0x3)));
+      value = LoadWithGuestEffects(poll_reg_addr & ~uint32_t(0x3));
       value = xenos::GpuSwap(value, static_cast<xenos::Endian>(poll_reg_addr & 0x3));
     } else {
       value = ReadRegisterValue(poll_reg_addr);
@@ -1490,7 +1581,13 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
       // Wait.
       if (rex::thread::turns::On()) {
         // Guest threads in turn: nothing changes before a guest thread had a turn.
-        rex::thread::turns::GpuStall();
+        namespace turns = rex::thread::turns;
+        if (!turns::GpuBeside()) {
+          turns::GpuStall();
+        } else if (turns::GpuMayHandOut(turns::GpuSeen())) {
+          HandOutGuestEffects();
+          turns::GpuStall();
+        }
         rex::thread::SyncMemory();
         if (!worker_running_) {
           return false;
@@ -1563,7 +1660,7 @@ bool CommandProcessor::ExecutePacketType3_REG_TO_MEM(memory::RingBuffer* reader,
   auto endianness = static_cast<xenos::Endian>(mem_addr & 0x3);
   mem_addr &= ~0x3;
   reg_val = GpuSwap(reg_val, endianness);
-  memory::store(memory_->TranslatePhysical(mem_addr), reg_val);
+  GiveToGuest({GuestEffect::Kind::kStore, mem_addr, reg_val});
 
   return true;
 }
@@ -1577,7 +1674,7 @@ bool CommandProcessor::ExecutePacketType3_MEM_WRITE(memory::RingBuffer* reader, 
     auto endianness = static_cast<xenos::Endian>(write_addr & 0x3);
     auto addr = write_addr & ~0x3;
     write_data = GpuSwap(write_data, endianness);
-    memory::store(memory_->TranslatePhysical(addr), write_data);
+    GiveToGuest({GuestEffect::Kind::kStore, addr, write_data});
     write_addr += 4;
   }
 
@@ -1598,7 +1695,7 @@ bool CommandProcessor::ExecutePacketType3_COND_WRITE(memory::RingBuffer* reader,
     // Memory.
     auto endianness = static_cast<xenos::Endian>(poll_reg_addr & 0x3);
     poll_reg_addr &= ~0x3;
-    value = memory::load<uint32_t>(memory_->TranslatePhysical(poll_reg_addr));
+    value = LoadWithGuestEffects(poll_reg_addr);
     value = GpuSwap(value, endianness);
   } else {
     // Register.
@@ -1638,7 +1735,7 @@ bool CommandProcessor::ExecutePacketType3_COND_WRITE(memory::RingBuffer* reader,
       auto endianness = static_cast<xenos::Endian>(write_reg_addr & 0x3);
       write_reg_addr &= ~0x3;
       write_data = GpuSwap(write_data, endianness);
-      memory::store(memory_->TranslatePhysical(write_reg_addr), write_data);
+      GiveToGuest({GuestEffect::Kind::kStore, write_reg_addr, write_data});
     } else {
       // Register.
       WriteRegister(write_reg_addr, write_data);
@@ -1672,18 +1769,15 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_SHD(memory::RingBuffer* re
 
   // Writeback initiator.
   WriteRegister(XE_GPU_REG_VGT_EVENT_INITIATOR, initiator & 0x3F);
-  uint32_t data_value;
-  if ((initiator >> 31) & 0x1) {
-    // Write counter (GPU vblank counter?).
-    data_value = counter_;
-  } else {
-    // Write value.
-    data_value = value;
-  }
   auto endianness = static_cast<xenos::Endian>(address & 0x3);
   address &= ~0x3;
-  data_value = GpuSwap(data_value, endianness);
-  memory::store(memory_->TranslatePhysical(address), data_value);
+  if ((initiator >> 31) & 0x1) {
+    // Write counter (GPU vblank counter?).
+    GiveToGuest({GuestEffect::Kind::kStoreCounter, address, uint32_t(endianness)});
+  } else {
+    // Write value.
+    GiveToGuest({GuestEffect::Kind::kStore, address, GpuSwap(value, endianness)});
+  }
   return true;
 }
 
@@ -1697,28 +1791,13 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_EXT(memory::RingBuffer* re
   auto endianness = static_cast<xenos::Endian>(address & 0x3);
   address &= ~0x3;
 
-  // Let us hope we can fake this.
-  // This callback tells the driver the xy coordinates affected by a previous
-  // drawcall.
-  // https://www.google.com/patents/US20060055701
-  uint16_t extents[] = {
-      0 >> 3,                                    // min x
-      xenos::kTexture2DCubeMaxWidthHeight >> 3,  // max x
-      0 >> 3,                                    // min y
-      xenos::kTexture2DCubeMaxWidthHeight >> 3,  // max y
-      0,                                         // min z
-      1,                                         // max z
-  };
   assert_true(endianness == xenos::Endian::k8in16);
-  memory::copy_and_swap_16_unaligned(memory_->TranslatePhysical(address), extents,
-                                     rex::countof(extents));
+  GiveToGuest({GuestEffect::Kind::kExtents, address, 0});
   return true;
 }
 
 bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuffer* reader,
                                                           uint32_t packet, uint32_t count) {
-  // Set by D3D as BE but struct ABI is LE
-  const uint32_t kQueryFinished = rex::byte_swap(0xFFFFFEED);
   assert_true(count == 1);
   uint32_t initiator = reader->ReadAndSwap<uint32_t>();
   // Writeback initiator.
@@ -1729,23 +1808,8 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuffer* re
   // As a workaround report some fixed amount of passed samples.
   auto fake_sample_count = REXCVAR_GET(query_occlusion_fake_sample_count);
   if (fake_sample_count >= 0) {
-    auto* pSampleCounts = memory_->TranslatePhysical<xe_gpu_depth_sample_counts*>(
-        register_file_->values[XE_GPU_REG_RB_SAMPLE_COUNT_ADDR]);
-    if (!pSampleCounts) {
-      return true;
-    }
-    // 0xFFFFFEED is written to this two locations by D3D only on D3DISSUE_END
-    // and used to detect a finished query.
-    bool is_end_via_z_pass =
-        pSampleCounts->ZPass_A == kQueryFinished || pSampleCounts->ZPass_B == kQueryFinished;
-    // Older versions of D3D also checks for ZFail (4D5307D5).
-    bool is_end_via_z_fail =
-        pSampleCounts->ZFail_A == kQueryFinished || pSampleCounts->ZFail_B == kQueryFinished;
-    std::memset(pSampleCounts, 0, sizeof(xe_gpu_depth_sample_counts));
-    if (is_end_via_z_pass || is_end_via_z_fail) {
-      pSampleCounts->ZPass_A = fake_sample_count;
-      pSampleCounts->Total_A = fake_sample_count;
-    }
+    GiveToGuest({GuestEffect::Kind::kSampleCounts, register_file_->values[XE_GPU_REG_RB_SAMPLE_COUNT_ADDR],
+                 uint32_t(fake_sample_count)});
   }
 
   return true;
