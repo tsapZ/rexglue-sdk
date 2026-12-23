@@ -247,8 +247,12 @@ X_STATUS XObject::Wait(uint32_t wait_reason, uint32_t processor_mode, uint32_t a
     const auto waited = turns::Wait(&turn_object_, 1, false, alertable != 0,
                                     turns::FromGuestTimeout(reinterpret_cast<int64_t*>(opt_timeout)));
     XThread::CheckTitleTermination();
-    if (waited.end == turns::WaitEnd::kSignalled) WaitCallback();
-    return TurnStatus(waited, false);
+    // The title's end let go of every wait: for a thread that is no end of it, and the host may
+    // take it for the game's. Its real end is waited for below.
+    if (turns::On() || type_ != Type::Thread) {
+      if (waited.end == turns::WaitEnd::kSignalled) WaitCallback();
+      return TurnStatus(waited, false);
+    }
   }
 
   auto wait_handle = GetWaitHandle();
