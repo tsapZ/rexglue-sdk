@@ -15,6 +15,7 @@
 #include <rex/assert.h>
 #include <rex/audio/audio_driver.h>
 #include <rex/audio/audio_system.h>
+#include <rex/audio/callback_pace.h>
 #include <rex/audio/flags.h>
 #include <rex/audio/xma/decoder.h>
 #include <rex/dbg.h>
@@ -30,6 +31,9 @@
 REXCVAR_DEFINE_INT32(
     audio_maxqframes, 8, "Audio",
     "Max buffered audio frames (range 4-64). Lower reduces latency but may cause stuttering.");
+REXCVAR_DEFINE_BOOL(audio_even_pace, true, "Audio",
+                    "Spread the game's sound mixing out evenly when the sound output takes a lot at once (off: a buzz "
+                    "or slow, choppy sound on some outputs)");
 
 // As with normal Microsoft, there are like twelve different ways to access
 // the audio APIs. Early games use XMA*() methods almost exclusively to touch
@@ -121,6 +125,7 @@ void AudioSystem::WorkerThreadMain() {
   uint32_t mix_blocks = 0, mix_slow = 0;
   bool mix_logged = false;
   MixClock::time_point mix_since = MixClock::now();
+  CallbackPace pace[kMaximumClientCount];
 
   // Main run loop.
   uint32_t diag_pump_count = 0;
@@ -155,6 +160,16 @@ void AudioSystem::WorkerThreadMain() {
     bool pumped = false;
     if (result.first == rex::thread::WaitResult::kSuccess) {
       auto index = result.second;
+
+      // Before the client is looked up: it may be gone after the nap.
+      if (REXCVAR_GET(audio_even_pace)) {
+        for (;;) {
+          const auto wait = pace[index].WaitFor(CallbackPace::Clock::now());
+          if (wait <= CallbackPace::Clock::duration::zero() || !worker_running_) break;
+          thread::Nap(std::chrono::ceil<std::chrono::microseconds>(wait));
+        }
+        pace[index].Called(CallbackPace::Clock::now());
+      }
 
       auto global_lock = global_critical_region_.Acquire();
       uint32_t client_callback = clients_[index].callback;
