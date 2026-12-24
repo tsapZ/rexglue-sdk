@@ -2,6 +2,9 @@
  ******************************************************************************
  * ReXGlue SDK: Skylanders fork                                               *
  ******************************************************************************
+ * Copyright (c) 2026 tsapZ and Skylanders: Core of Light contributors        *
+ * Released under the BSD license - see LICENSE in the root for more details. *
+ ******************************************************************************
  */
 
 #pragma once

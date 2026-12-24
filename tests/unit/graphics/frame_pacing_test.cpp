@@ -1,3 +1,13 @@
+/**
+ * @file        tests/unit/graphics/frame_pacing_test.cpp
+ * @brief       Tests for the frame pacing numbers
+ *
+ * @copyright   Copyright (c) 2026 tsapZ and Skylanders: Core of Light contributors
+ *
+ * @license     BSD 3-Clause License
+ *              See LICENSE file in the project root for full license text.
+ */
+
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 

@@ -12,6 +12,11 @@
  * heartbeat fresh. There are kFrameSharePlaces places, 0 and up, each for one program with its own
  * ring; a program holds its place with the named mutex "<block name>.reader". Without a block the
  * cost is one look for each a second.
+ *
+ * @copyright   Copyright (c) 2026 tsapZ and Skylanders: Core of Light contributors
+ *
+ * @license     BSD 3-Clause License
+ *              See LICENSE file in the project root for full license text.
  */
 #pragma once
 

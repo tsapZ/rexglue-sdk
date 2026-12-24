@@ -1,3 +1,13 @@
+/**
+ * @file        tests/unit/graphics/blend_constant_test.cpp
+ * @brief       Blending with the constant alpha
+ *
+ * @copyright   Copyright (c) 2026 tsapZ and Skylanders: Core of Light contributors
+ *
+ * @license     BSD 3-Clause License
+ *              See LICENSE file in the project root for full license text.
+ */
+
 #include <catch2/catch_test_macros.hpp>
 
 #include <rex/graphics/registers.h>

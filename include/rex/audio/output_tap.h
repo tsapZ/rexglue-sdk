@@ -1,3 +1,13 @@
+/**
+ * @file        rex/audio/output_tap.h
+ * @brief       A tap on the sound the PC plays
+ *
+ * @copyright   Copyright (c) 2026 tsapZ and Skylanders: Core of Light contributors
+ *
+ * @license     BSD 3-Clause License
+ *              See LICENSE file in the project root for full license text.
+ */
+
 #pragma once
 
 // A tap on the audio the PC plays: the host can see each block of the game's sound as it goes to

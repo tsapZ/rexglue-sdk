@@ -2,6 +2,8 @@
  * @file        tests/unit/core/wait_multiple_test.cpp
  * @brief       Waiting on several objects must sleep, not spin
  *
+ * @copyright   Copyright (c) 2026 tsapZ and Skylanders: Core of Light contributors
+ *
  * @license     BSD 3-Clause License
  *              See LICENSE file in the project root for full license text.
  */

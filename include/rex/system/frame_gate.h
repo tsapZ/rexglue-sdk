@@ -1,3 +1,13 @@
+/**
+ * @file        rex/system/frame_gate.h
+ * @brief       Holds the game still for a menu
+ *
+ * @copyright   Copyright (c) 2026 tsapZ and Skylanders: Core of Light contributors
+ *
+ * @license     BSD 3-Clause License
+ *              See LICENSE file in the project root for full license text.
+ */
+
 #pragma once
 
 // Holding the game still for a menu: while held, the guest's next VdSwap waits until it is

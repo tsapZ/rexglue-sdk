@@ -1,3 +1,13 @@
+/**
+ * @file        rex/thread/spin_pause.h
+ * @brief       A step of a guest spin-wait
+ *
+ * @copyright   Copyright (c) 2026 tsapZ and Skylanders: Core of Light contributors
+ *
+ * @license     BSD 3-Clause License
+ *              See LICENSE file in the project root for full license text.
+ */
+
 #pragma once
 
 // A guest spin-wait step. Xbox 360 code lowers its hardware thread's priority (cctpl) inside its
