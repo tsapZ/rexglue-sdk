@@ -703,6 +703,12 @@ void* Memory::RegisterPhysicalMemoryInvalidationCallback(
   return entry;
 }
 
+static thread_local bool announcing_new_allocation = false;
+
+bool Memory::IsAnnouncingNewAllocation() const {
+  return announcing_new_allocation;
+}
+
 void Memory::UnregisterPhysicalMemoryInvalidationCallback(void* callback_handle) {
   auto entry =
       reinterpret_cast<std::pair<PhysicalMemoryInvalidationCallback, void*>*>(callback_handle);
@@ -1956,6 +1962,10 @@ void PhysicalHeap::InvalidateNewAllocation(uint32_t address, uint32_t size) {
   // free: a request between Release's invalidation and its page table change
   // sets one, and EnableAccessCallbacks skips pages that have it, although the
   // new allocation has made them writable.
+  struct Announcement {
+    Announcement() { announcing_new_allocation = true; }
+    ~Announcement() { announcing_new_allocation = false; }
+  } announcement;
   if (TriggerCallbacks(global_critical_region_.Acquire(), address, size, true, true)) {
     return;
   }

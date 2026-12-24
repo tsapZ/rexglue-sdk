@@ -18,6 +18,7 @@
 #include <rex/bit.h>
 #include <rex/dbg.h>
 #include <rex/graphics/shared_memory.h>
+#include <rex/logging.h>
 #include <rex/math.h>
 #include <rex/memory.h>
 
@@ -548,6 +549,34 @@ std::pair<uint32_t, uint32_t> SharedMemory::MemoryInvalidationCallbackThunk(
       ->MemoryInvalidationCallback(physical_address_start, length, exact_range);
 }
 
+void SharedMemory::LogStaleNewAllocation(uint32_t page_first, uint32_t page_last) {
+  uint32_t stale = 0;
+  for (uint32_t i = page_first >> 6; i <= page_last >> 6; ++i) {
+    uint64_t bits = system_page_flags_valid_[i];
+    if (i == page_first >> 6) {
+      bits &= ~((uint64_t(1) << (page_first & 63)) - 1);
+    }
+    if (i == page_last >> 6 && (page_last & 63) != 63) {
+      bits &= (uint64_t(1) << ((page_last & 63) + 1)) - 1;
+    }
+    stale += rex::bit_count(bits);
+  }
+  if (!stale) {
+    return;
+  }
+  ++stale_new_allocations_;
+  if (stale_new_allocations_ > kMaxStaleNewAllocationLines) {
+    return;
+  }
+  uint32_t page_kb = (uint32_t(1) << page_size_log2_) >> 10;
+  REXLOG_INFO(
+      "GPU memory: a new block at {:08X} ({} KB) had {} KB of old data in the GPU's copy, "
+      "dropped (number {}{})",
+      page_first << page_size_log2_, (page_last - page_first + 1) * page_kb, stale * page_kb,
+      stale_new_allocations_,
+      stale_new_allocations_ == kMaxStaleNewAllocationLines ? ", the last one logged" : "");
+}
+
 std::pair<uint32_t, uint32_t> SharedMemory::MemoryInvalidationCallback(
     uint32_t physical_address_start, uint32_t length, bool exact_range) {
   if (length == 0 || physical_address_start >= kBufferSize) {
@@ -562,6 +591,10 @@ std::pair<uint32_t, uint32_t> SharedMemory::MemoryInvalidationCallback(
   uint32_t block_last = page_last >> 6;
 
   auto global_lock = global_critical_region_.Acquire();
+
+  if (memory_.IsAnnouncingNewAllocation()) {
+    LogStaleNewAllocation(page_first, page_last);
+  }
 
   if (!exact_range) {
     // Check if a somewhat wider range (up to 256 KB with 4 KB pages) can be
