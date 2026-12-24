@@ -17,9 +17,10 @@ struct FxaaConstants {
   VkExtent2D size;
   float edge_threshold;
   float edge_threshold_min;
-  float span_max;
+  float subpixel;
+  uint32_t preset;
 };
-static_assert(offsetof(FxaaConstants, edge_threshold) == 8 && sizeof(FxaaConstants) == 20);
+static_assert(offsetof(FxaaConstants, edge_threshold) == 8 && sizeof(FxaaConstants) == 24);
 
 }  // namespace
 
@@ -105,9 +106,9 @@ void OutputFxaa::Record(VkCommandBuffer commands, uint32_t slot, VkImageView sou
   vk.vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_);
   vk.vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout_, 0, 1,
                              &set, 0, nullptr);
-  // The strengths of the Vulkan backend's two FXAA shaders.
-  const FxaaConstants constants = extreme ? FxaaConstants{extent, 0.063f, 0.0312f, 12.0f}
-                                          : FxaaConstants{extent, 0.166f, 0.0833f, 8.0f};
+  // The values of the D3D12 backend's two shaders, fxaa_cs and fxaa_extreme_cs.
+  const FxaaConstants constants = extreme ? FxaaConstants{extent, 0.063f, 0.0312f, 1.0f, 1}
+                                          : FxaaConstants{extent, 0.166f, 0.0833f, 0.75f, 0};
   vk.vkCmdPushConstants(commands, pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0,
                         sizeof(constants), &constants);
   vk.vkCmdDispatch(commands, (extent.width + kWorkgroupWidth - 1) / kWorkgroupWidth,
