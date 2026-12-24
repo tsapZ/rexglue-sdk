@@ -33,6 +33,7 @@
 #include <rex/logging.h>
 #include <rex/runtime.h>
 #include <rex/system/guest_turns_link.h>
+#include <rex/system/guest_turns_share.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/xmemory.h>
 #include <rex/thread/guest_turns.h>
@@ -263,6 +264,25 @@ class Input {
     return e.result;
   }
 
+  // The first player's bytes in both copies (GuestTurnsShare).
+  bool Share(std::vector<uint8_t>& data) {
+    GuestTurnsLink* link = GuestTurnsLink::Get();
+    if (!link || link->gone()) return false;
+    if (link->player() == 0) {
+      if (data.size() > kMostSharedBytes) data.clear();
+      const turns::KeepTurn keep;  // a slow line takes the lines as slowly
+      for (const std::string& line : WriteGuestTurnsBytes(data)) link->Send(line);
+      return !link->gone();
+    }
+    for (;;) {
+      if (std::optional<std::vector<uint8_t>> theirs = shared_.Next()) {
+        data = std::move(*theirs);
+        return true;
+      }
+      if (!Read(*link)) return false;
+    }
+  }
+
   // The end of a frame, before the next one starts: tells the other copy that every input up to
   // now + delay is on its way, and what this copy has calculated.
   void EndFrame() {
@@ -384,10 +404,14 @@ class Input {
     return kNothingNew;
   }
 
-  // One line of the other copy. False: it is gone.
+  // One line of the other copy, unless its input for this frame is known. False: it is gone.
   bool Take(GuestTurnsLink& link) {
     if (!last_known_) last_known_ = link.delay();  // before that nothing can count
-    if (last_known_ >= g_frame + 1) return true;
+    return last_known_ >= g_frame + 1 || Read(link);
+  }
+
+  // One line of the other copy, waiting for it. False: it is gone.
+  bool Read(GuestTurnsLink& link) {
     const std::optional<std::string> line = link.Receive();
     if (!line) return false;
     if (line->starts_with("D ")) {
@@ -402,6 +426,12 @@ class Input {
     if (line->starts_with("S ")) {
       link.CheckState(std::string_view(*line).substr(2));
       return !link.gone();
+    }
+    if (line->starts_with("B ")) {
+      if (shared_.Take(*line)) return true;
+      REXSYS_ERROR("guest_turns_link: the other copy sends bytes this one can't take");
+      link.Close();
+      return false;
     }
     if (line->starts_with("E ")) {
       const size_t text = line->find(' ', 2);
@@ -498,6 +528,7 @@ class Input {
   using Work = std::pair<uint64_t, uint64_t>;  // frame, hash
   std::deque<Work> own_work_, other_work_;
   std::array<std::deque<std::pair<uint64_t, std::string>>, kLinkedPlayers> events_;
+  GuestTurnsBytes shared_;
   std::optional<uint64_t> differs_;
   uint64_t same_ = 0;
   uint64_t last_known_ = 0;  // the first frame for which the other player's input isn't known yet
@@ -537,6 +568,11 @@ uint32_t GuestTurnsInputQueue(char kind, uint32_t user, void* data, size_t size,
                               const std::function<uint32_t(uint32_t)>& read) {
   if (!turns::On() || !turns::HasTurn()) return read(user);
   return TheInput().Queue(kind, user, data, size, read);
+}
+
+bool GuestTurnsShare(std::vector<uint8_t>& data) {
+  if (!turns::On() || !turns::HasTurn()) return false;
+  return TheInput().Share(data);
 }
 
 bool GuestTurnsLinked() {

@@ -238,4 +238,85 @@ GuestTurnsRefusal CompareGuestTurnsState(const std::vector<GuestTurnsSetting>& o
   return {};
 }
 
+namespace {
+
+constexpr char kBase64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+constexpr size_t kBytesPerLine = 48 * 1024;  // 64 KB of text, well below the link's longest line
+constexpr size_t kMostWaiting = 16;          // complete ones nobody has asked for yet
+
+int Base64Digit(char c) {
+  if (c >= 'A' && c <= 'Z') return c - 'A';
+  if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+  if (c >= '0' && c <= '9') return c - '0' + 52;
+  return c == '+' ? 62 : c == '/' ? 63 : -1;
+}
+
+}  // namespace
+
+std::vector<std::string> WriteGuestTurnsBytes(const std::vector<uint8_t>& data) {
+  std::vector<std::string> lines;
+  size_t at = 0;
+  do {
+    const size_t end = std::min(data.size(), at + kBytesPerLine);
+    const size_t to_come = (data.size() - end + kBytesPerLine - 1) / kBytesPerLine;
+    std::string line = "B " + std::to_string(to_come) + " ";
+    line.reserve(line.size() + (end - at + 2) / 3 * 4);
+    for (; at < end; at += 3) {
+      const size_t n = std::min<size_t>(3, end - at);  // 1 and 2 only at the very end
+      uint32_t v = uint32_t(data[at]) << 16;
+      if (n > 1) v |= uint32_t(data[at + 1]) << 8;
+      if (n > 2) v |= data[at + 2];
+      for (size_t i = 0; i <= n; ++i) line += kBase64[v >> (18 - 6 * i) & 63];
+    }
+    at = end;
+    lines.push_back(std::move(line));
+  } while (at < data.size());
+  return lines;
+}
+
+bool GuestTurnsBytes::Take(std::string_view line) {
+  if (!line.starts_with("B ")) return false;
+  line.remove_prefix(2);
+  const size_t space = line.find(' ');
+  if (space == std::string_view::npos || space == 0 || space > 4) return false;
+  size_t more = 0;
+  for (const char c : line.substr(0, space)) {
+    if (c < '0' || c > '9') return false;
+    more = more * 10 + size_t(c - '0');
+  }
+  line.remove_prefix(space + 1);
+  if (to_come_ && more + 1 != *to_come_) return false;
+  // The lines still to come are full ones but for the last.
+  const size_t least =
+      part_.size() + line.size() / 4 * 3 + (more ? (more - 1) * kBytesPerLine + 1 : 0);
+  if (least > kMostSharedBytes || line.size() % 4 == 1 || complete_.size() >= kMostWaiting) {
+    return false;
+  }
+  for (size_t at = 0; at < line.size(); at += 4) {
+    const std::string_view four = line.substr(at, 4);
+    uint32_t v = 0;
+    for (size_t i = 0; i < four.size(); ++i) {
+      const int digit = Base64Digit(four[i]);
+      if (digit < 0) return false;
+      v |= uint32_t(digit) << (18 - 6 * i);
+    }
+    for (size_t i = 0; i + 1 < four.size(); ++i) part_.push_back(uint8_t(v >> (16 - 8 * i)));
+  }
+  if (part_.size() > kMostSharedBytes) return false;
+  if (more) {
+    to_come_ = more;
+    return true;
+  }
+  to_come_.reset();
+  complete_.push_back(std::exchange(part_, {}));
+  return true;
+}
+
+std::optional<std::vector<uint8_t>> GuestTurnsBytes::Next() {
+  if (complete_.empty()) return std::nullopt;
+  std::vector<uint8_t> data = std::move(complete_.front());
+  complete_.pop_front();
+  return data;
+}
+
 }  // namespace rex::system

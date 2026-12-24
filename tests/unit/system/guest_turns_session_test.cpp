@@ -207,3 +207,42 @@ TEST_CASE("Guest turns session: the settings compared once more", "[system][turn
   CHECK(CompareGuestTurnsState(here, "a=x%20y c=").why == Why::kProtocol);
   CHECK(CompareGuestTurnsState(here, "").why == Why::kProtocol);
 }
+
+TEST_CASE("guest turns: bytes for both copies come over the line as they were", "[guest_turns]") {
+  GuestTurnsBytes other;
+  REQUIRE(!other.Next());
+  for (const size_t size : {size_t(0), size_t(1), size_t(2), size_t(3), size_t(48 * 1024),
+                            size_t(48 * 1024 + 1), size_t(230000), kMostSharedBytes}) {
+    std::vector<uint8_t> data(size);
+    for (size_t i = 0; i < size; ++i) data[i] = uint8_t(i * 7 + i / 251);
+    const std::vector<std::string> lines = WriteGuestTurnsBytes(data);
+    REQUIRE(lines.size() == (size ? (size + 48 * 1024 - 1) / (48 * 1024) : 1));
+    for (size_t i = 0; i < lines.size(); ++i) {
+      REQUIRE(!other.Next());
+      REQUIRE(lines[i].size() < 100 * 1024);
+      REQUIRE(lines[i].find('\n') == std::string::npos);
+      REQUIRE(other.Take(lines[i]));
+    }
+    const std::optional<std::vector<uint8_t>> came = other.Next();
+    REQUIRE(came);
+    REQUIRE(*came == data);
+  }
+}
+
+TEST_CASE("guest turns: bytes that make no sense are refused", "[guest_turns]") {
+  for (const char* line : {"", "B", "B ", "B 0", "B x AAAA", "B 0 A", "B 0 AA=A", "B 99999 AAAA",
+                           "B 9999 AAAA", "D 0 AAAA"}) {
+    GuestTurnsBytes other;
+    INFO(line);
+    REQUIRE(!other.Take(line));
+  }
+  // A line is missing.
+  GuestTurnsBytes other;
+  REQUIRE(other.Take("B 2 AAAA"));
+  REQUIRE(!other.Take("B 0 AAAA"));
+  // Nobody asks for them.
+  GuestTurnsBytes waiting;
+  int taken = 0;
+  while (taken < 1000 && waiting.Take("B 0 AAAA")) ++taken;
+  REQUIRE(taken == 16);
+}

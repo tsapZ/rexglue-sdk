@@ -10,6 +10,9 @@
 
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
+#include <deque>
 #include <functional>
 #include <optional>
 #include <string>
@@ -73,5 +76,21 @@ GuestTurnsRefusal AgreeOverLine(bool host, const GuestTurnsSession& own, const G
 std::string WriteGuestTurnsState(const std::vector<GuestTurnsSetting>& settings);
 GuestTurnsRefusal CompareGuestTurnsState(const std::vector<GuestTurnsSetting>& own,
                                          std::string_view line);
+
+// GuestTurnsShare (guest_turns_share.h) on the line: "B <lines still to come> <base64>".
+constexpr size_t kMostSharedBytes = 4u << 20;
+std::vector<std::string> WriteGuestTurnsBytes(const std::vector<uint8_t>& data);
+class GuestTurnsBytes {
+ public:
+  // One such line. False: not one, or more than anybody sends.
+  bool Take(std::string_view line);
+  // What came first of what is complete.
+  std::optional<std::vector<uint8_t>> Next();
+
+ private:
+  std::vector<uint8_t> part_;
+  std::optional<size_t> to_come_;  // lines of part_ still to come
+  std::deque<std::vector<uint8_t>> complete_;
+};
 
 }  // namespace rex::system
