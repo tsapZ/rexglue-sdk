@@ -555,6 +555,27 @@ void NativeCommandProcessor::FrameStats::Add(const FrameStats& other) {
   for (size_t i = 0; i < constant_uploads.size(); ++i) {
     constant_uploads[i] += other.constant_uploads[i];
   }
+  constant_bytes += other.constant_bytes;
+  sampled_vertex += other.sampled_vertex;
+  sampled_vertex_shader_only += other.sampled_vertex_shader_only;
+  sampled_vertex_same += other.sampled_vertex_same;
+  sampled_vertex_registers += other.sampled_vertex_registers;
+  sampled_vertex_registers_changed += other.sampled_vertex_registers_changed;
+  sampled_fetch += other.sampled_fetch;
+  sampled_fetch_changed += other.sampled_fetch_changed;
+  register_writes += other.register_writes;
+  registers_written += other.registers_written;
+  copies += other.copies;
+  resolve_store_ticks += other.resolve_store_ticks;
+  watch_arm_ticks += other.watch_arm_ticks;
+  submit_ns += other.submit_ns;
+  guest_waits.ring_ns += other.guest_waits.ring_ns;
+  guest_waits.ring_count += other.guest_waits.ring_count;
+  guest_waits.packet_ns += other.guest_waits.packet_ns;
+  guest_waits.packet_count += other.guest_waits.packet_count;
+  pipelines_repeated += other.pipelines_repeated;
+  pipeline_map_lookups += other.pipeline_map_lookups;
+  texture_set_map_lookups += other.texture_set_map_lookups;
   gpu.Add(other.gpu);
 }
 
@@ -562,6 +583,7 @@ void NativeCommandProcessor::RefreshDebugStatsEnabled() {
   auto* gpu_log = ::rex::GetLoggerRaw(::rex::log::gpu());
   debug_stats_enabled_ = REXCVAR_GET(native_frame_stats) ||
                          (gpu_log && gpu_log->should_log(spdlog::level::debug));
+  measure_guest_waits_ = debug_stats_enabled_;
   if (debug_stats_enabled_ && !profile_start_ticks_) {
     profile_start_ = std::chrono::steady_clock::now();
     profile_start_ticks_ = ProfileTicks();
@@ -575,6 +597,12 @@ void NativeCommandProcessor::AddWindowStatsToTotal() {
     const auto decodes = texture_cache_->TakeDecodeStats();
     stats_.texture_decodes = decodes.count;
     stats_.texture_decode_ns = decodes.ns;
+  }
+  stats_.guest_waits = std::exchange(guest_waits_, {});
+  stats_.pipelines_repeated = std::exchange(pipelines_.repeated_lookups, 0);
+  stats_.pipeline_map_lookups = std::exchange(pipelines_.map_lookups, 0);
+  for (auto& [key, bindings] : draw_bindings_) {
+    stats_.texture_set_map_lookups += std::exchange(bindings->texture_set_map_lookups, 0);
   }
   total_stats_.Add(stats_);
 }
@@ -638,20 +666,56 @@ void NativeCommandProcessor::LogDrawCost(const FrameStats& stats, uint64_t frame
   const double fence_ms = double(stats.fence_wait_us) / 1e3 / frames;
   // The swap holds the recording and, normally, the fence wait.
   const double swap_ms = double(stats.swap_us) / 1e3 / frames;
-  // What is left is the PM4 parsing with its register writes, and waiting for the guest.
-  const double other_ms = frame_ms - double(stats.draw_ns) / 1e6 / frames - swap_ms;
+  const double submit_ms = double(stats.submit_ns) / 1e6 / frames;
+  // Waiting for commands or for a value the guest or the display writes: this thread has nothing
+  // to do. What is left is the PM4 parsing with its register writes.
+  const double ring_ms = double(stats.guest_waits.ring_ns) / 1e6 / frames;
+  const double packet_ms = double(stats.guest_waits.packet_ns) / 1e6 / frames;
+  const double parse_ms =
+      frame_ms - double(stats.draw_ns) / 1e6 / frames - swap_ms - ring_ms - packet_ms;
   REXGPU_INFO(
       "Native Vulkan cost (frame {}): {:.2f} ms per frame = draws {:.2f} + copies {:.2f} + swap "
-      "{:.2f} (recording {:.2f}, fence {:.2f}) + parsing and idle {:.2f}; {:.0f} draws per frame, "
+      "{:.2f} (recording {:.2f}, submit {:.2f}, fence {:.2f}) + packets {:.2f} + waiting for "
+      "commands {:.2f} + waiting in packets {:.2f}; {:.0f} draws per frame, "
       "ns per draw: shaders {:.0f}, state {:.0f}, textures {:.0f}, viewport {:.0f}, indices {:.0f}, "
-      "vertices {:.0f}, targets {:.0f}, constants {:.0f}, pass {:.0f}, queue {:.0f}, recording "
-      "{:.0f}",
-      frame, frame_ms, issue_ms, copy_ms, swap_ms, record_ms, fence_ms, other_ms, draws / frames,
+      "vertices {:.0f}, targets {:.0f}, constants {:.0f}, pass {:.0f}, texture sets {:.0f}, "
+      "pipeline {:.0f}, queue {:.0f}, recording {:.0f}",
+      frame, frame_ms, issue_ms, copy_ms, swap_ms, record_ms, submit_ms, fence_ms, parse_ms,
+      ring_ms, packet_ms, draws / frames,
       section(DrawSection::kShaders), section(DrawSection::kState), section(DrawSection::kTextures),
       section(DrawSection::kViewport), section(DrawSection::kIndices),
       section(DrawSection::kVertices), section(DrawSection::kTargets),
-      section(DrawSection::kConstants), section(DrawSection::kPass), section(DrawSection::kQueue),
-      double(stats.record_us) * 1e3 / draws);
+      section(DrawSection::kConstants), section(DrawSection::kPass),
+      section(DrawSection::kTextureSets), section(DrawSection::kPipeline),
+      section(DrawSection::kQueue), double(stats.record_us) * 1e3 / draws);
+  REXGPU_INFO(
+      "Native Vulkan packets (frame {}), per frame: {:.0f} register writes with {:.0f} registers, "
+      "{:.1f} waits for commands, {:.1f} waits in packets, {:.1f} copies, {:.3f} ms writing "
+      "resolves to guest memory, {:.3f} ms setting write watches; per 100 draws: {:.0f} "
+      "with the pipeline of the draw before, {:.0f} pipelines and {:.0f} texture sets not in the "
+      "small table; {} bytes per pass, {} per command",
+      frame, double(stats.register_writes) / frames, double(stats.registers_written) / frames,
+      double(stats.guest_waits.ring_count) / frames,
+      double(stats.guest_waits.packet_count) / frames, double(stats.copies) / frames,
+      double(stats.resolve_store_ticks) * ns_per_tick / 1e6 / frames,
+      double(stats.watch_arm_ticks) * ns_per_tick / 1e6 / frames,
+      double(stats.pipelines_repeated) * 100.0 / draws,
+      double(stats.pipeline_map_lookups) * 100.0 / draws,
+      double(stats.texture_set_map_lookups) * 100.0 / draws, sizeof(DrawPass),
+      sizeof(FrameCommand));
+  const double sampled_vertex = double(std::max<uint64_t>(stats.sampled_vertex, 1));
+  REXGPU_INFO(
+      "Native Vulkan constants (frame {}): {:.0f} bytes uploaded per draw; of 100 uploads of vertex "
+      "constants {:.0f} only selected other registers and {:.0f} changed nothing, {:.0f} registers "
+      "each, {:.0f} of them new; of 100 uploads of fetch constants {:.0f} changed one the shaders "
+      "read",
+      frame, double(stats.constant_bytes) / draws,
+      double(stats.sampled_vertex_shader_only) * 100.0 / sampled_vertex,
+      double(stats.sampled_vertex_same) * 100.0 / sampled_vertex,
+      double(stats.sampled_vertex_registers) / sampled_vertex,
+      double(stats.sampled_vertex_registers_changed) / sampled_vertex,
+      double(stats.sampled_fetch_changed) * 100.0 /
+          double(std::max<uint64_t>(stats.sampled_fetch, 1)));
   if (stats.threaded_chunks || stats.threaded_fallbacks) {
     REXGPU_INFO(
         "Native Vulkan recording thread (frame {}), per frame: {:.0f} draws in {:.1f} chunks, "
@@ -1198,6 +1262,8 @@ void NativeCommandProcessor::FlushShaderStorage() {
 }
 
 void NativeCommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
+  ++stats_.register_writes;
+  ++stats_.registers_written;
   if (index >= XE_GPU_REG_SHADER_CONSTANT_000_X && index <= XE_GPU_REG_SHADER_CONSTANT_LOOP_31 &&
       register_file_->values[index] == value && REXCVAR_GET(native_skip_unchanged_constants)) {
     // Float, fetch, bool and loop constants are only stored. Vertex and texture data rewritten in
@@ -1246,11 +1312,15 @@ void NativeCommandProcessor::WriteRegistersFromMem(uint32_t start_index, uint32_
   }
   const uint32_t end_index = start_index + num_registers - 1;
   if (!log_unknown_register_writes() && start_index >= 0x2000 && end_index <= 0x3FFF) {
+    ++stats_.register_writes;
+    stats_.registers_written += num_registers;
     CopyAndSwap32Fast(register_file_->values + start_index, base, num_registers);
     return;
   }
   // Returns whether the write can matter to a constant buffer.
   const auto store_constants = [&]() {
+    ++stats_.register_writes;
+    stats_.registers_written += num_registers;
     if (REXCVAR_GET(native_skip_unchanged_constants)) {
       return CopyAndSwap32Changed(register_file_->values + start_index, base, num_registers);
     }
@@ -1593,7 +1663,11 @@ void NativeCommandProcessor::WatchPhysicalRange(uint32_t address, uint32_t lengt
     const uint32_t run_addr = run_first << kSharedVertexPageShift;
     const uint32_t run_len =
         std::min(run_count << kSharedVertexPageShift, kPhysicalMemorySize - run_addr);
+    const uint64_t arm_start = debug_stats_enabled_ ? ProfileTicks() : 0;
     memory_->EnablePhysicalMemoryAccessCallbacks(run_addr, run_len, true, false);
+    if (debug_stats_enabled_) {
+      stats_.watch_arm_ticks += ProfileTicks() - arm_start;
+    }
   }
 }
 
@@ -1830,6 +1904,54 @@ bool NativeCommandProcessor::CheckKeptState(bool same, std::string_view what) {
   return false;
 }
 
+void NativeCommandProcessor::SampleConstants(const SpirvShader& vs, const SpirvShader* ps,
+                                             uint32_t upload_mask) {
+  const uint32_t* const floats = &register_file_->values[XE_GPU_REG_SHADER_CONSTANT_000_X];
+  const uint32_t* const fetch = &register_file_->values[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0];
+  const auto& vs_map = vs.constant_register_map();
+  ConstantSample& before = constant_sample_;
+  constant_sample_draw_ = (constant_sample_draw_ + 1) % kConstantSampleDraws;
+  if (constant_sample_draw_ == kConstantSampleDraws - 1) {
+    std::ranges::copy(vs_map.float_bitmap, before.vertex_bitmap.begin());
+    std::memcpy(before.vertex.data(), floats, sizeof(before.vertex));
+    std::memcpy(before.fetch.data(), fetch, sizeof(before.fetch));
+    before.valid = true;
+    return;
+  }
+  if (constant_sample_draw_ || !before.valid) {
+    return;
+  }
+  before.valid = false;
+  if ((upload_mask & (UINT32_C(1) << Translator::kConstantBufferFloatVertex)) &&
+      vs_map.float_count) {
+    uint32_t changed = 0;
+    for (uint32_t i = 0; i < 256; ++i) {
+      changed += ((vs_map.float_bitmap[i >> 6] >> (i & 63)) & 1) &&
+                 std::memcmp(floats + i * 4, before.vertex.data() + i * 4, 16) != 0;
+    }
+    ++stats_.sampled_vertex;
+    stats_.sampled_vertex_registers += vs_map.float_count;
+    stats_.sampled_vertex_registers_changed += changed;
+    if (!changed) {
+      ++(std::ranges::equal(vs_map.float_bitmap, before.vertex_bitmap)
+             ? stats_.sampled_vertex_same
+             : stats_.sampled_vertex_shader_only);
+    }
+  }
+  if (upload_mask & (UINT32_C(1) << Translator::kConstantBufferFetch)) {
+    bool changed = false;
+    for (uint32_t pair = 0; pair < 96 && !changed; ++pair) {
+      const uint32_t used =
+          vs_map.fetch_pair_bitmap[pair >> 5] |
+          (ps ? ps->constant_register_map().fetch_pair_bitmap[pair >> 5] : 0);
+      changed = ((used >> (pair & 31)) & 1) &&
+                std::memcmp(fetch + pair * 2, before.fetch.data() + pair * 2, 8) != 0;
+    }
+    ++stats_.sampled_fetch;
+    stats_.sampled_fetch_changed += changed;
+  }
+}
+
 bool NativeCommandProcessor::PreparePreuploadedConstants(const DrawInput& input,
                                                          const SpirvShader& vs,
                                                          const SpirvShader* ps,
@@ -1953,6 +2075,10 @@ bool NativeCommandProcessor::PreparePreuploadedConstants(const DrawInput& input,
     }
   }
 
+  if (debug_stats_enabled_) {
+    SampleConstants(vs, ps, upload_mask);
+  }
+
   const VkDeviceSize align = vulkan_device_->properties().minUniformBufferOffsetAlignment;
   auto compute_dirty_layout = [&](uint32_t mask,
                                   std::array<VkDeviceSize, Translator::kConstantBufferCount>& rel,
@@ -2013,6 +2139,7 @@ bool NativeCommandProcessor::PreparePreuploadedConstants(const DrawInput& input,
       continue;
     }
     ++stats_.constant_uploads[i];
+    stats_.constant_bytes += constant_bytes(i);
     write_constants(i, mapped + rel_offsets[i]);
     if (i == Translator::kConstantBufferSystem) {
       last_system_constants_ = input.system;
@@ -2067,6 +2194,7 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
     const uint64_t copy_start = ProfileTicks();
     const bool copied = IssueCopy();
     stats_.copy_ticks += ProfileTicks() - copy_start;
+    ++stats_.copies;
     return copied;
   }
   if (!active_vertex_shader_) {
@@ -2781,10 +2909,12 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
     draw.pass_index =
         AddPendingPass(input, index_binding, inline_indices, vertex, pixel,
                        use_shared_vertices ? shared_vertex_->buffer() : VK_NULL_HANDLE,
-                       &preuploaded_constants, use_kept_textures ? kept_textures : nullptr);
+                       &preuploaded_constants, use_kept_textures ? kept_textures : nullptr,
+                       &section);
     if (draw.pass_index == SIZE_MAX) {
       return false;
     }
+    section.Next(DrawSection::kTextures);
     if (check_kept_textures) {
       CheckKeptTextures(*kept_textures, input, pending_passes_[draw.pass_index]);
     } else if (kept_textures && !use_kept_textures) {
@@ -3347,7 +3477,8 @@ size_t NativeCommandProcessor::AddPendingPass(const DrawInput& input,
                                               const Shader::Translation* pixel,
                                               VkBuffer shared_vertex_buffer,
                                               const PreuploadedConstants* preuploaded_constants,
-                                              const KeptDrawTextures* kept_textures) {
+                                              const KeptDrawTextures* kept_textures,
+                                              DrawSectionTimer* section) {
   if (draw_recorder_ && pending_passes_.size() == pending_passes_.capacity()) {
     // Growing moves the passes the recording thread reads. Only the first frames do that: the
     // frame slots hand their vectors on.
@@ -3361,7 +3492,7 @@ size_t NativeCommandProcessor::AddPendingPass(const DrawInput& input,
                        clock_.retired, guest_frame_count() + 1,
                        DrawBindings::kPendingTextureSetSlot, shared_vertex_buffer,
                        pipeline_creation_.get(), &pipeline_cache_mutex_, preuploaded_constants,
-                       depth_resolve_.get(), &pending_texture_ops_, kept_textures)) {
+                       depth_resolve_.get(), &pending_texture_ops_, kept_textures, section)) {
     pending_passes_.pop_back();
     return SIZE_MAX;
   }
@@ -4552,11 +4683,15 @@ bool NativeCommandProcessor::QueueResolveReadback(const draw_util::ResolveInfo& 
     entry.stored_submission = newest->submission_written;
     const auto mapped = newest->pixels ? newest->pixels->MapRecorded() : std::span<const uint8_t>{};
     if (!mapped.empty()) {
+      const uint64_t store_start = debug_stats_enabled_ ? ProfileTicks() : 0;
       const auto stencil =
           newest->stencil ? newest->stencil->MapRecorded() : std::span<const uint8_t>{};
       StoreResolvePixels(address, newest->end, newest->pitch, newest->rect, newest->endian,
                          newest->extent, newest->scale_x, newest->scale_y, newest->depth,
                          newest->float_depth, mapped, stencil);
+      if (debug_stats_enabled_) {
+        stats_.resolve_store_ticks += ProfileTicks() - store_start;
+      }
     }
   }
   // This resolve's copy goes into a slot whose last copy is done; with all of them still in
@@ -6082,6 +6217,18 @@ size_t NativeCommandProcessor::RecordPending() {
 }
 
 bool NativeCommandProcessor::SubmitCommands() {
+  struct SubmitTimer {
+    uint64_t* total_ns;
+    std::chrono::steady_clock::time_point start{};
+    ~SubmitTimer() {
+      if (total_ns) {
+        *total_ns += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                  std::chrono::steady_clock::now() - start)
+                                  .count());
+      }
+    }
+  } submit_timer{debug_stats_enabled_ ? &stats_.submit_ns : nullptr,
+                 std::chrono::steady_clock::now()};
   const auto& vk = vulkan_device_->functions();
   gpu_pass_timer_.End();
   if (vk.vkEndCommandBuffer(command_buffer_) != VK_SUCCESS) {

@@ -310,7 +310,8 @@ class NativeCommandProcessor : public CommandProcessor {
                         const Shader::Translation& vertex, const Shader::Translation* pixel,
                         VkBuffer shared_vertex_buffer = VK_NULL_HANDLE,
                         const PreuploadedConstants* preuploaded_constants = nullptr,
-                        const KeptDrawTextures* kept_textures = nullptr);
+                        const KeptDrawTextures* kept_textures = nullptr,
+                        DrawSectionTimer* section = nullptr);
   // The entry for a draw's shaders and fetch constants, or null if they use too many. `hit` tells
   // whether it can be used; otherwise its key is filled in and the results are to be stored.
   KeptDrawTextures* FindKeptTextures(const SpirvShader& vs, const SpirvShader* ps, bool& hit);
@@ -522,8 +523,38 @@ class NativeCommandProcessor : public CommandProcessor {
     uint64_t index_streamed_count = 0;
     uint64_t vertex_uploads = 0;
     uint64_t vertex_upload_bytes = 0;
-    // Draws that uploaded each constant buffer.
+    // Draws that uploaded each constant buffer, and the bytes of all of them.
     std::array<uint64_t, SpirvShaderTranslator::kConstantBufferCount> constant_uploads{};
+    uint64_t constant_bytes = 0;
+    // One draw in kConstantSampleDraws is compared with the draw before it. Of its uploads of
+    // vertex shader constants: how many there were, how many had the same values for another
+    // selection of registers (only the shader changed) and how many had nothing new at all; the
+    // registers they held and how many of them had changed. Of its uploads of fetch constants: how
+    // many there were, and how many changed one that the shaders read.
+    uint64_t sampled_vertex = 0;
+    uint64_t sampled_vertex_shader_only = 0;
+    uint64_t sampled_vertex_same = 0;
+    uint64_t sampled_vertex_registers = 0;
+    uint64_t sampled_vertex_registers_changed = 0;
+    uint64_t sampled_fetch = 0;
+    uint64_t sampled_fetch_changed = 0;
+    // Register blocks and single registers the guest's packets wrote, and all their registers.
+    uint64_t register_writes = 0;
+    uint64_t registers_written = 0;
+    // The copies among the draws. In their time: writing a resolve the guest reads into its memory.
+    uint64_t copies = 0;
+    uint64_t resolve_store_ticks = 0;
+    // Setting write watches, which is a protection change each. For copies, textures and vertices.
+    uint64_t watch_arm_ticks = 0;
+    // Ending and submitting the command buffer.
+    uint64_t submit_ns = 0;
+    // Waiting for the guest.
+    GuestWaits guest_waits;
+    // Pipelines that were the same as the draw before's, and lookups the small tables in front of
+    // the maps missed.
+    uint64_t pipelines_repeated = 0;
+    uint64_t pipeline_map_lookups = 0;
+    uint64_t texture_set_map_lookups = 0;
     // GPU time of the submissions that were retired in this window.
     GpuPassTimes gpu;
 
@@ -652,6 +683,17 @@ class NativeCommandProcessor : public CommandProcessor {
   // Differences native_check_kept_state found, for the statistics; the first few are logged.
   uint64_t kept_state_checks_ = 0;
   uint64_t kept_state_errors_ = 0;
+  // The registers of the draw before a sampled one, for the statistics.
+  static constexpr uint32_t kConstantSampleDraws = 16;
+  struct ConstantSample {
+    bool valid = false;
+    std::array<uint64_t, 4> vertex_bitmap{};
+    std::array<uint32_t, 256 * 4> vertex{};
+    std::array<uint32_t, 192> fetch{};
+  };
+  ConstantSample constant_sample_;
+  uint32_t constant_sample_draw_ = 0;
+  void SampleConstants(const SpirvShader& vs, const SpirvShader* ps, uint32_t upload_mask);
   // Counts a comparison; logs `what` if it failed. Returns `same`.
   bool CheckKeptState(bool same, std::string_view what);
   bool PreparePreuploadedConstants(const DrawInput& input, const SpirvShader& vs,

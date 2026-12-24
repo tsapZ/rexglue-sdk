@@ -20,6 +20,7 @@
 
 #include "color_image.h"
 #include "draw_input.h"
+#include "draw_profile.h"
 #include "pipeline_creation.h"
 
 namespace rex::graphics::native {
@@ -316,6 +317,8 @@ struct DrawBindings {
   void RemoveTextureSetFromViewIndex(size_t stage, const TextureSetKey* key_ptr,
                                      VkImageView skip_view = VK_NULL_HANDLE);
   static constexpr size_t kFastTextureSetCacheSize = 64;
+  // For the statistics: texture sets that had to be looked up in the map.
+  uint64_t texture_set_map_lookups = 0;
   struct FastTextureSetSlot {
     uint64_t epoch = 0;
     size_t hash = 0;
@@ -589,7 +592,9 @@ class DrawPass {
                   DepthResolve* depth_resolve = nullptr,
                   std::vector<DrawTextureOp>* texture_ops = nullptr,
                   // Instead of input.textures. input's binding lists only need their sizes then.
-                  const KeptDrawTextures* kept_textures = nullptr);
+                  const KeptDrawTextures* kept_textures = nullptr,
+                  // Told when the texture sets and the pipeline are looked up.
+                  DrawSectionTimer* section = nullptr);
   VkDescriptorSet descriptor_set(size_t index) const { return sets_[index]; }
   // Records only the binds and dynamic state that differ from `state`. Waits for the pipeline if
   // a creation thread is still making it. kDropped if it could not be created, kDeferred if it is

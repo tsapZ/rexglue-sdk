@@ -20,8 +20,12 @@ enum class DrawSection : uint8_t {
   // Blend state, render targets and their EDRAM ownership.
   kTargets,
   kConstants,
-  // DrawPass::Initialize: bindings, descriptor sets, the pipeline lookup.
+  // DrawPass::Initialize: the pass itself, its layout, the sets of the vertex data and constants.
   kPass,
+  // In it, the descriptor sets of the textures.
+  kTextureSets,
+  // In it, the pipeline's key and lookup.
+  kPipeline,
   // Queueing, and what follows the draw (fast clears, memexport).
   kQueue,
   kCount,

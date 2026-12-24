@@ -142,18 +142,28 @@ struct DrawPipelines {
   std::vector<PendingPipeline*> unreported;
   uint64_t fast_epoch_ = 1;
   std::array<FastSlot, kFastCacheSize> fast_cache_{};
+  // For the statistics: lookups that found the same pipeline as the one before, and lookups that
+  // had to go to the map.
+  uint64_t repeated_lookups = 0;
+  uint64_t map_lookups = 0;
+  const PendingPipeline* last_found_ = nullptr;
 
   PendingPipeline* FindOrNull(const DrawPipelineKey& key) {
     const size_t idx = DrawPipelineKeyHash{}(key) & (kFastCacheSize - 1);
     auto& slot = fast_cache_[idx];
+    PendingPipeline* found = nullptr;
     if (slot.epoch == fast_epoch_ && slot.key == key) {
-      return slot.pipeline;
+      found = slot.pipeline;
+    } else {
+      ++map_lookups;
+      if (auto it = map.find(key); it != map.end()) {
+        found = it->second.get();
+        slot = {fast_epoch_, key, found};
+      }
     }
-    if (auto it = map.find(key); it != map.end()) {
-      slot = {fast_epoch_, key, it->second.get()};
-      return it->second.get();
-    }
-    return nullptr;
+    repeated_lookups += found && found == last_found_;
+    last_found_ = found;
+    return found;
   }
   PendingPipeline* Insert(const DrawPipelineKey& key, std::shared_ptr<PendingPipeline> pipeline) {
     auto [it, inserted_new] = map.emplace(key, std::move(pipeline));
@@ -182,6 +192,7 @@ struct DrawPipelines {
     retired.clear();
     unreported.clear();
     ++fast_epoch_;
+    last_found_ = nullptr;
   }
   auto begin() { return map.begin(); }
   auto end() { return map.end(); }

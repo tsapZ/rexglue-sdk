@@ -715,6 +715,9 @@ class Shader {
     // Bitmap of all vertex fetch constants read by the shader.
     // Each bit corresponds to a storage index [0-95].
     uint32_t vertex_fetch_bitmap[96 / 32];
+    // Bitmap of all fetch constant dword pairs read by the shader: one for a vertex fetch constant,
+    // three for a texture fetch constant, which share the same registers.
+    uint32_t fetch_pair_bitmap[96 / 32];
 
     // Total number of kConstantFloat registers read by the shader.
     uint32_t float_count;
