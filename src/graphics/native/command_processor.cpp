@@ -1889,6 +1889,11 @@ bool NativeCommandProcessor::PreparePreuploadedConstants(const DrawInput& input,
   }
   last_constant_buffer_ = buf;
   dirty_constants_ = use_shared_vertices ? 0u : (UINT32_C(1) << Translator::kConstantBufferFetch);
+  if (!ps && (upload_mask & (UINT32_C(1) << Translator::kConstantBufferFloatPixel))) {
+    // Without a pixel shader there was nothing to put into its buffer. The next pixel shader's
+    // constants have to go in even if it uses the same ones as the last did and none was written.
+    last_ps_float_bitmap_.fill(0);
+  }
   out.buffer = last_constant_buffer_;
   out.dynamic_offsets = last_constant_offsets_;
   return true;
