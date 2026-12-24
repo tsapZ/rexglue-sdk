@@ -633,6 +633,9 @@ void NativeCommandProcessor::ShutdownContext() {
   last_pipeline_save_attempt_swap_.reset();
   color_resolve_.reset();
   depth_resolve_.reset();
+  fxaa_source_.reset();
+  output_fxaa_.reset();
+  fxaa_failed_ = false;
   output_gamma_.reset();
   translator_.reset();
   active_vertex_shader_ = active_pixel_shader_ = nullptr;
@@ -5608,6 +5611,7 @@ void NativeCommandProcessor::AbandonRecording() {
   pending_kept_images_.clear();
   ResetCurrentRunVertexReads();
   presented_.reset();
+  fxaa_source_.reset();
   // The image layout trackers and upload flags already describe the abandoned work, so every
   // cache built on them is rebuilt. Pipelines do not depend on them and are kept.
   ClearCachesKeepingPipelines(true);
@@ -5627,6 +5631,37 @@ bool NativeCommandProcessor::FlushPendingIfFull() {
   }
   RecordPending();
   return SubmitCommands();
+}
+
+ColorImage* NativeCommandProcessor::PrepareFxaaSource(VkExtent2D extent) {
+  if (GetActualSwapPostEffect() == SwapPostEffect::kNone || fxaa_failed_) {
+    return nullptr;
+  }
+  if (!output_fxaa_) {
+    auto fxaa = std::make_unique<OutputFxaa>(*vulkan_device_);
+    if (!fxaa->Initialize() || !output_gamma_->InitializeFxaaLuma()) {
+      fxaa_failed_ = true;
+      REXGPU_WARN("Native Vulkan: the FXAA pass could not be made, the picture stays without it");
+      return nullptr;
+    }
+    output_fxaa_ = std::move(fxaa);
+  }
+  if (!fxaa_source_ || fxaa_source_->extent().width != extent.width ||
+      fxaa_source_->extent().height != extent.height) {
+    // Submissions in flight keep the one before alive (KeepAliveImage below).
+    fxaa_source_.reset();
+    auto image = std::make_shared<ColorImage>(*vulkan_device_, vma_allocator_);
+    if (!image->Initialize(extent, OutputFxaa::kSourceFormat) || !image->storage_enabled()) {
+      fxaa_failed_ = true;
+      REXGPU_WARN("Native Vulkan: no {}x{} image for the FXAA pass, the picture stays without it",
+                  extent.width, extent.height);
+      return nullptr;
+    }
+    fxaa_source_ = std::move(image);
+    REXGPU_INFO("Native Vulkan: FXAA over the picture at {}x{}", extent.width, extent.height);
+  }
+  KeepAliveImage(fxaa_source_);
+  return fxaa_source_.get();
 }
 
 bool NativeCommandProcessor::RenderGuestOutput(ui::Presenter::GuestOutputRefreshContext& context,
@@ -5676,15 +5711,30 @@ bool NativeCommandProcessor::RenderGuestOutput(ui::Presenter::GuestOutputRefresh
       command_buffer_,
       written ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
       output_stage, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+  bool fxaa = false;
   if (presented_) {
     presented_->Transition(command_buffer_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
     const auto ramp = use_pwl ? std::as_bytes(std::span(gamma_ramp_pwl_rgb(), 128 * 3))
                               : std::as_bytes(std::span(gamma_ramp_256_entry_table(), 256));
+    ColorImage* const fxaa_source = PrepareFxaaSource(extent);
+    if (fxaa_source) {
+      fxaa_source->Transition(command_buffer_, VK_IMAGE_LAYOUT_GENERAL,
+                              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
+    }
     if (!output_gamma_->Record(command_buffer_, current_frame_, presented_->view(),
-                               output.image_view(), extent, presented_->extent(), ramp, use_pwl)) {
+                               fxaa_source ? fxaa_source->view() : output.image_view(), extent,
+                               presented_->extent(), ramp, use_pwl, fxaa_source != nullptr)) {
       AbandonRecording();
       return false;
+    }
+    if (fxaa_source) {
+      fxaa = true;
+      fxaa_source->Transition(command_buffer_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+      output_fxaa_->Record(command_buffer_, current_frame_, fxaa_source->view(),
+                           output.image_view(), extent,
+                           GetActualSwapPostEffect() == SwapPostEffect::kFxaaExtreme);
     }
   } else {
     VkRenderingAttachmentInfo attachment{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
@@ -5714,7 +5764,8 @@ bool NativeCommandProcessor::RenderGuestOutput(ui::Presenter::GuestOutputRefresh
         "Native Vulkan: presented guest framebuffer {:08X} at {}x{} with {} submitted draws",
         frontbuffer_address, extent.width, extent.height, drawn);
   }
-  output.SetIs8bpc(!presented_ || !use_pwl);
+  // FXAA blends between texels: more than 8 bits, as in the other renderers.
+  output.SetIs8bpc(!presented_ || (!use_pwl && !fxaa));
   return true;
 }
 

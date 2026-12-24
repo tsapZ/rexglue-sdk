@@ -30,6 +30,7 @@ OutputGamma::~OutputGamma() {
   const auto& vk = device_.functions();
   const VkDevice device = device_.device();
   vk.vkDestroyPipeline(device, pipeline_, nullptr);
+  vk.vkDestroyPipeline(device, fxaa_luma_pipeline_, nullptr);
   vk.vkDestroyPipelineLayout(device, pipeline_layout_, nullptr);
   vk.vkDestroyDescriptorPool(device, descriptors_, nullptr);
   vk.vkDestroySampler(device, sampler_, nullptr);
@@ -128,10 +129,19 @@ bool OutputGamma::Initialize() {
   return true;
 }
 
+bool OutputGamma::InitializeFxaaLuma() {
+  fxaa_luma_pipeline_ = ui::vulkan::util::CreateComputePipeline(
+      &device_, pipeline_layout_, kOutputGammaFxaaLuma, sizeof(kOutputGammaFxaaLuma));
+  return fxaa_luma_pipeline_ != VK_NULL_HANDLE;
+}
+
 bool OutputGamma::Record(VkCommandBuffer commands, uint32_t slot, VkImageView source,
                          VkImageView output, VkExtent2D extent, VkExtent2D source_extent,
-                         std::span<const std::byte> register_values, bool pwl) {
-  if (slot >= kSlotCount || register_values.size() != (pwl ? kTableBytes : 256 * sizeof(uint32_t))) {
+                         std::span<const std::byte> register_values, bool pwl,
+                         bool fxaa_luma) {
+  const VkPipeline pipeline = fxaa_luma ? fxaa_luma_pipeline_ : pipeline_;
+  if (slot >= kSlotCount || pipeline == VK_NULL_HANDLE ||
+      register_values.size() != (pwl ? kTableBytes : 256 * sizeof(uint32_t))) {
     return false;
   }
   const VkDescriptorSet set = sets_[slot];
@@ -165,7 +175,7 @@ bool OutputGamma::Record(VkCommandBuffer commands, uint32_t slot, VkImageView so
        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &source_info},
   }};
   vk.vkUpdateDescriptorSets(device, uint32_t(writes.size()), writes.data(), 0, nullptr);
-  vk.vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_);
+  vk.vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
   vk.vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout_, 0, 1,
                              &set, 0, nullptr);
   const ModeConstants mode{pwl ? 1u : 0u, 0, source_extent};

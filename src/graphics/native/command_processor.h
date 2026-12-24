@@ -31,6 +31,7 @@
 #include "image_readback.h"
 #include "index_cache.h"
 #include "memexport_tracker.h"
+#include "output_fxaa.h"
 #include "output_gamma.h"
 #include "pipeline_creation.h"
 #include "pipeline_storage.h"
@@ -680,6 +681,12 @@ class NativeCommandProcessor : public CommandProcessor {
   DrawInput scratch_input_;
   std::shared_ptr<ColorImage> presented_;
   std::unique_ptr<OutputGamma> output_gamma_;
+  // swap_post_effect: made at the first frame with one. The FXAA pass reads fxaa_source_, where the
+  // gamma pass puts the frame. Null when the effect is off or could not be made.
+  ColorImage* PrepareFxaaSource(VkExtent2D extent);
+  std::unique_ptr<OutputFxaa> output_fxaa_;
+  std::shared_ptr<ColorImage> fxaa_source_;
+  bool fxaa_failed_ = false;
   std::unique_ptr<DepthResolve> depth_resolve_;
   std::unique_ptr<ColorResolve> color_resolve_;
   std::ofstream frame_timing_;

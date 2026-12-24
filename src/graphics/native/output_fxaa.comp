@@ -1,0 +1,56 @@
+#version 450
+
+// swap_post_effect: smooths the edges of the picture output_gamma.comp made (built with FXAA_LUMA,
+// which leaves the luma in alpha). The same filter as the Vulkan backend's swap FXAA
+// (../vulkan/command_processor.cpp, GetSwapFxaaComputeSource); its two strengths are constants here.
+layout(local_size_x = 16, local_size_y = 8) in;
+layout(rgb10_a2, set = 0, binding = 0) writeonly uniform image2D output_image;
+layout(set = 0, binding = 1) uniform sampler2DArray source_image;
+layout(push_constant) uniform Fxaa {
+    ivec2 size;
+    // Edges with less contrast than this part of the brightest neighbor, or than the minimum, stay.
+    float edge_threshold;
+    float edge_threshold_min;
+    // How far along an edge the blur reaches, in pixels.
+    float span_max;
+};
+
+const vec3 kLumaWeights = vec3(0.299, 0.587, 0.114);
+const float kDirReduceMul = 0.125;
+const float kDirReduceMin = 1.0 / 128.0;
+
+vec4 read(vec2 uv) {
+    return textureLod(source_image, vec3(uv, 0.0), 0.0);
+}
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(pixel, size))) {
+        return;
+    }
+    vec2 texel = 1.0 / vec2(size);
+    vec2 uv = (vec2(pixel) + 0.5) * texel;
+    vec4 center = read(uv);
+    float luma_nw = read(uv + vec2(-texel.x, -texel.y)).a;
+    float luma_ne = read(uv + vec2(texel.x, -texel.y)).a;
+    float luma_sw = read(uv + vec2(-texel.x, texel.y)).a;
+    float luma_se = read(uv + vec2(texel.x, texel.y)).a;
+    float luma_min = min(center.a, min(min(luma_nw, luma_ne), min(luma_sw, luma_se)));
+    float luma_max = max(center.a, max(max(luma_nw, luma_ne), max(luma_sw, luma_se)));
+
+    vec3 result = center.rgb;
+    if (luma_max - luma_min >= max(edge_threshold_min, luma_max * edge_threshold)) {
+        vec2 dir = vec2(-((luma_nw + luma_ne) - (luma_sw + luma_se)),
+                        (luma_nw + luma_sw) - (luma_ne + luma_se));
+        float dir_reduce = max((luma_nw + luma_ne + luma_sw + luma_se) * (0.25 * kDirReduceMul),
+                               kDirReduceMin);
+        float dir_scale = 1.0 / (min(abs(dir.x), abs(dir.y)) + dir_reduce);
+        dir = clamp(dir * dir_scale, vec2(-span_max), vec2(span_max)) * texel;
+        vec3 near = 0.5 * (read(uv + dir * (1.0 / 3.0 - 0.5)).rgb +
+                           read(uv + dir * (2.0 / 3.0 - 0.5)).rgb);
+        vec3 wide = near * 0.5 + 0.25 * (read(uv - dir * 0.5).rgb + read(uv + dir * 0.5).rgb);
+        float luma_wide = dot(wide, kLumaWeights);
+        result = (luma_wide < luma_min || luma_wide > luma_max) ? near : wide;
+    }
+    imageStore(output_image, pixel, vec4(result, 1.0));
+}
