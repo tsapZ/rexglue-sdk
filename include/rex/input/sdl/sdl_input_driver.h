@@ -74,6 +74,9 @@ class SDLInputDriver final : public InputDriver, public rex::ui::WindowListener 
     std::array<int32_t, 4> stick_reach_logged{};
     uint64_t stick_reach_logged_ms = 0;
     int stick_reach_lines = 0;
+    // The number its player lights show (0-based): the lowest free one when it connects, kept while others come and go,
+    // as InputSystem keeps the guest user.
+    int player_light = 0;
   };
   void LogStickReach(ControllerState& controller, bool force);
 
