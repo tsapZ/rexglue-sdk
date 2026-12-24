@@ -78,6 +78,13 @@ REXCVAR_DEFINE_BOOL(native_used_fetch_constants, false, "GPU/Native",
 REXCVAR_DEFINE_BOOL(native_fast_pipeline_lookup, false, "GPU/Native",
                     "Look for a draw's pipeline at the draw before it first, and in a larger table")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+// Each frame in flight kept its passes until the GPU was done with it, though only a pass with
+// resources of its own is of any use once it is recorded. In a level with 9000 draws that is
+// several megabytes per frame, so every new pass was written to memory that had left the caches.
+REXCVAR_DEFINE_BOOL(native_reuse_pass_memory, false, "GPU/Native",
+                    "Use the same memory for the draws of every frame when nothing of the last one "
+                    "is needed any more")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 // The default backend keeps the viewport the same way.
 REXCVAR_DEFINE_BOOL(native_keep_viewport, false, "GPU/Native",
                     "Compute the host viewport only when a register it depends on changed")
@@ -3534,6 +3541,7 @@ size_t NativeCommandProcessor::AddPendingPass(const DrawInput& input,
     pending_passes_.pop_back();
     return SIZE_MAX;
   }
+  pending_passes_own_resources_ |= pass.has_owned_resources();
   // The clears of aliased EDRAM have a fragment shader of the renderer's own and are few.
   if (pipelines_.size() != pipeline_count && !input.edram_depth_clear_color) {
     StorePipeline(pass.pending_pipeline()->key, input, vertex, pixel);
@@ -6328,7 +6336,12 @@ bool NativeCommandProcessor::SubmitCommands() {
     }
   }
   frame.commands.swap(pending_);
-  frame.passes.swap(pending_passes_);
+  if (REXCVAR_GET(native_reuse_pass_memory) && !pending_passes_own_resources_) {
+    pending_passes_.clear();
+  } else {
+    frame.passes.swap(pending_passes_);
+  }
+  pending_passes_own_resources_ = false;
   if (draw_recorder_) {
     // The slot was retired before this frame was recorded, so its old command buffers are free.
     draw_recorder_->Submitted(frame.recorded);

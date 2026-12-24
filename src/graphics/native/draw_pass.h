@@ -612,6 +612,8 @@ class DrawPass {
   bool clip_disable() const { return clip_disable_; }
   bool is_point() const { return is_point_; }
   bool rasterizer_discard() const { return rasterizer_discard_; }
+  // Holds a descriptor set or a buffer of its own, which has to outlive the commands using it.
+  bool has_owned_resources() const { return has_owned_resources_; }
   uint32_t first_texture_op() const { return first_texture_op_; }
   uint32_t texture_op_count() const { return texture_op_count_; }
   bool has_texture_work() const { return texture_op_count_ != 0; }

@@ -779,6 +779,8 @@ class NativeCommandProcessor : public CommandProcessor {
 
   std::vector<FrameCommand> pending_;
   std::vector<DrawPass> pending_passes_;
+  // Any of them has to live until the GPU is done with it.
+  bool pending_passes_own_resources_ = false;
   // Records runs of pending_passes_ while the frame is still being issued. Made by the first draw
   // with native_threaded_recording; the attachments and the index in pending_ are those of the
   // last draw the chunker got.
