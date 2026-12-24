@@ -87,11 +87,12 @@ namespace rex {
 // CallFrame - Lightweight isolated calling context
 //=============================================================================
 // For side calls that must not disturb the outer hook's register state.
-// Stack-allocated, NOT zero-initialized. Only copies the registers a callee
-// actually needs from the parent context.
+// Stack-allocated, all registers 0 (a callee saves the non-volatile ones on the
+// guest stack, so they must not hold the host's leftovers). Only copies the
+// registers a callee actually needs from the parent context.
 
 struct CallFrame {
-  PPCContext ctx;
+  PPCContext ctx{};
   PPCContext& parent_;
 
   explicit CallFrame(PPCContext& parent) : parent_(parent) {
