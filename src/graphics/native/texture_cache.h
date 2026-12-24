@@ -225,6 +225,10 @@ class NativeTextureCache {
                            uint32_t mip_page, bool signed_variant, DrawTexture& texture,
                            ui::vulkan::VulkanUploadBufferPool* uploads = nullptr,
                            uint64_t submission = 0);
+  // Logs, once for each reason, a texture whose memory a resolve wrote on the GPU only and that
+  // can't use the resolved image: it is read from guest memory, which may not hold the picture.
+  void NoteResolveNotSampled(const SlotSubresourceCache& slot_info, const DrawTexture& texture,
+                             const CachedResolve& resolve);
   // Turns a copy of an unsigned texture into its view for signed components.
   bool MakeSignedView(DrawTexture& texture, VkFormat signed_format);
   // `format` is the host format of the guest format's unsigned or signed view (`is_signed`); the
@@ -290,6 +294,8 @@ class NativeTextureCache {
     return a;
   }();
   uint32_t custom_border_color_samplers_ = 0;
+  // The reasons NoteResolveNotSampled has logged.
+  uint32_t resolve_not_sampled_noted_ = 0;
   std::unordered_map<uint32_t, CachedResolve> resolved_images_;
   // Every image made for a resolve. Games put several targets of a frame into the same guest memory
   // one after the other, so each drops the one before it, and the next frame needs the same images

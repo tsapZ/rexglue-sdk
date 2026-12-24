@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <optional>
 
+#include <rex/logging.h>
+
 namespace rex::graphics::native {
 
 using Translator = SpirvShaderTranslator;
@@ -12,6 +14,27 @@ namespace {
 template <typename A, typename B>
 bool SameOwner(const A& a, const B& b) {
   return !a.owner_before(b) && !b.owner_before(a);
+}
+
+const char* TargetFormatName(VkFormat format) {
+  switch (format) {
+    case VK_FORMAT_R8G8B8A8_UNORM:
+      return "8888";
+    case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+      return "2101010";
+    case VK_FORMAT_R16G16_SFLOAT:
+      return "16_16_FLOAT";
+    case VK_FORMAT_R16G16B16A16_SFLOAT:
+      return "16_16_16_16_FLOAT";
+    case VK_FORMAT_R32_SFLOAT:
+      return "32_FLOAT";
+    case VK_FORMAT_D24_UNORM_S8_UINT:
+      return "D24S8";
+    case VK_FORMAT_D32_SFLOAT_S8_UINT:
+      return "D32FS8";
+    default:
+      return "other";
+  }
 }
 
 }  // namespace
@@ -456,6 +479,31 @@ uint32_t NativeTargetCache::GetClaimEnd(uint32_t tile, uint32_t pitch, xenos::Ms
   return uint32_t(std::min<uint64_t>(tile + used_rows * pitch_tiles, edram_tile_count));
 }
 
+void NativeTargetCache::NoteSkippedTransfer(const TileRun& from, const TileRun& to) {
+  const std::array<uint32_t, 6> kind{uint32_t(from.format), uint32_t(from.samples),
+                                     from.pitch_tiles,      uint32_t(to.format),
+                                     uint32_t(to.samples),  to.pitch_tiles};
+  auto found = std::find_if(skipped_transfers_.begin(), skipped_transfers_.end(),
+                            [&](const SkippedTransfer& known) { return known.kind == kind; });
+  if (found == skipped_transfers_.end()) {
+    if (skipped_transfers_.size() >= kMaxSkippedTransferKinds) {
+      return;
+    }
+    skipped_transfers_.push_back({kind});
+    found = std::prev(skipped_transfers_.end());
+  }
+  if (++found->count != found->log_at) {
+    return;
+  }
+  found->log_at *= 100;
+  REXGPU_INFO(
+      "Native Vulkan: EDRAM content not carried over from a {} target ({}x, {} tiles wide, at tile {}) to a {} one "
+      "({}x, {} tiles wide, at tile {}), {} times so far",
+      TargetFormatName(from.format), 1u << uint32_t(from.samples), from.pitch_tiles, from.base,
+      TargetFormatName(to.format), 1u << uint32_t(to.samples), to.pitch_tiles, to.base,
+      found->count);
+}
+
 void NativeTargetCache::ClaimTiles(CachedTarget& target, uint32_t tile, uint32_t pitch,
                                    xenos::MsaaSamples samples, VkFormat format, bool is_64bpp,
                                    uint32_t used_height, uint32_t edram_tile_count,
@@ -481,6 +529,7 @@ void NativeTargetCache::ClaimTiles(CachedTarget& target, uint32_t tile, uint32_t
         if (owner.pitch_tiles != pitch_tiles || owner.samples != samples ||
             owner.format != format || owner.is_64bpp != is_64bpp ||
             owner.resolution_scaled != resolution_scaled) {
+          NoteSkippedTransfer(owner, claim);
           return;
         }
         auto prev_it = owners_.find(owner.owner_id);

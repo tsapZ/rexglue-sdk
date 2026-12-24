@@ -2382,6 +2382,13 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
     input.color_count = i + 1;
     if (target.color_format == xenos::ColorRenderTargetFormat::k_8_8_8_8_GAMMA) {
       input.system.flags |= Translator::kSysFlag_ConvertColor0ToGamma << i;
+      if (blend->blendEnable != VK_FALSE && !gamma_blend_noted_) {
+        gamma_blend_noted_ = true;
+        REXGPU_INFO(
+            "Native Vulkan: the game blends in a gamma target (at tile {}), done on the gamma values here and on "
+            "linear ones by Direct3D 12",
+            rt_tile);
+      }
     }
   }
   if (!input.color_count && !use_depth && !memexport) {

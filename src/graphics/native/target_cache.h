@@ -168,6 +168,9 @@ class NativeTargetCache {
   uint32_t GetClaimEnd(uint32_t tile, uint32_t pitch, xenos::MsaaSamples samples, bool is_64bpp,
                        uint32_t used_height, uint32_t edram_tile_count,
                        bool resolution_scaled) const;
+  // Direct3D 12 converts EDRAM content between targets of another format, sample count or pitch; here
+  // the new target starts without it. Logs each such pair the first time and at 100, 10000, ... times.
+  void NoteSkippedTransfer(const TileRun& from, const TileRun& to);
   void ClaimTiles(CachedTarget& target, uint32_t tile, uint32_t pitch, xenos::MsaaSamples samples,
                   VkFormat format, bool is_64bpp, uint32_t used_height,
                   uint32_t edram_tile_count, bool resolution_scaled);
@@ -207,6 +210,13 @@ class NativeTargetCache {
   // Advances whenever a tile changes owner, so targets whose tiles are all
   // still their own skip the ownership scan.
   uint64_t ownership_epoch_ = 1;
+  struct SkippedTransfer {
+    std::array<uint32_t, 6> kind{};
+    uint64_t count = 0;
+    uint64_t log_at = 1;
+  };
+  static constexpr size_t kMaxSkippedTransferKinds = 32;
+  std::vector<SkippedTransfer> skipped_transfers_;
   std::map<std::pair<uint32_t, uint32_t>, std::shared_ptr<const PendingFastClear>>
       pending_fast_clears_;
   std::map<std::tuple<uint32_t, uint32_t, VkFormat>, std::shared_ptr<const PendingColorFastClear>>

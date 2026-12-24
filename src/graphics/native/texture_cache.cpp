@@ -1483,6 +1483,32 @@ std::shared_ptr<CachedTexture> NativeTextureCache::GetOrCreateCachedTexture(
   return entry;
 }
 
+void NativeTextureCache::NoteResolveNotSampled(const SlotSubresourceCache& slot_info,
+                                               const DrawTexture& texture,
+                                               const CachedResolve& resolve) {
+  constexpr std::array<const char*, 5> kReasons{"3D texture", "texture with mips", "cube",
+                                                "array texture",
+                                                "texture of another size or format"};
+  const auto& fetch = slot_info.fetch;
+  const uint32_t reason = fetch.dimension == xenos::DataDimension::k3D     ? 0
+                          : slot_info.mip_max                              ? 1
+                          : fetch.dimension == xenos::DataDimension::kCube ? 2
+                          : texture.array_layers != 1 || resolve.image->array_layers() != 1
+                              ? 3
+                              : 4;
+  if (resolve_not_sampled_noted_ & (1u << reason)) {
+    return;
+  }
+  resolve_not_sampled_noted_ |= 1u << reason;
+  const auto extent = resolve.image->extent();
+  REXGPU_INFO(
+      "Native Vulkan: a {} at {:08X} ({}x{}, format {}, {} mips) can't use the picture resolved there ({}x{} on the "
+      "host), it is read from guest memory",
+      kReasons[reason], slot_info.base_page << 12, slot_info.width_minus_1 + 1,
+      slot_info.height_minus_1 + 1, uint32_t(fetch.format), slot_info.mip_max + 1, extent.width,
+      extent.height);
+}
+
 bool NativeTextureCache::ReadTexture(const SlotSubresourceCache& slot_info, DrawTexture& texture,
                                      bool signed_variant,
                                      ui::vulkan::VulkanUploadBufferPool* uploads,
@@ -1528,7 +1554,12 @@ bool NativeTextureCache::ReadTexture(const SlotSubresourceCache& slot_info, Draw
   const uint32_t channel_count = TextureChannelCount(fetch.format);
   const uint32_t address = base_page << 12;
   const bool use_view_swizzle = device_.properties().imageViewFormatSwizzle;
-  auto resolved = resolvable ? resolved_images_.find(address) : resolved_images_.end();
+  auto resolved = base_page ? resolved_images_.find(address) : resolved_images_.end();
+  const CachedResolve* const resolve_there =
+      resolved != resolved_images_.end() ? &resolved->second : nullptr;
+  if (!resolvable) {
+    resolved = resolved_images_.end();
+  }
   // ponytail: array resolves stay in their cached layers; 3D textures decode guest memory.
   if (resolved != resolved_images_.end() && resolved->second.image->array_layers() != 1) {
     resolved = resolved_images_.end();
@@ -1814,6 +1845,9 @@ bool NativeTextureCache::ReadTexture(const SlotSubresourceCache& slot_info, Draw
       texture.crop_source = KeepImageAlive(resolved->second.image);
       return true;
     }
+  }
+  if (resolve_there) {
+    NoteResolveNotSampled(slot_info, texture, *resolve_there);
   }
   texture.host_swizzle = MakeHostTextureSwizzle(fetch.swizzle, channel_count,
                                                 fetch.format == xenos::TextureFormat::k_5_6_5);

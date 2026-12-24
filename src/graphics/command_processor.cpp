@@ -1228,6 +1228,13 @@ bool CommandProcessor::ExecutePacketType3(memory::RingBuffer* reader, uint32_t p
       result = ExecutePacketType3_EVENT_WRITE_EXT(reader, packet, count);
       break;
     case PM4_EVENT_WRITE_ZPD:
+      // Whether a game uses occlusion queries at all: Native answers them with a fixed count.
+      ++occlusion_query_events_;
+      if (occlusion_query_events_ == occlusion_query_events_log_at_) {
+        REXGPU_INFO("Occlusion queries: {} begin and end commands from the game so far",
+                    occlusion_query_events_);
+        occlusion_query_events_log_at_ *= 100;
+      }
       result = ExecutePacketType3_EVENT_WRITE_ZPD(reader, packet, count);
       break;
     case PM4_DRAW_INDX:

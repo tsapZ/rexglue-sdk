@@ -680,6 +680,8 @@ class NativeCommandProcessor : public CommandProcessor {
   std::vector<uint32_t> scratch_indices_;
   DrawInput scratch_input_;
   std::shared_ptr<ColorImage> presented_;
+  // The line about blending in a k_8_8_8_8_GAMMA target was logged.
+  bool gamma_blend_noted_ = false;
   std::unique_ptr<OutputGamma> output_gamma_;
   // swap_post_effect: made at the first frame with one. The FXAA pass reads fxaa_source_, where the
   // gamma pass puts the frame. Null when the effect is off or could not be made.
