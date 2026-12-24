@@ -7,6 +7,10 @@ https://xenia.jp
 Changes made in the Skylanders fork (https://github.com/tsapZ/rexglue-sdk):
 Copyright (c) 2026, tsapZ and Skylanders: Core of Light contributors
 
+Native Vulkan renderer (src/graphics/native), added in that fork:
+Copyright (c) 2026, mitch030504
+Later work on it: Copyright (c) 2026, tsapZ and Skylanders: Core of Light contributors
+
 All rights reserved.
 
 Redistribution and use in source and binary forms, with or without
