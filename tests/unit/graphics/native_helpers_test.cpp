@@ -963,6 +963,51 @@ TEST_CASE("Native index cache recycles the chunk with the least live data", "[gp
   CHECK_FALSE(native::PickIndexChunkToDrain(std::vector<IndexChunkUse>{}).has_value());
 }
 
+TEST_CASE("Native fetch constant pairs match a pair-by-pair oracle", "[gpu][native]") {
+  using namespace native;
+  const std::vector<FetchPairs> masks{
+      {},
+      kAllFetchPairs,
+      {0x7, 0, 0x80000000},
+      {0x80000000, 0x1, 0},
+      {0xF0F0F0F0, 0x0F0F0F0F, 0xFFFF0000},
+      {0, UINT32_MAX, 0x1},
+  };
+  const auto has = [](const FetchPairs& pairs, uint32_t pair) {
+    return ((pairs[pair >> 5] >> (pair & 31)) & 1) != 0;
+  };
+  std::array<uint32_t, 192> source{};
+  for (uint32_t i = 0; i < source.size(); ++i) {
+    source[i] = 0x01000000 + i;
+  }
+  for (const FetchPairs& pairs : masks) {
+    std::array<uint32_t, 192> copy{};
+    CopyFetchPairs(reinterpret_cast<uint8_t*>(copy.data()), source.data(), pairs);
+    bool right = true;
+    for (uint32_t pair = 0; pair < 96; ++pair) {
+      for (uint32_t word = pair * 2; word < pair * 2 + 2; ++word) {
+        right &= copy[word] == (has(pairs, pair) ? source[word] : 0);
+      }
+    }
+    CHECK(right);
+    for (uint32_t first = 0; first < 96; ++first) {
+      bool any = false;
+      for (uint32_t last = first; last < 96; ++last) {
+        any |= has(pairs, last);
+        right &= OverlapsFetchPairs(pairs, first, last) == any;
+      }
+    }
+    CHECK(right);
+    for (const FetchPairs& needed : masks) {
+      bool covered = true;
+      for (uint32_t pair = 0; pair < 96; ++pair) {
+        covered &= !has(needed, pair) || has(pairs, pair);
+      }
+      CHECK(CoversFetchPairs(pairs, needed) == covered);
+    }
+  }
+}
+
 TEST_CASE("Native bitmap range walk masks exactly the requested entries", "[gpu][native]") {
   // A fixed-size bitmap of four 64-entry words holds 256 entries.
   using Bitmap = std::array<uint64_t, 4>;

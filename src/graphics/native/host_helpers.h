@@ -132,6 +132,47 @@ inline bool BitmapOverlapsVec4Range(const std::array<uint64_t, 4>& bitmap, uint3
   return overlap;
 }
 
+// Pairs of fetch constant dwords, by their index: one per vertex fetch constant, three per texture
+// fetch constant.
+using FetchPairs = std::array<uint32_t, 96 / 32>;
+constexpr FetchPairs kAllFetchPairs{UINT32_MAX, UINT32_MAX, UINT32_MAX};
+
+constexpr bool CoversFetchPairs(const FetchPairs& present, const FetchPairs& needed) {
+  return !((needed[0] & ~present[0]) | (needed[1] & ~present[1]) | (needed[2] & ~present[2]));
+}
+
+// Whether `pairs` has any of the pairs from `first` to `last`.
+constexpr bool OverlapsFetchPairs(const FetchPairs& pairs, uint32_t first, uint32_t last) {
+  for (uint32_t word = first >> 5; word <= last >> 5; ++word) {
+    uint32_t mask = UINT32_MAX;
+    if (word == first >> 5) {
+      mask &= UINT32_MAX << (first & 31);
+    }
+    if (word == last >> 5) {
+      mask &= UINT32_MAX >> (31 - (last & 31));
+    }
+    if (pairs[word] & mask) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Copies the pairs from `src` to the same place in `dst`, which holds all fetch constants, and
+// leaves the rest of it alone.
+inline void CopyFetchPairs(uint8_t* dst, const uint32_t* src, const FetchPairs& pairs) {
+  for (uint32_t word = 0; word < pairs.size(); ++word) {
+    uint64_t bits = pairs[word];
+    while (bits) {
+      const uint32_t start = uint32_t(std::countr_zero(bits));
+      const uint32_t run = uint32_t(std::countr_one(bits >> start));
+      const size_t pair = size_t(word) * 32 + start;
+      std::memcpy(dst + pair * 8, src + pair * 2, size_t(run) * 8);
+      bits &= ~(((UINT64_C(1) << run) - 1) << start);
+    }
+  }
+}
+
 // Whether entry `bit` of the bitmap word array `words` is set, for fixed-size bitmaps.
 template <size_t WordCount>
 constexpr bool BitmapTest(const std::array<uint64_t, WordCount>& words, uint32_t bit) {

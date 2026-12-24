@@ -670,6 +670,9 @@ class NativeCommandProcessor : public CommandProcessor {
   SpirvShaderTranslator::SystemConstants last_system_constants_{};
   bool has_last_system_constants_ = false;
   bool has_last_float_bitmaps_ = false;
+  // The fetch constants that are in the buffer bound last. A write to any other changes nothing
+  // there, and a draw that reads another uploads them again.
+  FetchPairs uploaded_fetch_pairs_ = kAllFetchPairs;
   void InvalidateConstantState() {
     dirty_constants_ = kAllConstantBuffersMask;
     last_constant_buffer_ = VK_NULL_HANDLE;

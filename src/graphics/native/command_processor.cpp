@@ -68,6 +68,12 @@ REXCVAR_DEFINE_BOOL(native_keep_draw_textures, false, "GPU/Native",
                     "Give a draw the textures of an earlier one in the frame that had the same "
                     "shaders and texture constants")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+// Nearly every draw has vertex buffers of its own, so nearly every draw uploaded all 96 pairs of
+// fetch constant dwords, though its shaders read a handful of them.
+REXCVAR_DEFINE_BOOL(native_used_fetch_constants, false, "GPU/Native",
+                    "Upload only the fetch constants a draw's shaders read, and only when one of "
+                    "those was written")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 // The default backend keeps the viewport the same way.
 REXCVAR_DEFINE_BOOL(native_keep_viewport, false, "GPU/Native",
                     "Compute the host viewport only when a register it depends on changed")
@@ -1289,7 +1295,10 @@ void NativeCommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
     dirty_constants_ |= UINT32_C(1) << Translator::kConstantBufferBoolLoop;
   } else if (index >= XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 &&
              index <= XE_GPU_REG_SHADER_CONSTANT_FETCH_31_5) {
-    dirty_constants_ |= UINT32_C(1) << Translator::kConstantBufferFetch;
+    const uint32_t pair = (index - XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0) >> 1;
+    if (OverlapsFetchPairs(uploaded_fetch_pairs_, pair, pair)) {
+      dirty_constants_ |= UINT32_C(1) << Translator::kConstantBufferFetch;
+    }
   }
 }
 
@@ -1365,7 +1374,10 @@ void NativeCommandProcessor::WriteRegistersFromMem(uint32_t start_index, uint32_
   }
   if (start_index >= XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 &&
       end_index <= XE_GPU_REG_SHADER_CONSTANT_FETCH_31_5) {
-    if (store_constants()) {
+    if (store_constants() &&
+        OverlapsFetchPairs(uploaded_fetch_pairs_,
+                           (start_index - XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0) >> 1,
+                           (end_index - XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0) >> 1)) {
       dirty_constants_ |= UINT32_C(1) << Translator::kConstantBufferFetch;
     }
     return;
@@ -1983,7 +1995,15 @@ bool NativeCommandProcessor::PreparePreuploadedConstants(const DrawInput& input,
       std::memcmp(&last_system_constants_, &input.system, sizeof(input.system)) != 0) {
     dirty_constants_ |= UINT32_C(1) << Translator::kConstantBufferSystem;
   }
-  if (!use_shared_vertices) {
+  // The draws with vertex data of their own have their own fetch constants too: all of them go in.
+  FetchPairs needed_fetch_pairs = kAllFetchPairs;
+  if (use_shared_vertices && REXCVAR_GET(native_used_fetch_constants)) {
+    for (size_t i = 0; i < needed_fetch_pairs.size(); ++i) {
+      needed_fetch_pairs[i] =
+          vs_map.fetch_pair_bitmap[i] | (ps ? ps->constant_register_map().fetch_pair_bitmap[i] : 0);
+    }
+  }
+  if (!use_shared_vertices || !CoversFetchPairs(uploaded_fetch_pairs_, needed_fetch_pairs)) {
     dirty_constants_ |= UINT32_C(1) << Translator::kConstantBufferFetch;
   }
 
@@ -2043,14 +2063,16 @@ bool NativeCommandProcessor::PreparePreuploadedConstants(const DrawInput& input,
         std::memcpy(dst, &regs.values[XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031],
                     sizeof(input.bool_loop));
         break;
-      case Translator::kConstantBufferFetch:
-        std::memcpy(dst,
-                    use_shared_vertices
-                        ? reinterpret_cast<const void*>(
-                              &regs.values[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0])
-                        : reinterpret_cast<const void*>(input.fetch.data()),
-                    sizeof(input.fetch));
-        break;
+      case Translator::kConstantBufferFetch: {
+        const uint32_t* const fetch = use_shared_vertices
+                                          ? &regs.values[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0]
+                                          : input.fetch.data();
+        if (needed_fetch_pairs == kAllFetchPairs) {
+          std::memcpy(dst, fetch, sizeof(input.fetch));
+        } else {
+          CopyFetchPairs(dst, fetch, needed_fetch_pairs);
+        }
+      } break;
     }
   };
 
@@ -2066,6 +2088,10 @@ bool NativeCommandProcessor::PreparePreuploadedConstants(const DrawInput& input,
                            (!ps || !ps->constant_register_map().float_count));
       if ((upload_mask & (UINT32_C(1) << i)) || unused || kept_constants_[i].empty()) {
         continue;
+      }
+      if (i == Translator::kConstantBufferFetch) {
+        // Only what the shaders read has to be right, and only that would be written.
+        kept_constants_scratch_ = kept_constants_[i];
       }
       kept_constants_scratch_.resize(size_t(constant_bytes(i)));
       write_constants(i, kept_constants_scratch_.data());
@@ -2139,7 +2165,14 @@ bool NativeCommandProcessor::PreparePreuploadedConstants(const DrawInput& input,
       continue;
     }
     ++stats_.constant_uploads[i];
-    stats_.constant_bytes += constant_bytes(i);
+    if (i == Translator::kConstantBufferFetch) {
+      uploaded_fetch_pairs_ = needed_fetch_pairs;
+      for (const uint32_t word : needed_fetch_pairs) {
+        stats_.constant_bytes += uint32_t(std::popcount(word)) * 8;
+      }
+    } else {
+      stats_.constant_bytes += constant_bytes(i);
+    }
     write_constants(i, mapped + rel_offsets[i]);
     if (i == Translator::kConstantBufferSystem) {
       last_system_constants_ = input.system;
