@@ -32,20 +32,6 @@ REXCVAR_DEFINE_INT32(texture_cache_memory_limit_render_to_texture, 24, "GPU",
     .range(1, 256)
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
-REXCVAR_DEFINE_INT32(texture_cache_memory_limit_soft, 384, "GPU",
-                     "Soft texture cache memory limit (MB)")
-    .range(64, 4096)
-    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
-
-REXCVAR_DEFINE_INT32(texture_cache_memory_limit_hard, 768, "GPU",
-                     "Hard texture cache memory limit (MB)")
-    .range(128, 8192)
-    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
-
-REXCVAR_DEFINE_INT32(texture_cache_memory_limit_soft_lifetime, 30, "GPU",
-                     "Soft texture cache memory limit lifetime (seconds)")
-    .range(1, 3600);
-
 REXCVAR_DEFINE_BOOL(gpu_texture_load_report, false, "GPU",
                     "Debug: log the texture loads from memory every five seconds (TEXLOADS), "
                     "resolved textures and the rest");

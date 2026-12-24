@@ -107,6 +107,21 @@ REXCVAR_DEFINE_INT32(draw_resolution_scale_threshold, 0, "GPU",
     .range(0, 8192)
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
+// Read by both plugins' texture caches (rexgpu-native doesn't have pipeline/texture/cache.cpp).
+REXCVAR_DEFINE_INT32(texture_cache_memory_limit_soft, 384, "GPU",
+                     "Soft texture cache memory limit (MB)")
+    .range(64, 4096)
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
+REXCVAR_DEFINE_INT32(texture_cache_memory_limit_hard, 768, "GPU",
+                     "Hard texture cache memory limit (MB)")
+    .range(128, 8192)
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
+REXCVAR_DEFINE_INT32(texture_cache_memory_limit_soft_lifetime, 30, "GPU",
+                     "Soft texture cache memory limit lifetime (seconds)")
+    .range(1, 3600);
+
 REXCVAR_DEFINE_INT32(anisotropic_override, 3, "GPU",
                      "Forces anisotropic filtering for eligible textures.\n"
                      "Higher values keep textures sharper at oblique angles, but increase texture "
