@@ -68,6 +68,10 @@ REXCVAR_DEFINE_BOOL(native_keep_draw_textures, false, "GPU/Native",
                     "Give a draw the textures of an earlier one in the frame that had the same "
                     "shaders and texture constants")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+// The default backend keeps the viewport the same way.
+REXCVAR_DEFINE_BOOL(native_keep_viewport, false, "GPU/Native",
+                    "Compute the host viewport only when a register it depends on changed")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 // For testing the options that keep state from one draw to the next. Slow.
 REXCVAR_DEFINE_BOOL(native_check_kept_state, false, "GPU/Native",
                     "Debugging: build the state a draw keeps from the one before it anyway, and "
@@ -1765,6 +1769,54 @@ std::pair<uint32_t, uint32_t> NativeCommandProcessor::MemoryInvalidationCallback
   return {physical_address_start, length};
 }
 
+void NativeCommandProcessor::GetViewport(uint32_t scale_x, uint32_t scale_y,
+                                         reg::RB_DEPTHCONTROL depth_control, bool float_depth,
+                                         bool writes_depth, draw_util::ViewportInfo& out) {
+  const RegisterFile& regs = *register_file_;
+  const auto compute = [&](draw_util::ViewportInfo& viewport) {
+    const auto& limits = vulkan_device_->properties().maxViewportDimensions;
+    draw_util::GetHostViewportInfo(regs, scale_x, scale_y, false, limits[0], limits[1], true,
+                                   depth_control, float_depth, true, writes_depth, viewport);
+  };
+  if (!REXCVAR_GET(native_keep_viewport)) {
+    last_viewport_key_.reset();
+    compute(out);
+    return;
+  }
+  ViewportKey key;
+  key.clip_cntl = regs.values[XE_GPU_REG_PA_CL_CLIP_CNTL];
+  key.vte_cntl = regs.values[XE_GPU_REG_PA_CL_VTE_CNTL];
+  key.mode_cntl = regs.values[XE_GPU_REG_PA_SU_SC_MODE_CNTL];
+  key.vtx_cntl = regs.values[XE_GPU_REG_PA_SU_VTX_CNTL];
+  key.window_offset = regs.values[XE_GPU_REG_PA_SC_WINDOW_OFFSET];
+  key.depth_control = depth_control.value;
+  std::memcpy(key.viewport.data(), &regs.values[XE_GPU_REG_PA_CL_VPORT_XSCALE],
+              sizeof(key.viewport));
+  key.flags = uint32_t(float_depth) | (uint32_t(writes_depth) << 1) |
+              (uint32_t(REXCVAR_GET(half_pixel_offset)) << 2) | (scale_x << 8) | (scale_y << 16);
+  if (last_viewport_key_ == key) {
+    if (REXCVAR_GET(native_check_kept_state)) {
+      draw_util::ViewportInfo fresh{};
+      compute(fresh);
+      if (!CheckKeptState(std::ranges::equal(fresh.xy_offset, last_viewport_.xy_offset) &&
+                              std::ranges::equal(fresh.xy_extent, last_viewport_.xy_extent) &&
+                              fresh.z_min == last_viewport_.z_min &&
+                              fresh.z_max == last_viewport_.z_max &&
+                              std::ranges::equal(fresh.ndc_scale, last_viewport_.ndc_scale) &&
+                              std::ranges::equal(fresh.ndc_offset, last_viewport_.ndc_offset),
+                          "viewport")) {
+        last_viewport_ = fresh;
+      }
+    }
+    out = last_viewport_;
+    return;
+  }
+  compute(out);
+  last_viewport_key_ = key;
+  // The draw may change its own copy afterwards.
+  last_viewport_ = out;
+}
+
 bool NativeCommandProcessor::CheckKeptState(bool same, std::string_view what) {
   ++kept_state_checks_;
   if (same) {
@@ -2265,9 +2317,7 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   input.is_point = point;
   input.rasterizer_discard = !use_color && !use_depth;
   section.Next(DrawSection::kViewport);
-  draw_util::GetHostViewportInfo(regs, sx, sy, false, properties.maxViewportDimensions[0],
-                                 properties.maxViewportDimensions[1], true, depth_control,
-                                 float_depth, true, ps && ps->writes_depth(), input.viewport);
+  GetViewport(sx, sy, depth_control, float_depth, ps && ps->writes_depth(), input.viewport);
   draw_util::GetScissor(regs, input.scissor);
   input.scissor.offset[0] *= sx;
   input.scissor.offset[1] *= sy;

@@ -746,6 +746,26 @@ class NativeCommandProcessor : public CommandProcessor {
   size_t recorded_chunk_cursor_ = 0;
   std::vector<VkCommandBuffer> execute_commands_scratch_;
   std::vector<DrawTextureOp> pending_texture_ops_;
+  // Everything the last draw's host viewport was computed from, and the result.
+  struct ViewportKey {
+    uint32_t clip_cntl;
+    uint32_t vte_cntl;
+    uint32_t mode_cntl;
+    uint32_t vtx_cntl;
+    uint32_t window_offset;
+    uint32_t depth_control;
+    // Scale and offset of X, Y and Z.
+    std::array<uint32_t, 6> viewport;
+    // The resolution scale, the depth format, whether the pixel shader writes depth, and the
+    // half_pixel_offset setting.
+    uint32_t flags;
+    bool operator==(const ViewportKey&) const = default;
+  };
+  // Computes the host viewport of a draw, or takes the last draw's with native_keep_viewport.
+  void GetViewport(uint32_t scale_x, uint32_t scale_y, reg::RB_DEPTHCONTROL depth_control,
+                   bool float_depth, bool writes_depth, draw_util::ViewportInfo& out);
+  std::optional<ViewportKey> last_viewport_key_;
+  draw_util::ViewportInfo last_viewport_{};
   // Direct-mapped by the hash of what an entry was made from.
   static constexpr size_t kKeptTextureEntries = 512;
   std::vector<KeptDrawTextures> kept_textures_;
