@@ -682,6 +682,9 @@ class NativeCommandProcessor : public CommandProcessor {
   std::shared_ptr<ColorImage> presented_;
   // The line about blending in a k_8_8_8_8_GAMMA target was logged.
   bool gamma_blend_noted_ = false;
+  // Frames presented, up to the one that tells the start guard this renderer works.
+  static constexpr uint32_t kStartedFrames = 120;
+  uint32_t started_frames_ = 0;
   std::unique_ptr<OutputGamma> output_gamma_;
   // swap_post_effect: made at the first frame with one. The FXAA pass reads fxaa_source_, where the
   // gamma pass puts the frame. Null when the effect is off or could not be made.

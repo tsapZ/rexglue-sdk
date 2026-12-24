@@ -33,6 +33,7 @@
 #include <rex/system.h>
 #include <rex/system/achievement_manager.h>
 #include <rex/system/gpu_plugin.h>
+#include <rex/system/gpu_start_guard.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/xthread.h>
 #include <rex/ui/graphics_provider.h>
@@ -325,6 +326,11 @@ bool ReXApp::SetupPresentation() {
   config_.input_factory = REX_INPUT_BACKEND(rex::input::CreateDefaultInputSystem);
   config_.kernel_init = rex::kernel::InitializeKernel;
 
+  // Before the game loads its plugin: the Native renderer is left out after a failed start.
+  if (!resolved_defaults_.user_data_root.empty()) {
+    rex::system::SetGpuStartGuardFile(resolved_defaults_.user_data_root / "native_renderer.txt",
+                                      REXGLUE_BUILD_STAMP);
+  }
   OnPreSetup(config_);
 
   if (!config_.graphics && !config_.gpu_plugin.empty()) {
@@ -340,9 +346,17 @@ bool ReXApp::SetupPresentation() {
   }
 
   if (config_.graphics) {
+    // Not earlier: a start that only writes the settings for a launcher ends in OnPreSetup.
+    rex::system::NoteGpuStarting();
     X_STATUS status = config_.graphics->SetupPresentation(&app_context());
     if (XFAILED(status)) {
       REXLOG_ERROR("Graphics presentation setup failed: {:08X}", status);
+      if (rex::system::NoteGpuFailed("its Vulkan device or presenter could not be made")) {
+        // Without a word the game would just not start.
+        rex::ShowSimpleMessageBox(rex::SimpleMessageBoxType::Error,
+                                  "The Native renderer (Vulkan) could not start on this PC. Start the "
+                                  "game again: it uses the standard renderer then.");
+      }
       return false;
     }
   }
@@ -531,6 +545,7 @@ void ReXApp::OnClosing(ui::UIEvent& e) {
   if (runtime_ && runtime_->graphics_system()) {
     runtime_->graphics_system()->FlushShaderStorage();
   }
+  rex::system::NoteGpuClosed();
   // Hard-exit rather than run subsystem teardown, which can deadlock on a host
   // lock still held by a straggler TerminateTitle left running. Flush (not
   // ShutdownLogging, which frees loggers a straggler may still use); the OS
@@ -585,6 +600,7 @@ void ReXApp::OnRestored(ui::UIEvent& e) {
 void ReXApp::OnDestroy() {
   // Notify subclass before cleanup
   OnShutdown();
+  rex::system::NoteGpuClosed();
 
   // Unregister overlay keybinds before destroying dialogs
   rex::ui::UnregisterBind("bind_debug_overlay");

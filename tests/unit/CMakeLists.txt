@@ -24,6 +24,7 @@ add_executable(unit_tests
     system/guest_path_test.cpp
     system/achievement_manager_test.cpp
     system/function_dispatcher_test.cpp
+    system/gpu_start_guard_test.cpp
     input/input_assignment_test.cpp
     graphics/shader_constant_overrides_test.cpp
     graphics/blend_constant_test.cpp

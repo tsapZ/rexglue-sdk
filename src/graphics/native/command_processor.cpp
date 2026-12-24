@@ -18,6 +18,7 @@
 #include <rex/graphics/register_file.h>
 #include <rex/graphics/video_mode_util.h>
 #include <rex/logging.h>
+#include <rex/system/gpu_start_guard.h>
 #include <rex/system/xmemory.h>
 #include <rex/thread/wait_stats.h>
 #include <rex/ui/vulkan/instance.h>
@@ -5220,6 +5221,9 @@ void NativeCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t width,
                                    .count());
   }
   const bool fresh = ready && presented_ && presented_->TakeResolvedOutput();
+  if (ready && presented_ && started_frames_ < kStartedFrames && ++started_frames_ == kStartedFrames) {
+    system::NoteGpuRunning();
+  }
   // Creation threads compile while the next frame is queued: count what finished, without
   // waiting for the jobs the frame that is starting will need.
   TakePipelineStats();

@@ -40,6 +40,7 @@
 #include <rex/memory/ring_buffer.h>
 #include <rex/memory/utils.h>
 #include <rex/stream.h>
+#include <rex/system/gpu_start_guard.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/user_module.h>
 
@@ -583,6 +584,7 @@ void CommandProcessor::SetDesiredSwapPostEffect(SwapPostEffect swap_post_effect)
 
 void CommandProcessor::WorkerThreadMain() {
   if (!SetupContext()) {
+    system::NoteGpuFailed("its command processor could not be set up");
     rex::FatalError("Unable to setup command processor internal state");
     return;
   }
