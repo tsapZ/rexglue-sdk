@@ -49,6 +49,17 @@ REXCVAR_DEFINE_BOOL(texture_plain_formats_first, true, "GPU/Shader",
                     "After a texture read ask once whether any component is biased or gamma encoded, and only then look at "
                     "each: most textures are neither. The picture is the same")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+// Shader Model 3 multiplies 0 by anything to 0, infinity and NaN included; the SPIR-V translator does that by looking at
+// both factors of every multiplication. AMD's Windows driver (26.12.1, RX 6800 XT) does not recognise it as the one
+// instruction its cards have for it: 12 multiplications with 11 additions became 79 vector instructions instead of 23
+// (vkGetShaderInfoAMD, 2026-12-24). 0 * infinity is NaN on the host, so looking at the product alone gives the same
+// result with 47; the only difference is NaN * a number other than 0, which is then 0 and not NaN. 2 leaves the rule out
+// and only shows what it costs: normalising a zero vector then draws NaN.
+REXCVAR_DEFINE_INT32(spirv_zero_multiply, 0, "GPU/Shader",
+                     "How Vulkan shaders keep the rule that 0 times anything is 0: 0 looks at both factors, 1 only at "
+                     "the product (faster), 2 not at all (for measurements only)")
+    .range(0, 2)
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 // Read by both shader translators (until 2026-12-23 only the DXBC one had them, and Vulkan's pictures at a scale kept what
 // they fix). Off with the guest texel's offsets: point reads of a magnified scaled texture then snap to its guest texels.
 REXCVAR_DEFINE_BOOL(draw_resolution_scaled_texture_offsets, true, "GPU/Shader",

@@ -405,6 +405,7 @@ VkDescriptorSet DrawBindings::GetOrCreateTextureSet(size_t set_slot, uint32_t fr
       }
       return fast_slot.set;
     }
+    ++texture_set_map_lookups;
     if (auto found = cache.find(key_view); found != cache.end()) {
       if (found->second.last_use_submission != submission) {
         found->second.last_use_submission = submission;
@@ -784,7 +785,7 @@ bool DrawPass::Initialize(const DrawInput& input, const IndexBinding& index_bind
                           std::shared_timed_mutex* pipeline_cache_mutex,
                           const PreuploadedConstants* preuploaded_constants,
                           DepthResolve* depth_resolve, std::vector<DrawTextureOp>* texture_ops,
-                          const KeptDrawTextures* kept_textures) {
+                          const KeptDrawTextures* kept_textures, DrawSectionTimer* section) {
   const auto& vk = device_->functions();
   const VkDevice device = device_->device();
 
@@ -1209,6 +1210,9 @@ bool DrawPass::Initialize(const DrawInput& input, const IndexBinding& index_bind
         std::span<const VkImageView>(view_ptr, bindings.size()), samplers, stage_cacheable);
     return sets_[set_slot] != VK_NULL_HANDLE;
   };
+  if (section) {
+    section->Next(DrawSection::kTextureSets);
+  }
   if (kept_textures) {
     sets_[2] = kept_textures->sets[0];
     sets_[3] = kept_textures->sets[1];
@@ -1217,6 +1221,9 @@ bool DrawPass::Initialize(const DrawInput& input, const IndexBinding& index_bind
     return false;
   }
 
+  if (section) {
+    section->Next(DrawSection::kPipeline);
+  }
   const DrawPipelineKey key =
       MakeDrawPipelineKey(input, vertex, pixel, shared_buffer_count, edram_clear_uint_shader_);
   PendingPipeline* const cached = pipelines.FindOrNull(key);

@@ -38,6 +38,7 @@
 #include "output_gamma.h"
 #include "pipeline_creation.h"
 #include "pipeline_storage.h"
+#include "resolve_converter.h"
 #include "shared_vertex_memory.h"
 #include "target_cache.h"
 #include "texture_cache.h"
@@ -162,6 +163,11 @@ class NativeCommandProcessor : public CommandProcessor {
     uint32_t scale_y = 1;
     bool depth = false;
     bool float_depth = false;
+    // With native_threaded_resolve_store: the slot's copy being made ready for guest memory. Reads
+    // the buffers above, so they must not change before it is done.
+    std::shared_ptr<ResolveConversion> conversion;
+    // The copy it was started for, or that cannot be converted ahead.
+    uint64_t conversion_submission = 0;
   };
   struct QueuedResolveReadback {
     std::shared_ptr<ResolveReadbackSlot> slot;
@@ -311,7 +317,8 @@ class NativeCommandProcessor : public CommandProcessor {
                         const Shader::Translation& vertex, const Shader::Translation* pixel,
                         VkBuffer shared_vertex_buffer = VK_NULL_HANDLE,
                         const PreuploadedConstants* preuploaded_constants = nullptr,
-                        const KeptDrawTextures* kept_textures = nullptr);
+                        const KeptDrawTextures* kept_textures = nullptr,
+                        DrawSectionTimer* section = nullptr);
   // The entry for a draw's shaders and fetch constants, or null if they use too many. `hit` tells
   // whether it can be used; otherwise its key is filled in and the results are to be stored.
   KeptDrawTextures* FindKeptTextures(const SpirvShader& vs, const SpirvShader* ps, bool& hit);
@@ -523,8 +530,40 @@ class NativeCommandProcessor : public CommandProcessor {
     uint64_t index_streamed_count = 0;
     uint64_t vertex_uploads = 0;
     uint64_t vertex_upload_bytes = 0;
-    // Draws that uploaded each constant buffer.
+    // Draws that uploaded each constant buffer, and the bytes of all of them.
     std::array<uint64_t, SpirvShaderTranslator::kConstantBufferCount> constant_uploads{};
+    uint64_t constant_bytes = 0;
+    // One draw in kConstantSampleDraws is compared with the draw before it. Of its uploads of
+    // vertex shader constants: how many there were, how many had the same values for another
+    // selection of registers (only the shader changed) and how many had nothing new at all; the
+    // registers they held and how many of them had changed. Of its uploads of fetch constants: how
+    // many there were, and how many changed one that the shaders read.
+    uint64_t sampled_vertex = 0;
+    uint64_t sampled_vertex_shader_only = 0;
+    uint64_t sampled_vertex_same = 0;
+    uint64_t sampled_vertex_registers = 0;
+    uint64_t sampled_vertex_registers_changed = 0;
+    uint64_t sampled_fetch = 0;
+    uint64_t sampled_fetch_changed = 0;
+    // Register blocks and single registers the guest's packets wrote, and all their registers.
+    uint64_t register_writes = 0;
+    uint64_t registers_written = 0;
+    // The copies among the draws. In their time: writing a resolve the guest reads into its memory.
+    uint64_t copies = 0;
+    uint64_t resolve_store_ticks = 0;
+    // The ones converted on the other thread.
+    uint64_t resolves_converted = 0;
+    // Setting write watches, which is a protection change each. For copies, textures and vertices.
+    uint64_t watch_arm_ticks = 0;
+    // Ending and submitting the command buffer.
+    uint64_t submit_ns = 0;
+    // Waiting for the guest.
+    GuestWaits guest_waits;
+    // Pipelines that were the same as the draw before's, and lookups the small tables in front of
+    // the maps missed.
+    uint64_t pipelines_repeated = 0;
+    uint64_t pipeline_map_lookups = 0;
+    uint64_t texture_set_map_lookups = 0;
     // GPU time of the submissions that were retired in this window.
     GpuPassTimes gpu;
 
@@ -597,6 +636,12 @@ class NativeCommandProcessor : public CommandProcessor {
   };
   static constexpr size_t kMaxResolveReadbackSlots = 4;
   std::unordered_map<uint32_t, ResolveReadbackEntry> resolve_readbacks_;
+  std::unique_ptr<ResolveConverter> resolve_converter_;
+  bool resolve_converter_failed_ = false;
+  // Hands the copies the GPU has finished since the last call to the converter.
+  void StartResolveConversions();
+  // Copies the slot's converted bytes to guest memory; false if there are none for its copy.
+  bool StoreConvertedResolve(uint32_t address, const ResolveReadbackSlot& slot);
   // Guest bytes whose newest memexport output is still only on the GPU.
   MemexportTracker memexport_gpu_newer_;
   // Guest ranges each texture fetch constant covers, for SyncMemexportForDraw. Keyed by the six
@@ -640,6 +685,9 @@ class NativeCommandProcessor : public CommandProcessor {
   SpirvShaderTranslator::SystemConstants last_system_constants_{};
   bool has_last_system_constants_ = false;
   bool has_last_float_bitmaps_ = false;
+  // The fetch constants that are in the buffer bound last. A write to any other changes nothing
+  // there, and a draw that reads another uploads them again.
+  FetchPairs uploaded_fetch_pairs_ = kAllFetchPairs;
   void InvalidateConstantState() {
     dirty_constants_ = kAllConstantBuffersMask;
     last_constant_buffer_ = VK_NULL_HANDLE;
@@ -653,6 +701,17 @@ class NativeCommandProcessor : public CommandProcessor {
   // Differences native_check_kept_state found, for the statistics; the first few are logged.
   uint64_t kept_state_checks_ = 0;
   uint64_t kept_state_errors_ = 0;
+  // The registers of the draw before a sampled one, for the statistics.
+  static constexpr uint32_t kConstantSampleDraws = 16;
+  struct ConstantSample {
+    bool valid = false;
+    std::array<uint64_t, 4> vertex_bitmap{};
+    std::array<uint32_t, 256 * 4> vertex{};
+    std::array<uint32_t, 192> fetch{};
+  };
+  ConstantSample constant_sample_;
+  uint32_t constant_sample_draw_ = 0;
+  void SampleConstants(const SpirvShader& vs, const SpirvShader* ps, uint32_t upload_mask);
   // Counts a comparison; logs `what` if it failed. Returns `same`.
   bool CheckKeptState(bool same, std::string_view what);
   bool PreparePreuploadedConstants(const DrawInput& input, const SpirvShader& vs,
@@ -735,6 +794,8 @@ class NativeCommandProcessor : public CommandProcessor {
 
   std::vector<FrameCommand> pending_;
   std::vector<DrawPass> pending_passes_;
+  // Any of them has to live until the GPU is done with it.
+  bool pending_passes_own_resources_ = false;
   // Records runs of pending_passes_ while the frame is still being issued. Made by the first draw
   // with native_threaded_recording; the attachments and the index in pending_ are those of the
   // last draw the chunker got.

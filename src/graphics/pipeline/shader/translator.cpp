@@ -456,6 +456,9 @@ void Shader::GatherTextureFetchInformation(const TextureFetchInstruction& op,
   }
   binding.binding_index = -1;
   binding.fetch_constant = binding.fetch_instr.operands[1].storage_index;
+  for (uint32_t pair = binding.fetch_constant * 3; pair < binding.fetch_constant * 3 + 3; ++pair) {
+    constant_register_map_.fetch_pair_bitmap[pair >> 5] |= uint32_t(1) << (pair & 31);
+  }
 
   // Check and see if this fetch constant was previously used...
   for (auto& tex_binding : texture_bindings_) {
@@ -537,6 +540,8 @@ void Shader::GatherOperandInformation(const InstructionOperand& operand) {
       break;
     case InstructionStorageSource::kVertexFetchConstant:
       constant_register_map_.vertex_fetch_bitmap[operand.storage_index >> 5] |=
+          uint32_t(1) << (operand.storage_index & 31);
+      constant_register_map_.fetch_pair_bitmap[operand.storage_index >> 5] |=
           uint32_t(1) << (operand.storage_index & 31);
       break;
     default:

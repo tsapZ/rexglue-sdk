@@ -191,6 +191,18 @@ class CommandProcessor {
   virtual void PrepareForWait();
   virtual void ReturnFromWait();
 
+  // How long the command processor thread waited for the guest: for new commands in the ring, and
+  // in WAIT_REG_MEM packets. For the statistics of the backends; measured only while
+  // measure_guest_waits_ is set, and used by this thread only.
+  struct GuestWaits {
+    uint64_t ring_ns = 0;
+    uint64_t ring_count = 0;
+    uint64_t packet_ns = 0;
+    uint64_t packet_count = 0;
+  };
+  bool measure_guest_waits_ = false;
+  GuestWaits guest_waits_;
+
   uint32_t ExecutePrimaryBuffer(uint32_t start_index, uint32_t end_index);
   virtual void OnPrimaryBufferEnd() {}
   // False only when a wait packet in the buffer was stopped because the worker is shutting down,

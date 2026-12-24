@@ -17,8 +17,11 @@
 #include <SPIRV/GLSL.std.450.h>
 
 #include <rex/assert.h>
+#include <rex/cvar.h>
 #include <rex/graphics/pipeline/shader/spirv_translator.h>
 #include <rex/math.h>
+
+REXCVAR_DECLARE(int32_t, spirv_zero_multiply);  // flags.cpp
 
 namespace rex::graphics {
 
@@ -28,6 +31,18 @@ spv::Id SpirvShaderTranslator::ZeroIfAnyOperandIsZero(spv::Id value, spv::Id ope
   int num_components = builder_->getNumComponents(value);
   assert_true(builder_->getNumComponents(operand_0_abs) == num_components);
   assert_true(builder_->getNumComponents(operand_1_abs) == num_components);
+  const int32_t zero_multiply = REXCVAR_GET(spirv_zero_multiply);
+  if (zero_multiply == 1) {
+    // Only 0 * infinity and a NaN factor give NaN, which is not equal to itself.
+    return builder_->createTriOp(
+        spv::OpSelect, type_float_vectors_[num_components - 1],
+        builder_->createBinOp(spv::OpFOrdEqual, type_bool_vectors_[num_components - 1], value,
+                              value),
+        value, const_float_vectors_0_[num_components - 1]);
+  }
+  if (zero_multiply == 2) {
+    return value;
+  }
   return builder_->createTriOp(
       spv::OpSelect, type_float_,
       builder_->createBinOp(spv::OpFOrdEqual, type_bool_vectors_[num_components - 1],
@@ -233,15 +248,20 @@ spv::Id SpirvShaderTranslator::ProcessVectorAluOperation(
           different_operands[i] =
               GetAbsoluteOperand(different_operands[i], instr.vector_operands[i]);
         }
-        spv::Id different_zero = builder_->createBinOp(
-            spv::OpFOrdEqual, type_bool_vectors_[different_count - 1],
-            builder_->createBinBuiltinCall(different_type, ext_inst_glsl_std_450_, GLSLstd450NMin,
-                                           different_operands[0], different_operands[1]),
-            const_float_vectors_0_[different_count - 1]);
-        // Replace with +0.
-        different_result =
-            builder_->createTriOp(spv::OpSelect, different_type, different_zero,
-                                  const_float_vectors_0_[different_count - 1], different_result);
+        if (REXCVAR_GET(spirv_zero_multiply)) {
+          different_result = ZeroIfAnyOperandIsZero(different_result, different_operands[0],
+                                                    different_operands[1]);
+        } else {
+          spv::Id different_zero = builder_->createBinOp(
+              spv::OpFOrdEqual, type_bool_vectors_[different_count - 1],
+              builder_->createBinBuiltinCall(different_type, ext_inst_glsl_std_450_, GLSLstd450NMin,
+                                             different_operands[0], different_operands[1]),
+              const_float_vectors_0_[different_count - 1]);
+          // Replace with +0.
+          different_result =
+              builder_->createTriOp(spv::OpSelect, different_type, different_zero,
+                                    const_float_vectors_0_[different_count - 1], different_result);
+        }
         // Insert the different components back to the result.
         if (multiplicands_different != used_result_components) {
           if (different_count > 1) {
