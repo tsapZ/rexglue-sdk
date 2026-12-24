@@ -61,6 +61,14 @@ REXCVAR_DEFINE_BOOL(native_threaded_recording, false, "GPU/Native",
 REXCVAR_DEFINE_BOOL(native_skip_unchanged_constants, false, "GPU/Native",
                     "Don't upload shader constants again when a write changed none of them")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+// The constants and the indices decoded for one draw are read by the card straight from the upload
+// pages. Those are in the first memory the processor can write, which on AMD's Windows driver is
+// system memory: every constant a shader wave loads comes over PCI Express. With resizable BAR the
+// processor can write them into video memory. Nothing reads them back on the processor.
+REXCVAR_DEFINE_BOOL(native_uploads_in_video_memory, false, "GPU/Native",
+                    "Write shader constants and indices straight into video memory where the "
+                    "processor can write all of it (resizable BAR)")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 // A frame draws the same materials over and over, and every draw looked up each of its textures,
 // samplers and descriptor sets again. The default backend only does that for a fetch constant that
 // was written.
@@ -396,7 +404,8 @@ bool NativeCommandProcessor::SetupContext() {
     }
   }
   draw_uploads_ = std::make_unique<ui::vulkan::VulkanUploadBufferPool>(
-      vulkan_device_, kDrawUploadUsage, kDrawUploadPageSize);
+      vulkan_device_, kDrawUploadUsage, kDrawUploadPageSize,
+      REXCVAR_GET(native_uploads_in_video_memory));
   output_gamma_ = std::make_unique<OutputGamma>(*vulkan_device_);
   depth_resolve_ = std::make_unique<DepthResolve>(*vulkan_device_);
   color_resolve_ = std::make_unique<ColorResolve>(*vulkan_device_);

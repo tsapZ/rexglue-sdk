@@ -27,11 +27,37 @@ namespace vulkan {
 // try not to waste that padding.
 VulkanUploadBufferPool::VulkanUploadBufferPool(const VulkanDevice* const vulkan_device,
                                                const VkBufferUsageFlags usage,
-                                               const size_t page_size)
+                                               const size_t page_size, const bool in_video_memory)
     : GraphicsUploadBufferPool(size_t(
           rex::round_up(VkDeviceSize(page_size), vulkan_device->properties().nonCoherentAtomSize))),
       vulkan_device_(vulkan_device),
-      usage_(usage) {}
+      usage_(usage),
+      in_video_memory_(in_video_memory) {}
+
+namespace {
+
+// The types of video memory the processor can write, if that is all of it: without resizable BAR
+// it is a window of 256 MB that the driver and other programs need too.
+uint32_t WritableVideoMemoryTypes(const VulkanDevice* const vulkan_device) {
+  VkPhysicalDeviceMemoryProperties properties;
+  vulkan_device->vulkan_instance()->functions().vkGetPhysicalDeviceMemoryProperties(
+      vulkan_device->physical_device(), &properties);
+  uint32_t types = 0;
+  constexpr VkMemoryPropertyFlags kWanted = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+                                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+  for (uint32_t i = 0; i < properties.memoryTypeCount; ++i) {
+    // Exactly these flags: AMD also lists uncached debugging types that have them.
+    if (properties.memoryTypes[i].propertyFlags == kWanted &&
+        properties.memoryHeaps[properties.memoryTypes[i].heapIndex].size >
+            VkDeviceSize(1) << 30) {
+      types |= UINT32_C(1) << i;
+    }
+  }
+  return types;
+}
+
+}  // namespace
 
 uint8_t* VulkanUploadBufferPool::Request(uint64_t submission_index, size_t size, size_t alignment,
                                          VkBuffer& buffer_out, VkDeviceSize& offset_out) {
@@ -88,8 +114,19 @@ GraphicsUploadBufferPool::Page* VulkanUploadBufferPool::CreatePageImplementation
   if (memory_type_ == kMemoryTypeUnknown) {
     VkMemoryRequirements memory_requirements;
     dfn.vkGetBufferMemoryRequirements(device, buffer, &memory_requirements);
-    memory_type_ = util::ChooseHostMemoryType(vulkan_device_->memory_types(),
-                                              memory_requirements.memoryTypeBits, false);
+    // Buffers that differ only in size have the same memory types.
+    const uint32_t video_memory_types =
+        in_video_memory_
+            ? memory_requirements.memoryTypeBits & WritableVideoMemoryTypes(vulkan_device_)
+            : 0;
+    const uint32_t allowed_types =
+        video_memory_types ? video_memory_types : memory_requirements.memoryTypeBits;
+    memory_type_ =
+        util::ChooseHostMemoryType(vulkan_device_->memory_types(), allowed_types, false);
+    REXLOG_INFO("Vulkan upload pages of {} bytes: memory type {} ({})", page_size_, memory_type_,
+                video_memory_types ? "video memory"
+                : in_video_memory_ ? "system memory, no writable video memory"
+                                   : "the first one the processor can write");
     if (memory_type_ == UINT32_MAX) {
       REXLOG_ERROR(
           "No host-visible memory types can store an Vulkan upload buffer with "
@@ -109,8 +146,8 @@ GraphicsUploadBufferPool::Page* VulkanUploadBufferPool::CreatePageImplementation
           VK_SUCCESS) {
         VkMemoryRequirements memory_requirements_expanded;
         dfn.vkGetBufferMemoryRequirements(device, buffer_expanded, &memory_requirements_expanded);
-        uint32_t memory_type_expanded = util::ChooseHostMemoryType(
-            vulkan_device_->memory_types(), memory_requirements.memoryTypeBits, false);
+        uint32_t memory_type_expanded =
+            util::ChooseHostMemoryType(vulkan_device_->memory_types(), allowed_types, false);
         if (memory_requirements_expanded.size <= allocation_size_ &&
             memory_type_expanded != UINT32_MAX) {
           page_size_ = size_t(allocation_size_);
