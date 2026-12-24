@@ -40,18 +40,23 @@ namespace rex::ppc {
 // General Purpose Register
 //=============================================================================
 
+// The whole register comes first: `Register r{}` and `PPCContext ctx{}` set a union's first member only
+// and leave the rest of it as the memory was. With a byte first, a new thread started with the host's
+// leftovers in 7 of the 8 bytes of every register and saved them on its guest stack.
 union Register {
+  uint64_t u64;
+  int64_t s64;
   int8_t s8;
   uint8_t u8;
   int16_t s16;
   uint16_t u16;
   int32_t s32;
   uint32_t u32;
-  int64_t s64;
-  uint64_t u64;
   float f32;
   double f64;
 };
+// Doesn't compile when another member is first: a constant expression can't read one that isn't set.
+static_assert(Register{}.u64 == 0 && sizeof(Register) == 8);
 
 //=============================================================================
 // Fixed-Point Exception Register (XER)

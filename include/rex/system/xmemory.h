@@ -331,6 +331,11 @@ class PhysicalHeap : public BaseHeap {
   // pages are large enough to skip reconciling but whose parent's are not.
   std::unique_lock<std::recursive_mutex> AcquireHostPageReconcileLock() const override;
 
+  // Tells the invalidation callbacks that what they know about the memory of a
+  // new allocation is out of date. Takes the global critical region, so
+  // heap_mutex_ must not be held.
+  void InvalidateNewAllocation(uint32_t address, uint32_t size);
+
   VirtualHeap* parent_heap_;
 
   uint32_t system_page_size_;

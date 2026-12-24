@@ -495,12 +495,16 @@ void SDLInputDriver::OnControllerDeviceAddedLocked(const SDL_Event& event) {
   state.id = AllocateDeviceId();
   state.state_changed = true;  // XInput starts with packet_number = 1
   UpdateXCapabilities(state);
+  // The lowest free number, not the list's length: a pad that comes back after a dropped connection gets the player it had
+  // (InputSystem::RefreshDevices does the same with the guest user).
+  while (std::any_of(controllers_.begin(), controllers_.end(),
+                     [&](const ControllerState& c) { return c.player_light == state.player_light; })) {
+    ++state.player_light;
+  }
   controllers_.push_back(state);
+  SDL_SetGamepadPlayerIndex(controller, state.player_light);
 
-  const int ordinal = static_cast<int>(controllers_.size()) - 1;
-  SDL_SetGamepadPlayerIndex(controller, ordinal);
-
-  REXLOG_INFO("SDL OnControllerDeviceAdded: connection order {}, device {}.", ordinal,
+  REXLOG_INFO("SDL OnControllerDeviceAdded: connection order {}, device {}.", state.player_light,
               static_cast<uint64_t>(state.id));
 }
 
@@ -514,11 +518,7 @@ void SDLInputDriver::OnControllerDeviceRemovedLocked(const SDL_Event& event) {
   SDL_CloseGamepad(controllers_.at(*idx).sdl);
   controllers_.erase(controllers_.begin() + static_cast<ptrdiff_t>(*idx));
 
-  // LEDs only. Guest user assignment does not shift, because InputSystem holds
-  // each device's ordinal.
-  for (size_t i = 0; i < controllers_.size(); i++) {
-    SDL_SetGamepadPlayerIndex(controllers_[i].sdl, static_cast<int>(i));
-  }
+  // The others keep their lights: InputSystem holds each device's ordinal, so no guest user shifts either.
   REXLOG_INFO("SDL OnControllerDeviceRemoved: {} device(s) remain.", controllers_.size());
 }
 

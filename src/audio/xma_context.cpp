@@ -10,6 +10,9 @@
 */
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
 #include <cstring>
 
 #include <rex/audio/xma/context.h>
@@ -39,6 +42,35 @@ extern "C" {
 namespace rex::audio {
 
 using stream::BitStream;
+
+namespace {
+
+// A frame that runs over the end of the input needs the title's next buffer. If that comes too late,
+// the frame is dropped and the sound may end there, which nothing in the log showed
+// (TrapTeamRecomp #15). One of these per place, shared by all contexts: at most one line in five
+// seconds, however often a decode call gets there.
+struct LateRefillLog {
+  std::atomic<int64_t> next_ms{0};
+  std::atomic<uint32_t> skipped{0};
+  // Whether to log now; skipped_out is how many times weren't logged since the last line.
+  bool Next(uint32_t& skipped_out) {
+    const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now().time_since_epoch())
+                               .count();
+    int64_t due_ms = next_ms.load(std::memory_order_relaxed);
+    if (now_ms < due_ms ||
+        !next_ms.compare_exchange_strong(due_ms, now_ms + 5000, std::memory_order_relaxed)) {
+      skipped.fetch_add(1, std::memory_order_relaxed);
+      return false;
+    }
+    skipped_out = skipped.exchange(0, std::memory_order_relaxed);
+    return true;
+  }
+};
+LateRefillLog split_header_log;
+LateRefillLog split_frame_log;
+
+}  // namespace
 
 const uint32_t XmaContext::kBitsPerPacketHeader;
 const uint32_t XmaContext::kOutputMaxSizeBytes;
@@ -699,6 +731,15 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
   if (packet_info.current_frame_size_ == 0) {
     const uint8_t* next_packet = GetNextPacket(data, next_packet_index, current_input_packet_count);
     if (!next_packet) {
+      // Only where the header really is cut by the packet's end: with room for a whole one, this is
+      // the padding or end marker after the stream's last frame.
+      uint32_t skipped;
+      if (kBitsPerPacket - relative_offset < kBitsPerFrameHeader && split_header_log.Next(skipped)) {
+        REXAPU_WARN(
+            "XmaContext {}: a frame header runs over the end of the input (packet {} of {}) and no "
+            "next buffer is queued; a late refill, unless the sound ends here ({} more not logged)",
+            id(), packet_index, current_input_packet_count, skipped);
+      }
       SwapInputBuffer(data);
       return;
     }
@@ -737,6 +778,13 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
       const uint8_t* next_packet =
           GetNextPacket(data, next_packet_index, current_input_packet_count);
       if (!next_packet) {
+        uint32_t skipped;
+        if (split_frame_log.Next(skipped)) {
+          REXAPU_WARN(
+              "XmaContext {}: a frame runs over the end of the input (packet {} of {}) and no next "
+              "buffer is queued; a late refill, the sound may end here ({} more not logged)",
+              id(), packet_index, current_input_packet_count, skipped);
+        }
         data->error_status = 4;
         return;
       }

@@ -6,14 +6,17 @@
  * clear this view's page table later, holding no lock that PhysicalHeap::Alloc
  * takes in between. An Alloc on another thread in that window got the freed
  * physical pages and pinned them in the view; the late view release then wiped
- * the new allocation's page entries. Both cases run that Alloc on a second
- * thread at a fixed point inside Release, so they are deterministic:
+ * the new allocation's page entries. Both cases run that Alloc at a fixed point
+ * inside Release, so they are deterministic:
  *
  *  1. Callback injection (no test seam): a physical-memory invalidation
  *     callback, which old code ran inside the window and fixed code runs before
  *     the parent release. Old code: b == a and b is not committed in the view.
- *  2. Release-window seam (heaprace::SetReleaseWindowHook): called after the
- *     parent release, before the view release, on both old and fixed code.
+ *     On the calling thread: callbacks hold the global critical region, which
+ *     Alloc takes too (InvalidateNewAllocation), so another thread would wait.
+ *  2. Release-window seam (heaprace::SetReleaseWindowHook), with the Alloc on a
+ *     second thread: called after the parent release, before the view release,
+ *     on both old and fixed code.
  *     Old code: the Alloc completes inside the window and b is wiped. Fixed
  *     code: the Alloc blocks on heap_mutex_ until Release returns, then gets a
  *     fully committed region. Case 1 alone would also pass a fix that only
@@ -47,26 +50,19 @@ rex::memory::PhysicalHeap* PhysicalHeapE0000000() {
   return static_cast<rex::memory::PhysicalHeap*>(GetTestMemory().LookupHeapByType(true, 4096));
 }
 
-// Case 1: allocate from inside the first invalidation callback and wait for it.
+// Case 1: allocate from inside the first invalidation callback.
 struct CallbackCtx {
   rex::memory::PhysicalHeap* heap;
   uint32_t b = 0;
   bool b_ok = false;
-  bool joined = false;
   int calls = 0;
-  // Kept here, not in the callback: a std::async future's destructor waits for its thread, so a
-  // deadlocked Alloc would hang the whole run there instead of failing `joined` (code review).
-  std::future<bool> alloc{};
 };
 
 std::pair<uint32_t, uint32_t> InjectAllocCallback(void* context, uint32_t physical_address_start,
                                                   uint32_t length, bool /*exact_range*/) {
   auto& c = *static_cast<CallbackCtx*>(context);
   if (c.calls++ == 0) {
-    c.alloc = std::async(std::launch::async,
-                         [&c] { return c.heap->Alloc(kSize, 4096, kAT, kRW, true, &c.b); });
-    c.joined = c.alloc.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
-    c.b_ok = c.joined && c.alloc.get();
+    c.b_ok = c.heap->Alloc(kSize, 4096, kAT, kRW, true, &c.b);
   }
   return {physical_address_start, length};
 }
@@ -97,12 +93,6 @@ void InjectAllocWindow(void* context) {
 
 TEST_CASE("PhysicalHeap::Release is atomic against an Alloc from an invalidation callback",
           "[memory][physical][heaprace]") {
-  if (rex::memory::page_size() > 4096) {
-    // The fixed Release holds the global lock while calling back; Alloc takes it too on
-    // large-page hosts (host page > 4 KB: AcquireHostPageReconcileLock), so the injected Alloc
-    // would only time out there. Case 2 covers them.
-    SKIP("host pages larger than 4 KB");
-  }
   auto& memory = GetTestMemory();
   auto* heap = PhysicalHeapE0000000();
   REQUIRE(heap != nullptr);
@@ -117,7 +107,6 @@ TEST_CASE("PhysicalHeap::Release is atomic against an Alloc from an invalidation
   memory.UnregisterPhysicalMemoryInvalidationCallback(handle);
   REQUIRE(released);
   REQUIRE(ctx.calls >= 1);
-  REQUIRE(ctx.joined);  // no deadlock
   REQUIRE(ctx.b_ok);
 
   rex::memory::HeapAllocationInfo ib{};

@@ -21,8 +21,9 @@ using TexturePatch = bool (*)(uint64_t hash, uint32_t width, uint32_t height, co
 
 // `width` x `height`: the texture's size; only textures of a registered size are untiled and hashed
 // when nothing else (a dump, replacement files) asks for it. A null `fn` takes the hash's patch away.
+// `refresh` false: the patch always gives the same, RefreshTexturePatches leaves its texture alone.
 void RegisterTexturePatch(uint64_t hash, uint32_t width, uint32_t height, TexturePatch fn,
-                          void* user);
+                          void* user, bool refresh = true);
 void ClearTexturePatches();
 // Every texture a patch was looked for loads again at the texture cache's next frame, so its patch
 // runs once more (button prompts that follow the controller used last draw another style then).
@@ -34,6 +35,8 @@ uint32_t TexturePatchGeneration();
 bool HasTexturePatches();
 bool HasTexturePatchSize(uint32_t width, uint32_t height);
 bool HasTexturePatch(uint64_t hash);
+// Whether RefreshTexturePatches concerns the patch registered for `hash`; false when there is none.
+bool RefreshesTexturePatch(uint64_t hash);
 // Runs the callback registered for `hash`; false when there is none or it gave nothing.
 bool ApplyTexturePatch(uint64_t hash, uint32_t width, uint32_t height, const uint8_t* data,
                        size_t size, std::vector<uint8_t>& dds);

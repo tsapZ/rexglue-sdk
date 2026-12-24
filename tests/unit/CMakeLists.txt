@@ -5,6 +5,7 @@ add_executable(unit_tests
     memory/heap_allocation_test.cpp
     memory/copy_and_swap_test.cpp
     memory/physical_release_race_test.cpp
+    memory/physical_alloc_invalidate_test.cpp
     kernel/object_table_test.cpp
     kernel/noncontroller_test.cpp
     core/cvar_test.cpp
@@ -17,6 +18,7 @@ add_executable(unit_tests
     core/stream_test.cpp
     core/chrono_test.cpp
     core/wait_multiple_test.cpp
+    ppc/context_test.cpp
     ppc/import_function_test.cpp
     ppc/stack_test.cpp
     system/guest_path_test.cpp

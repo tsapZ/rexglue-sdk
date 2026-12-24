@@ -1941,6 +1941,34 @@ void PhysicalHeap::Initialize(memory::Memory* memory, uint8_t* membase, HeapType
   system_page_flags_.resize((system_page_count_ + 63) / 64);
 }
 
+void PhysicalHeap::InvalidateNewAllocation(uint32_t address, uint32_t size) {
+  // Release invalidates the range too, but the GPU is often still behind: a draw
+  // queued before the free asks for the memory after it, and the GPU caches then
+  // hold the old contents as valid. EnableAccessCallbacks can't watch a page
+  // that isn't allocated, so without this the new owner's writes were never
+  // noticed and the GPU kept the old bytes.
+  //
+  // The range is exact: only the host pages of the allocation itself, no
+  // widening, so GPU-written data next to it stays (where host pages are larger
+  // than guest pages, a page shared with a neighbor counts in, as in Release).
+  //
+  // First the usual way, which also clears watch flags left from before the
+  // free: a request between Release's invalidation and its page table change
+  // sets one, and EnableAccessCallbacks skips pages that have it, although the
+  // new allocation has made them writable.
+  if (TriggerCallbacks(global_critical_region_.Acquire(), address, size, true, true)) {
+    return;
+  }
+  // No watch in this heap says nothing about what the caches hold, so they are
+  // told directly. A request that comes after the page table change sets a watch
+  // as usual, so every order of the two threads is covered.
+  auto global_lock = global_critical_region_.Acquire();
+  uint32_t physical_address = GetPhysicalAddress(address);
+  for (auto invalidation_callback : memory_->physical_memory_invalidation_callbacks_) {
+    invalidation_callback->first(invalidation_callback->second, physical_address, size, true);
+  }
+}
+
 bool PhysicalHeap::Alloc(uint32_t size, uint32_t alignment, uint32_t allocation_type,
                          uint32_t protect, bool top_down, uint32_t* out_address) {
   *out_address = 0;
@@ -1956,7 +1984,7 @@ bool PhysicalHeap::Alloc(uint32_t size, uint32_t alignment, uint32_t allocation_
   // Global critical region before heap_mutex_ - see
   // AcquireHostPageReconcileLock for why the order matters.
   auto global_lock = AcquireHostPageReconcileLock();
-  std::lock_guard<std::recursive_mutex> heap_lock(heap_mutex_);
+  std::unique_lock<std::recursive_mutex> heap_lock(heap_mutex_);
 
   // Allocate from parent heap (gets our physical address in 0-512mb).
   uint32_t parent_heap_start = GetPhysicalAddress(heap_base_);
@@ -1976,6 +2004,14 @@ bool PhysicalHeap::Alloc(uint32_t size, uint32_t alignment, uint32_t allocation_
     // TODO(benvanik): don't leak parent memory.
     return false;
   }
+
+  // The callbacks need the global lock, which goes before heap_mutex_.
+  heap_lock.unlock();
+  if (global_lock.owns_lock()) {
+    global_lock.unlock();
+  }
+  InvalidateNewAllocation(address, size);
+
   *out_address = address;
   return true;
 }
@@ -2025,7 +2061,7 @@ bool PhysicalHeap::AllocRange(uint32_t low_address, uint32_t high_address, uint3
   // Global critical region before heap_mutex_ - see
   // AcquireHostPageReconcileLock for why the order matters.
   auto global_lock = AcquireHostPageReconcileLock();
-  std::lock_guard<std::recursive_mutex> heap_lock(heap_mutex_);
+  std::unique_lock<std::recursive_mutex> heap_lock(heap_mutex_);
 
   // Allocate from parent heap (gets our physical address in 0-512mb).
   low_address = std::max(heap_base_, low_address);
@@ -2047,6 +2083,14 @@ bool PhysicalHeap::AllocRange(uint32_t low_address, uint32_t high_address, uint3
     // TODO(benvanik): don't leak parent memory.
     return false;
   }
+
+  // The callbacks need the global lock, which goes before heap_mutex_.
+  heap_lock.unlock();
+  if (global_lock.owns_lock()) {
+    global_lock.unlock();
+  }
+  InvalidateNewAllocation(address, size);
+
   *out_address = address;
   return true;
 }

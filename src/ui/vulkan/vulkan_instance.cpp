@@ -335,6 +335,26 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
         "isn't installed (the Vulkan SDK on Windows, a vulkan-validation-layers package on Linux)");
   }
 
+  // The layers on this PC, before the instance is made: an overlay or a frame generator among them runs inside
+  // vkCreateInstance and may end the whole program there without a word (LSFG-VK on a Steam Deck, SSARecomp #80).
+  // Then this is the last line of the log and names it. Listed isn't the same as switched on.
+  {
+    std::vector<VkLayerProperties> layers;
+    uint32_t layer_count = 0;
+    if (ifn.vkEnumerateInstanceLayerProperties(&layer_count, nullptr) == VK_SUCCESS && layer_count) {
+      layers.resize(layer_count);
+      const VkResult listed = ifn.vkEnumerateInstanceLayerProperties(&layer_count, layers.data());
+      layers.resize(listed == VK_SUCCESS || listed == VK_INCOMPLETE ? layer_count : 0);
+    }
+    std::string names;
+    for (const VkLayerProperties& layer : layers) {
+      names += names.empty() ? "" : ", ";
+      names += layer.layerName;
+    }
+    REXLOG_INFO("Creating the Vulkan instance; layers on this PC: {}", names.empty() ? "none" : names);
+    rex::FlushLogging();
+  }
+
   // Create the instance.
 
   VkApplicationInfo application_info;
