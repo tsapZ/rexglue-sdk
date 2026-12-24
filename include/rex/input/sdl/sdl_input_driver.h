@@ -83,10 +83,13 @@ class SDLInputDriver final : public InputDriver, public rex::ui::WindowListener 
     SteamPad steam;
     SteamCopyWatch watch;
     uint32_t fed_by = 0;
+    // The device it was before presses made it one half of a pair, 0 for none: it is that one again if they were wrong.
+    DeviceId own_id{};
   };
-  // Pairs the entries again after one came, went or got its data from Steam, or after presses that say the pairs are wrong
-  // (`pressed`). A device stays with the entry that feeds it, so nobody's player moves.
-  void PairSteamCopiesLocked(bool pressed = false);
+  // Sees to the pairs after an entry came or got its data from Steam, after one of the kind `gone` went, or after presses
+  // (SteamPresses). A device stays with the entry that feeds it, so nobody's player moves.
+  enum class SteamChange { kCame, kGone, kPressed };
+  void PairSteamCopiesLocked(SteamChange change, uint32_t gone = 0);
   // Any event of a controller, for SteamPresses.
   void NoteSteamTouchLocked(const SDL_Event& event);
   ControllerState* PartnerOf(const ControllerState& controller);

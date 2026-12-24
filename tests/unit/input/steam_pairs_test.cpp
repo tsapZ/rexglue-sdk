@@ -8,6 +8,7 @@
 using rex::input::sdl::PairSteamCopies;
 using rex::input::sdl::SteamCopyWatch;
 using rex::input::sdl::SteamPad;
+using rex::input::sdl::SteamPadGone;
 using rex::input::sdl::SteamPresses;
 
 namespace {
@@ -37,15 +38,47 @@ struct Room {
     pads.push_back(pad);
     Pair();
   }
+  void Go(uint32_t id) {
+    uint32_t kind = 0;
+    for (const SteamPad& pad : pads) {
+      if (pad.instance == id) kind = pad.kind;
+    }
+    std::erase_if(pads, [id](const SteamPad& pad) { return pad.instance == id; });
+    presses.Forget(id);
+    SteamPadGone(pads, kind);
+  }
   void Settle() {
-    if (presses.Settle(pads, now)) Pair();
+    const std::vector<SteamPad> before = pads;
+    if (!presses.Settle(pads, now)) return;
+    for (size_t i = 0; i < pads.size(); ++i) {
+      if (!pads[i].copy && pads[i].partner && pads[i].partner != before[i].partner) {
+        presses.Paired(pads[i].instance, pads[i].partner);
+      }
+    }
+  }
+  void Down(uint32_t id) { presses.Touch(id, true, true, now); }
+  void Up(uint32_t id) {
+    presses.Touch(id, false, false, now);
+    presses.Release(id, now);
+  }
+  void Wait(uint64_t ms) {
+    for (uint64_t i = 0; i < ms; i += 5) {
+      now += 5;
+      Settle();
+    }
   }
   // All of them pressed for 80 ms, one after the other 5 ms apart; then nothing for `rest`.
   void Press(const std::vector<uint32_t>& ids, uint64_t rest = 400) {
-    for (const uint32_t id : ids) presses.Touch(id, true, true, now += 5);
+    for (const uint32_t id : ids) {
+      now += 5;
+      Down(id);
+    }
     Settle();
     now += 80;
-    for (const uint32_t id : ids) presses.Touch(id, false, false, now += 5);
+    for (const uint32_t id : ids) {
+      now += 5;
+      Up(id);
+    }
     Settle();
     now += rest;
     Settle();
@@ -161,6 +194,8 @@ TEST_CASE("Two people's controllers that were paired come apart as soon as each 
     for (int i = 0; i < 20; ++i) room.Press({1, 2});  // and from now on for good, whatever they press together
     CHECK(Players(room.pads) == 2);
     room.Come(Copy(3));  // the second one's own copy, later
+    CHECK(room.PartnerOf(2) == 0);
+    for (int i = 0; i < 3; ++i) room.Press({2, 3});
     CHECK(room.PartnerOf(2) == 3);
     CHECK(room.PartnerOf(1) == 0);
   }
@@ -240,14 +275,163 @@ TEST_CASE("Losing one side of a pair leaves the other one playing", "[input]") {
   CHECK(Players(pads) == 1);
   CHECK(pads[0].partner == 0);
 
-  // A crossed pair of two people: the first one's real controller and copy go, the rest finds together.
-  pads = {Real(1), Real(2), Copy(4), Copy(3)};
-  PairSteamCopies(pads);
-  REQUIRE(pads[0].partner == 4);
-  pads = {pads[1], pads[2]};
-  PairSteamCopies(pads);
-  CHECK(Players(pads) == 1);
-  CHECK(pads[0].partner == 4);
+  // A crossed pair of two people: the first one's real controller and copy go, the rest finds together by the presses.
+  Room room;
+  for (const SteamPad& pad : {Real(1), Real(2), Copy(4), Copy(3)}) room.Come(pad);
+  REQUIRE(room.PartnerOf(1) == 4);
+  room.Go(1);
+  room.Go(3);
+  CHECK(room.PartnerOf(2) == 0);
+  for (int i = 0; i < 3; ++i) room.Press({2, 4});
+  CHECK(room.PartnerOf(2) == 4);
+}
+
+TEST_CASE("A copy that comes back is not paired with somebody else's controller", "[input]") {
+  // The first person's real controller is hidden by Steam, the second one's isn't.
+  Room room;
+  room.Come(Copy(1));
+  room.now += 60000;
+  room.Come(Real(2));
+  room.now += 60000;
+  for (uint32_t back = 3; back < 6; ++back) {
+    room.Go(back == 3 ? 1 : back - 1);  // the first one's drops out for ten seconds
+    room.now += 10000;
+    room.Come(Copy(back));
+    CHECK(room.PartnerOf(back) == 0);
+    CHECK(Players(room.pads) == 2);
+    for (int i = 0; i < 10; ++i) {
+      room.Press({back});
+      room.Press({2});
+    }
+    CHECK(Players(room.pads) == 2);
+  }
+  // The other way round: the second one's real controller drops out.
+  room.Go(2);
+  room.now += 10000;
+  room.Come(Real(9));
+  CHECK(room.PartnerOf(9) == 0);
+}
+
+TEST_CASE("Nothing is paired because a controller went", "[input]") {
+  // The first person's real controller goes a moment before its copy, the second one's has no copy.
+  Room room;
+  room.Come(Real(1));
+  room.Come(Copy(2));
+  room.Come(Real(3));
+  REQUIRE(room.PartnerOf(1) == 2);
+  room.Go(1);
+  CHECK(room.PartnerOf(2) == 0);
+  CHECK(room.PartnerOf(3) == 0);
+  // Nor when something else comes after that.
+  room.Come(Real(4, kXbox));
+  CHECK(room.PartnerOf(3) == 0);
+  room.Go(2);
+  room.now += 10000;
+  room.Come(Real(5));
+  room.Come(Copy(6));
+  CHECK(room.PartnerOf(3) == 0);
+  CHECK(Players(room.pads) == 4);  // the first one's two find each other by the presses
+  for (int i = 0; i < 3; ++i) room.Press({5, 6});
+  CHECK(room.PartnerOf(5) == 6);
+  CHECK(room.PartnerOf(3) == 0);
+  CHECK(Players(room.pads) == 3);
+
+  // Two real ones and a copy nobody can place: one real one goes, the other isn't given the copy.
+  Room other;
+  other.Come(Real(1));
+  other.Come(Real(2));
+  other.Come(Copy(3));
+  other.Go(1);
+  CHECK(other.PartnerOf(2) == 0);
+}
+
+TEST_CASE("Far apart in time, a controller and its copy are paired by three presses together", "[input]") {
+  for (const bool copy_first : {false, true}) {
+    Room room;
+    room.Come(copy_first ? Copy(1) : Real(1));
+    room.now += 60000;
+    room.Come(copy_first ? Real(2) : Copy(2));  // Steam started later, or the real one back while the copy stayed
+    CHECK(Players(room.pads) == 2);
+    const uint32_t real = copy_first ? 2 : 1, copy = copy_first ? 1 : 2;
+    room.Press({real, copy});
+    room.Press({real, copy});
+    CHECK(Players(room.pads) == 2);
+    room.Press({real, copy});
+    CHECK(room.PartnerOf(real) == copy);
+    for (int i = 0; i < 10; ++i) room.Press({real, copy});
+    CHECK(Players(room.pads) == 1);
+  }
+}
+
+TEST_CASE("Two people pressing at the same time are not paired", "[input]") {
+  // Only the first one's copy and the second one's real controller are there.
+  const auto start = [](Room& room) {
+    room.Come(Real(1));
+    room.now += 60000;
+    room.Come(Copy(2));
+  };
+  {
+    Room room;  // each has played alone before: never, whatever they press together from then on
+    start(room);
+    room.Press({2});
+    room.Press({2});
+    for (int i = 0; i < 100; ++i) room.Press({1, 2}, 60);
+    CHECK(Players(room.pads) == 2);
+  }
+  {
+    Room room;  // twice at the same moment by chance, then each for themselves, over and over
+    start(room);
+    for (int i = 0; i < 20; ++i) {
+      room.Press({1, 2});
+      room.Press({1, 2});
+      room.Press({1});
+    }
+    CHECK(Players(room.pads) == 2);
+  }
+  {
+    Room room;  // pressed at the same moment, but let go at different ones
+    start(room);
+    for (int i = 0; i < 20; ++i) {
+      room.Down(1);
+      room.Wait(10);
+      room.Down(2);
+      room.Wait(80);
+      room.Up(1);
+      room.Wait(100);
+      room.Up(2);
+      room.Wait(200);
+    }
+    CHECK(Players(room.pads) == 2);
+  }
+  {
+    Room room;  // both mash, 5 and 6 times a second
+    start(room);
+    for (uint64_t ms = 0; ms < 60000; ms += 5) {
+      if (ms % 200 == 0) room.Down(1);
+      if (ms % 200 == 80) room.Up(1);
+      if (ms % 165 == 0) room.Down(2);
+      if (ms % 165 == 70) room.Up(2);
+      room.Wait(5);
+    }
+    CHECK(Players(room.pads) == 2);
+  }
+}
+
+TEST_CASE("A copy that becomes another model leaves its pair", "[input]") {
+  Room room;
+  room.Come(Real(1));
+  room.Come(Copy(2));
+  REQUIRE(room.PartnerOf(1) == 2);
+  room.now += 60000;
+  room.pads[1].kind = kXbox;  // Steam gives the slot to another person's controller
+  room.pads[1].arrived_ms = room.now;
+  room.Pair();
+  CHECK(room.PartnerOf(1) == 0);
+  CHECK(room.PartnerOf(2) == 0);
+  room.now += 1000;
+  room.Come(Real(3, kXbox));  // and that one isn't hidden
+  CHECK(room.PartnerOf(3) == 2);
+  CHECK(Players(room.pads) == 2);
 }
 
 TEST_CASE("The real controller steps in only for a copy that is dead", "[input]") {

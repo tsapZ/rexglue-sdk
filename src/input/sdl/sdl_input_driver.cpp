@@ -68,7 +68,7 @@ void ReadSteamData(SDL_Gamepad* gamepad, SteamPad& steam) {
   steam.copy = steam.copy || SDL_GetGamepadSteamHandle(gamepad) != 0 || (vendor == kValve && product == kSteamVirtualGamepad);
   const uint32_t kind = uint32_t(SDL_GetGamepadVendor(gamepad)) << 16 | SDL_GetGamepadProduct(gamepad);
   // Steam's file can lose the entry while the copy is still there: what it was stays true.
-  if (kind != (uint32_t(kValve) << 16 | kSteamVirtualGamepad)) steam.kind = kind;
+  if (kind && kind != (uint32_t(kValve) << 16 | kSteamVirtualGamepad)) steam.kind = kind;
 }
 
 bool AnalogTouched(const X_INPUT_GAMEPAD& pad, int32_t stick) {
@@ -479,7 +479,7 @@ std::unique_lock<std::mutex> SDLInputDriver::DrainAndLock() {
     ProcessEventLocked(event);
     NoteSteamTouchLocked(event);
   }
-  PairSteamCopiesLocked(true);
+  PairSteamCopiesLocked(SteamChange::kPressed);
   return guard;
 }
 
@@ -546,7 +546,7 @@ void SDLInputDriver::OnControllerDeviceAddedLocked(const SDL_Event& event) {
 
   REXLOG_INFO("SDL OnControllerDeviceAdded: connection order {}, device {}{}.", state.player_light,
               static_cast<uint64_t>(state.id), state.steam.copy ? ", Steam Input's" : "");
-  PairSteamCopiesLocked();
+  PairSteamCopiesLocked(SteamChange::kCame);
 }
 
 void SDLInputDriver::OnSteamDataLocked(const SDL_Event& event) {
@@ -554,8 +554,17 @@ void SDLInputDriver::OnSteamDataLocked(const SDL_Event& event) {
   if (!idx) {
     return;
   }
-  ReadSteamData(controllers_.at(*idx).sdl, controllers_.at(*idx).steam);
-  PairSteamCopiesLocked();
+  SteamPad& steam = controllers_.at(*idx).steam;
+  const uint32_t kind = steam.kind;
+  ReadSteamData(controllers_.at(*idx).sdl, steam);
+  if (kind && kind != steam.kind) {
+    // Steam has put another controller behind this copy: as if it had just come.
+    steam.arrived_ms = SDL_NS_TO_MS(event.common.timestamp);
+    steam.settled = false;
+    steam_presses_.Forget(steam.instance);
+    REXLOG_INFO("SDL: controller {} is a copy of another model now", steam.instance);
+  }
+  PairSteamCopiesLocked(SteamChange::kCame);
 }
 
 void SDLInputDriver::NoteSteamTouchLocked(const SDL_Event& event) {
@@ -601,10 +610,15 @@ void SDLInputDriver::NoteSteamTouchLocked(const SDL_Event& event) {
     steam_presses_.Rest(instance, now);
   } else {
     steam_presses_.Touch(instance, held, pressed && PlayButtons(pad), now);
+    if (event.type == SDL_EVENT_GAMEPAD_BUTTON_UP && event.gbutton.button <= SDL_GAMEPAD_BUTTON_DPAD_RIGHT &&
+        event.gbutton.button != SDL_GAMEPAD_BUTTON_GUIDE) {
+      steam_presses_.Release(instance, now);
+    }
   }
 }
 
-void SDLInputDriver::PairSteamCopiesLocked(bool pressed) {
+void SDLInputDriver::PairSteamCopiesLocked(SteamChange change, uint32_t gone) {
+  const bool pressed = change == SteamChange::kPressed;
   if (pressed && !steam_presses_.Waiting()) {
     return;
   }
@@ -615,10 +629,16 @@ void SDLInputDriver::PairSteamCopiesLocked(bool pressed) {
       pads.back().copy = false;
     }
   }
-  if (pressed && !steam_presses_.Settle(pads, SDL_GetTicks())) {
+  if (change == SteamChange::kCame) {
+    PairSteamCopies(pads, steam_presses_.apart());
+  } else if (change == SteamChange::kGone) {
+    SteamPadGone(pads, gone);
+  } else if (!steam_presses_.Settle(pads, SDL_GetTicks())) {
     return;
   }
-  PairSteamCopies(pads, steam_presses_.apart());
+  for (size_t i = 0; i < pads.size(); ++i) {
+    controllers_[i].steam.settled = pads[i].settled;
+  }
   if (std::equal(pads.begin(), pads.end(), controllers_.begin(),
                  [](const SteamPad& pad, const ControllerState& c) { return pad.partner == c.steam.partner; })) {
     return;
@@ -636,15 +656,35 @@ void SDLInputDriver::PairSteamCopiesLocked(bool pressed) {
   };
   std::vector<Device> devices;  // the first connected first
   for (auto& controller : controllers_) {
-    if (!IsBehindPartner(controller)) {
-      devices.push_back({SourceOf(controller, false).steam.instance, controller.id, controller.keystroke, controller.state,
-                         controller.is_active, controller.player_light});
+    if (IsBehindPartner(controller)) {
+      continue;
     }
+    const ControllerState* const other = PartnerOf(controller);
+    const ControllerState* feeder = &SourceOf(controller, false);
+    if (other && other->steam.kind != controller.steam.kind) {
+      feeder = controller.steam.copy ? other : &controller;  // the copy is another person's now
+    }
+    devices.push_back({feeder->steam.instance, controller.id, controller.keystroke, controller.state, controller.is_active,
+                       controller.player_light});
   }
   std::vector<uint32_t> before;
   for (size_t i = 0; i < pads.size(); ++i) {
     before.push_back(controllers_[i].steam.partner);
     controllers_[i].steam.partner = pads[i].partner;
+    if (pads[i].partner && !before[i]) {
+      controllers_[i].own_id = pressed ? controllers_[i].id : DeviceId{};
+    }
+  }
+  // A pair the presses made and now end: the device is again the one's who had it before.
+  for (Device& device : devices) {
+    for (const auto& controller : controllers_) {
+      if (!controller.steam.partner && controller.own_id == device.id) {
+        device.feeder = controller.steam.instance;
+      }
+    }
+  }
+  for (auto& controller : controllers_) {
+    if (!controller.steam.partner) controller.own_id = {};
   }
   // Each changed one's own device first, then what is left for the rest: nobody gets a new device while an old one is free.
   std::vector<Device*> goes_to(controllers_.size(), nullptr);
@@ -794,8 +834,9 @@ void SDLInputDriver::OnControllerDeviceRemovedLocked(const SDL_Event& event) {
   }
   SDL_CloseGamepad(gone.sdl);
   steam_presses_.Forget(gone.steam.instance);
+  const uint32_t kind = gone.steam.kind;
   controllers_.erase(controllers_.begin() + static_cast<ptrdiff_t>(*idx));
-  PairSteamCopiesLocked();
+  PairSteamCopiesLocked(SteamChange::kGone, kind);
 
   // The others keep their lights: InputSystem holds each device's ordinal, so no guest user shifts either.
   REXLOG_INFO("SDL OnControllerDeviceRemoved: {} device(s) remain.", controllers_.size());
