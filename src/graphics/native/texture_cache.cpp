@@ -1809,6 +1809,17 @@ bool NativeTextureCache::DecodeTextureLevels(const xenos::xe_gpu_texture_fetch_t
                                              bool signed_variant, DrawTexture& texture,
                                              ui::vulkan::VulkanUploadBufferPool* uploads,
                                              uint64_t submission) {
+  // Two clock reads are nothing next to untiling a texture, so this is always counted.
+  struct DecodeTimer {
+    DecodeStats& stats;
+    std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+    ~DecodeTimer() {
+      ++stats.count;
+      stats.ns += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                               std::chrono::steady_clock::now() - start)
+                               .count());
+    }
+  } decode_timer{decode_stats_};
   constexpr std::array<size_t, 4> byte_xor{0, 1, 3, 2};
   const size_t swap = byte_xor[uint32_t(fetch.endianness)];
   const bool is_3d = fetch.dimension == xenos::DataDimension::k3D;

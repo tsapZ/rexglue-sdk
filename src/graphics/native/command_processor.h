@@ -27,6 +27,7 @@
 #include "depth_resolve.h"
 #include "draw_input.h"
 #include "draw_pass.h"
+#include "draw_profile.h"
 #include "gpu_pass_timer.h"
 #include "image_readback.h"
 #include "index_cache.h"
@@ -335,8 +336,11 @@ class NativeCommandProcessor : public CommandProcessor {
   void TakePipelineStats();
   // Folds the current window counters into total_stats_; called before each statistics report.
   void AddWindowStatsToTotal();
-  // Writes one REXGPU_DEBUG statistics line for a window or for the lifetime totals.
+  // Writes the statistics lines for a window or for the lifetime totals, at the info level with
+  // native_frame_stats and at the debug level otherwise.
   void LogFrameStats(const FrameStats& stats, uint64_t frame) const;
+  // The second of those lines: where the command processor thread's time went, per frame and draw.
+  void LogDrawCost(const FrameStats& stats, uint64_t frame) const;
 
   ui::vulkan::VulkanDevice* vulkan_device_ = nullptr;
   VmaAllocator vma_allocator_ = VK_NULL_HANDLE;
@@ -466,6 +470,25 @@ class NativeCommandProcessor : public CommandProcessor {
     // was still being created at the wait deadline.
     uint64_t draws_dropped = 0;
     uint64_t draws_deferred = 0;
+    // Guest swaps and their wall time, the draws issued (not copies) with the split of their time,
+    // and the time of the copies, which draw_ns includes.
+    uint64_t frames = 0;
+    uint64_t frame_ns = 0;
+    uint64_t issued_draws = 0;
+    DrawSectionTicks section_ticks{};
+    uint64_t copy_ticks = 0;
+    // Work a draw does only when something it uses is not in a cache: textures decoded, index
+    // buffers decoded for the index cache and for one draw only, vertex data copied. Every one of
+    // them runs on this thread.
+    uint64_t texture_decodes = 0;
+    uint64_t texture_decode_ns = 0;
+    uint64_t index_cached = 0;
+    uint64_t index_streamed = 0;
+    uint64_t index_streamed_count = 0;
+    uint64_t vertex_uploads = 0;
+    uint64_t vertex_upload_bytes = 0;
+    // Draws that uploaded each constant buffer.
+    std::array<uint64_t, SpirvShaderTranslator::kConstantBufferCount> constant_uploads{};
     // GPU time of the submissions that were retired in this window.
     GpuPassTimes gpu;
 
@@ -476,6 +499,10 @@ class NativeCommandProcessor : public CommandProcessor {
   FrameStats total_stats_;
   bool debug_stats_enabled_ = false;
   void RefreshDebugStatsEnabled();
+  // Start of the statistics on both clocks, to turn profile ticks into time; and the last swap.
+  uint64_t profile_start_ticks_ = 0;
+  std::chrono::steady_clock::time_point profile_start_{};
+  std::optional<std::chrono::steady_clock::time_point> last_swap_time_;
   // Records nothing while debug_stats_enabled_ is false.
   GpuPassTimer gpu_pass_timer_;
   static_assert(GpuPassTimer::kSlotCount == kMaxFramesInFlight);

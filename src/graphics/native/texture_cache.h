@@ -132,6 +132,12 @@ class NativeTextureCache {
   }
 
   std::unordered_map<uint32_t, CachedResolve>& resolved_images() { return resolved_images_; }
+  // Guest textures decoded since the previous call, for the statistics.
+  struct DecodeStats {
+    uint64_t count = 0;
+    uint64_t ns = 0;
+  };
+  DecodeStats TakeDecodeStats() { return std::exchange(decode_stats_, {}); }
   // Physical front buffer address of the last presented resolve. Kept across
   // submissions so eviction cannot drop the image the presenter is showing.
   std::optional<uint32_t>& presented_resolve_address() { return presented_resolve_address_; }
@@ -297,6 +303,7 @@ class NativeTextureCache {
   std::vector<uint64_t> resolved_pages_;
   std::vector<uint64_t> scratch_resolved_pages_;
   std::vector<uint8_t> decode_row_scratch_;
+  DecodeStats decode_stats_;
   static constexpr size_t kSamplerFastCacheSize = 32;
   struct SamplerFastSlot {
     uint64_t epoch = 0;
