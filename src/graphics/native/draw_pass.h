@@ -520,6 +520,40 @@ struct DrawTextureOp {
   std::vector<VkBufferImageCopy> uploads;
 };
 
+// Everything a draw takes from its texture and sampler fetch constants, kept for the other draws of
+// the submission with the same shaders and the same constants (native_keep_draw_textures): most
+// draws of a frame repeat a material another one had.
+struct KeptDrawTextures {
+  static constexpr uint32_t kMaxFetchConstants = 16;
+
+  // What it was made from. A zero version is an empty entry.
+  uint64_t binding_version = 0;
+  uint64_t submission = 0;
+  const Shader* vertex = nullptr;
+  const Shader* pixel = nullptr;
+  uint32_t sampler_settings = 0;
+  // The fetch constants the shaders use, one bit each, and their contents in that order.
+  uint32_t fetch_mask = 0;
+  std::array<uint32_t, kMaxFetchConstants * 6> fetch{};
+
+  // What it gives: the counts of the vertex and pixel shader's textures and samplers, the texture
+  // fields of the system constants, descriptor sets 2 and 3...
+  std::array<uint32_t, 4> binding_counts{};
+  uint32_t textures_resolution_scaled = 0;
+  std::array<uint32_t, 8> texture_swizzled_signs{};
+  std::array<uint32_t, 16> texture_swizzles{};
+  std::array<VkDescriptorSet, 2> sets{};
+  // ...and the images of resolves it samples, which each render pass moves to the layout for that.
+  std::vector<DrawTextureOp> ops;
+};
+
+// Whether an operation only names an image to sample: nothing to upload, and nothing it owns.
+inline bool IsSampledResolveOp(const DrawTextureOp& op) {
+  return op.resolved && !op.crop_source && !op.depth_pack_source && !op.has_resolved_faces &&
+         !op.cached && op.image == VK_NULL_HANDLE && op.view == VK_NULL_HANDLE &&
+         op.depth_pack_descriptor == SIZE_MAX && op.uploads.empty();
+}
+
 // The bindings with the key's counts, made if there are none yet; null if that fails.
 DrawBindings* GetOrCreateDrawBindings(const ui::vulkan::VulkanDevice& device,
                                       DrawBindingCache& cache,
@@ -553,7 +587,10 @@ class DrawPass {
                   std::shared_timed_mutex* pipeline_cache_mutex = nullptr,
                   const PreuploadedConstants* preuploaded_constants = nullptr,
                   DepthResolve* depth_resolve = nullptr,
-                  std::vector<DrawTextureOp>* texture_ops = nullptr);
+                  std::vector<DrawTextureOp>* texture_ops = nullptr,
+                  // Instead of input.textures. input's binding lists only need their sizes then.
+                  const KeptDrawTextures* kept_textures = nullptr);
+  VkDescriptorSet descriptor_set(size_t index) const { return sets_[index]; }
   // Records only the binds and dynamic state that differ from `state`. Waits for the pipeline if
   // a creation thread is still making it. kDropped if it could not be created, kDeferred if it is
   // still being created at the `max_wait_us` deadline; no command is added for either.

@@ -309,7 +309,16 @@ class NativeCommandProcessor : public CommandProcessor {
                         std::span<const uint32_t> inline_indices,
                         const Shader::Translation& vertex, const Shader::Translation* pixel,
                         VkBuffer shared_vertex_buffer = VK_NULL_HANDLE,
-                        const PreuploadedConstants* preuploaded_constants = nullptr);
+                        const PreuploadedConstants* preuploaded_constants = nullptr,
+                        const KeptDrawTextures* kept_textures = nullptr);
+  // The entry for a draw's shaders and fetch constants, or null if they use too many. `hit` tells
+  // whether it can be used; otherwise its key is filled in and the results are to be stored.
+  KeptDrawTextures* FindKeptTextures(const SpirvShader& vs, const SpirvShader* ps, bool& hit);
+  // Takes over the results of a draw that went the long way, unless it had something to upload.
+  void KeepDrawTextures(KeptDrawTextures& kept, const DrawInput& input, const DrawPass& pass);
+  // With native_check_kept_state: compares an entry with a draw that did not use it.
+  void CheckKeptTextures(const KeptDrawTextures& kept, const DrawInput& input,
+                         const DrawPass& pass);
   // Hands the draws queued so far to the recording thread in chunks; called after each draw is
   // added to pending_. Does nothing without native_threaded_recording.
   void ChunkQueuedDraw();
@@ -506,6 +515,8 @@ class NativeCommandProcessor : public CommandProcessor {
     // them runs on this thread.
     uint64_t texture_decodes = 0;
     uint64_t texture_decode_ns = 0;
+    // Draws that took their textures and descriptor sets from an earlier one.
+    uint64_t kept_textures = 0;
     uint64_t index_cached = 0;
     uint64_t index_streamed = 0;
     uint64_t index_streamed_count = 0;
@@ -735,6 +746,9 @@ class NativeCommandProcessor : public CommandProcessor {
   size_t recorded_chunk_cursor_ = 0;
   std::vector<VkCommandBuffer> execute_commands_scratch_;
   std::vector<DrawTextureOp> pending_texture_ops_;
+  // Direct-mapped by the hash of what an entry was made from.
+  static constexpr size_t kKeptTextureEntries = 512;
+  std::vector<KeptDrawTextures> kept_textures_;
   std::vector<std::shared_ptr<CachedTexture>> pending_kept_textures_;
   std::vector<std::shared_ptr<ColorImage>> pending_kept_images_;
   // Reused by RecordDraws (called sequentially from RecordPending) so each run keeps their

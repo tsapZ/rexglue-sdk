@@ -97,11 +97,13 @@ void NativeTextureCache::InvalidateAll() {
   for (auto& w : resolved_pages_) {
     std::atomic_ref<uint64_t>(w).store(0, std::memory_order_relaxed);
   }
+  ++binding_version_;
   ++cache_epoch_;
   ClearDependentFastSlots(dependent_fast_slots_, raw_fetch_cache_);
 }
 
 void NativeTextureCache::ClearSamplers() {
+  ++binding_version_;
   ++sampler_epoch_;
   for (const auto& entry : samplers_) {
     if (view_purger_) {
@@ -229,6 +231,7 @@ void NativeTextureCache::InvalidateRawFetchEntries(
   if (erased.empty()) {
     return;
   }
+  ++binding_version_;
   InvalidateRawFetchSlotsForEntries(raw_fetch_cache_, cache_epoch_, erased);
 }
 
@@ -688,6 +691,7 @@ VkSampler NativeTextureCache::GetSampler(const DrawSampler& guest_key, uint64_t*
   }
   if (victim) {
     auto victim_it = samplers_.find(*victim);
+    ++binding_version_;
     ++sampler_epoch_;
     custom_border_color_samplers_ -= victim_it->second.custom_border_color ? 1 : 0;
     if (view_purger_) {
@@ -769,6 +773,7 @@ void NativeTextureCache::InvalidateResolvedTextures(uint32_t start, uint32_t len
 }
 
 void NativeTextureCache::InvalidateResolvedFetchEntries(uint32_t start, uint32_t length) {
+  ++binding_version_;
   InvalidateDependentFastSlotsForRange(dependent_fast_slots_, raw_fetch_cache_, start, length);
   InvalidateRawFetchSlots(std::span(raw_fetch_cache_), start, length);
 }
@@ -777,6 +782,7 @@ void NativeTextureCache::InvalidateResolvedFetchEntry(const CachedResolve* entry
   if (!entry) {
     return;
   }
+  ++binding_version_;
   // Dependents live in the side table, so only they are walked for the resolve
   // list; the raw cache is then scanned once for the direct kResolved slot.
   InvalidateDependentFastSlotsForResolve(dependent_fast_slots_, raw_fetch_cache_, entry);
@@ -784,6 +790,7 @@ void NativeTextureCache::InvalidateResolvedFetchEntry(const CachedResolve* entry
 }
 
 void NativeTextureCache::InvalidateDependentFastSlotsForEntry(const CachedTextureEntry* entry) {
+  ++binding_version_;
   if (dependent_fast_slots_.empty()) {
     return;
   }
@@ -792,6 +799,7 @@ void NativeTextureCache::InvalidateDependentFastSlotsForEntry(const CachedTextur
 
 void NativeTextureCache::NotifyResolveUpdated(const CachedResolve* entry, uint32_t guest_start,
                                               uint32_t guest_length) {
+  ++binding_version_;
   if (dependent_fast_slots_.empty()) {
     return;
   }
@@ -1051,6 +1059,7 @@ void NativeTextureCache::InvalidateRanges(std::span<const PhysicalRange> ranges,
             RemoveTextureFromBuckets(*key, *it->second.texture, &dirty_buckets);
             cached_textures_.erase(it);
           }
+          ++binding_version_;
           ++cache_epoch_;
           ClearDependentFastSlots(dependent_fast_slots_, raw_fetch_cache_);
         }

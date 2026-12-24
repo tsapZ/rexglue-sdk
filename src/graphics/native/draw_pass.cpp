@@ -783,7 +783,8 @@ bool DrawPass::Initialize(const DrawInput& input, const IndexBinding& index_bind
                           VkBuffer shared_vertex_buffer, PipelineCreationQueue* pipeline_creation,
                           std::shared_timed_mutex* pipeline_cache_mutex,
                           const PreuploadedConstants* preuploaded_constants,
-                          DepthResolve* depth_resolve, std::vector<DrawTextureOp>* texture_ops) {
+                          DepthResolve* depth_resolve, std::vector<DrawTextureOp>* texture_ops,
+                          const KeptDrawTextures* kept_textures) {
   const auto& vk = device_->functions();
   const VkDevice device = device_->device();
 
@@ -977,6 +978,10 @@ bool DrawPass::Initialize(const DrawInput& input, const IndexBinding& index_bind
                           is_3d ? std::max(1u, input_texture.depth >> level) : 1};
       size = copy.bufferOffset + input_texture.levels[index].size();
     }
+  }
+  if (kept_textures && !kept_textures->ops.empty()) {
+    ops.insert(ops.end(), kept_textures->ops.begin(), kept_textures->ops.end());
+    has_texture_image_ops_ = has_texture_upload_ops_ = true;
   }
   texture_op_count_ = uint32_t(ops.size() - ops_start);
   if (!use_preuploaded_constants) {
@@ -1204,7 +1209,10 @@ bool DrawPass::Initialize(const DrawInput& input, const IndexBinding& index_bind
         std::span<const VkImageView>(view_ptr, bindings.size()), samplers, stage_cacheable);
     return sets_[set_slot] != VK_NULL_HANDLE;
   };
-  if (!resolve_texture_set(2, input.vertex_texture_bindings, input.vertex_samplers) ||
+  if (kept_textures) {
+    sets_[2] = kept_textures->sets[0];
+    sets_[3] = kept_textures->sets[1];
+  } else if (!resolve_texture_set(2, input.vertex_texture_bindings, input.vertex_samplers) ||
       !resolve_texture_set(3, input.texture_bindings, input.samplers)) {
     return false;
   }

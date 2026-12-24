@@ -61,6 +61,13 @@ REXCVAR_DEFINE_BOOL(native_threaded_recording, false, "GPU/Native",
 REXCVAR_DEFINE_BOOL(native_skip_unchanged_constants, false, "GPU/Native",
                     "Don't upload shader constants again when a write changed none of them")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+// A frame draws the same materials over and over, and every draw looked up each of its textures,
+// samplers and descriptor sets again. The default backend only does that for a fetch constant that
+// was written.
+REXCVAR_DEFINE_BOOL(native_keep_draw_textures, false, "GPU/Native",
+                    "Give a draw the textures of an earlier one in the frame that had the same "
+                    "shaders and texture constants")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 // For testing the options that keep state from one draw to the next. Slow.
 REXCVAR_DEFINE_BOOL(native_check_kept_state, false, "GPU/Native",
                     "Debugging: build the state a draw keeps from the one before it anyway, and "
@@ -535,6 +542,7 @@ void NativeCommandProcessor::FrameStats::Add(const FrameStats& other) {
   threaded_fallbacks += other.threaded_fallbacks;
   texture_decodes += other.texture_decodes;
   texture_decode_ns += other.texture_decode_ns;
+  kept_textures += other.kept_textures;
   index_cached += other.index_cached;
   index_streamed += other.index_streamed;
   index_streamed_count += other.index_streamed_count;
@@ -655,13 +663,14 @@ void NativeCommandProcessor::LogDrawCost(const FrameStats& stats, uint64_t frame
   REXGPU_INFO(
       "Native Vulkan misses (frame {}), per frame: {:.1f} textures decoded ({:.3f} ms), {:.1f} "
       "index buffers cached, {:.1f} decoded for one draw ({:.0f} indices), {:.1f} vertex copies "
-      "({:.0f} KiB), {:.1f} write faults; constant uploads per 100 draws: system {:.0f}, vertex "
+      "({:.0f} KiB), {:.1f} write faults; per 100 draws: {:.0f} with kept textures, uploads of "
+      "system constants {:.0f}, vertex "
       "{:.0f}, pixel {:.0f}, bool/loop {:.0f}, fetch {:.0f}",
       frame, double(stats.texture_decodes) / frames,
       double(stats.texture_decode_ns) / 1e6 / frames, double(stats.index_cached) / frames,
       double(stats.index_streamed) / frames, double(stats.index_streamed_count) / frames,
       double(stats.vertex_uploads) / frames, double(stats.vertex_upload_bytes) / 1024.0 / frames,
-      double(stats.watch_faults) / frames,
+      double(stats.watch_faults) / frames, double(stats.kept_textures) * 100.0 / draws,
       double(stats.constant_uploads[Translator::kConstantBufferSystem]) * 100.0 / draws,
       double(stats.constant_uploads[Translator::kConstantBufferFloatVertex]) * 100.0 / draws,
       double(stats.constant_uploads[Translator::kConstantBufferFloatPixel]) * 100.0 / draws,
@@ -755,6 +764,7 @@ void NativeCommandProcessor::ShutdownContext() {
   DestroyCachedPipelines();
   pipeline_creation_.reset();
   draw_bindings_.clear();
+  kept_textures_.clear();
   presented_.reset();
   target_cache_.reset();
   texture_cache_.reset();
@@ -1623,6 +1633,8 @@ void NativeCommandProcessor::ClearCachesKeepingPipelines(bool keep_pipelines) {
     DestroyCachedPipelines();
   }
   draw_bindings_.clear();
+  // Their descriptor sets are gone.
+  kept_textures_.clear();
   texture_cache_->ClearSamplers();
   target_cache_->Clear();
   view_purger_.context = &draw_bindings_;
@@ -2222,8 +2234,30 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   }
   section.Next(DrawSection::kTextures);
   DrainMemoryInvalidations();
-  if (!texture_cache_->ReadTextures(vs, true, input, draw_uploads_.get(), clock_.next) ||
-      (ps && !texture_cache_->ReadTextures(*ps, false, input, draw_uploads_.get(), clock_.next))) {
+  KeptDrawTextures* kept_textures = nullptr;
+  bool use_kept_textures = false;
+  bool check_kept_textures = false;
+  // The draws that may be clears look at the textures themselves below.
+  if (REXCVAR_GET(native_keep_draw_textures) && use_shared_vertices && !may_memexport) {
+    kept_textures = FindKeptTextures(vs, ps, use_kept_textures);
+    if (use_kept_textures && REXCVAR_GET(native_check_kept_state)) {
+      check_kept_textures = true;
+      use_kept_textures = false;
+    }
+  }
+  if (use_kept_textures) {
+    ++stats_.kept_textures;
+    // DrawPass and the pipeline storage only ask for the sizes.
+    input.vertex_texture_bindings.resize(kept_textures->binding_counts[0]);
+    input.vertex_samplers.resize(kept_textures->binding_counts[1]);
+    input.texture_bindings.resize(kept_textures->binding_counts[2]);
+    input.samplers.resize(kept_textures->binding_counts[3]);
+    input.system.textures_resolution_scaled = kept_textures->textures_resolution_scaled;
+    std::ranges::copy(kept_textures->texture_swizzled_signs, input.system.texture_swizzled_signs);
+    std::ranges::copy(kept_textures->texture_swizzles, input.system.texture_swizzles);
+  } else if (!texture_cache_->ReadTextures(vs, true, input, draw_uploads_.get(), clock_.next) ||
+             (ps && !texture_cache_->ReadTextures(*ps, false, input, draw_uploads_.get(),
+                                                  clock_.next))) {
     return false;
   }
   input.memexport = memexport;
@@ -2697,9 +2731,14 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
     draw.pass_index =
         AddPendingPass(input, index_binding, inline_indices, vertex, pixel,
                        use_shared_vertices ? shared_vertex_->buffer() : VK_NULL_HANDLE,
-                       &preuploaded_constants);
+                       &preuploaded_constants, use_kept_textures ? kept_textures : nullptr);
     if (draw.pass_index == SIZE_MAX) {
       return false;
+    }
+    if (check_kept_textures) {
+      CheckKeptTextures(*kept_textures, input, pending_passes_[draw.pass_index]);
+    } else if (kept_textures && !use_kept_textures) {
+      KeepDrawTextures(*kept_textures, input, pending_passes_[draw.pass_index]);
     }
     section.Next(DrawSection::kQueue);
     const bool draw_memexport = draw.memexport;
@@ -3151,13 +3190,114 @@ void NativeCommandProcessor::DiscardRecordedChunks() {
   }
 }
 
+KeptDrawTextures* NativeCommandProcessor::FindKeptTextures(const SpirvShader& vs,
+                                                           const SpirvShader* ps, bool& hit) {
+  hit = false;
+  uint32_t fetch_mask = 0;
+  for (const SpirvShader* shader : {&vs, ps}) {
+    if (!shader) {
+      continue;
+    }
+    for (const auto& binding : shader->GetTextureBindingsAfterTranslation()) {
+      fetch_mask |= UINT32_C(1) << binding.fetch_constant;
+    }
+    for (const auto& binding : shader->GetSamplerBindingsAfterTranslation()) {
+      fetch_mask |= UINT32_C(1) << binding.fetch_constant;
+    }
+  }
+  if (uint32_t(std::popcount(fetch_mask)) > KeptDrawTextures::kMaxFetchConstants) {
+    return nullptr;
+  }
+  const uint32_t* const constants = &register_file_->values[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0];
+  uint64_t hash = (uint64_t(uintptr_t(&vs)) >> 4) * 0x9E3779B97F4A7C15ull;
+  hash ^= (uint64_t(uintptr_t(ps)) >> 4) * 0xBF58476D1CE4E5B9ull;
+  for (uint32_t bits = fetch_mask; bits; bits &= bits - 1) {
+    std::array<uint64_t, 3> parts;
+    std::memcpy(parts.data(), constants + std::countr_zero(bits) * 6, sizeof(parts));
+    for (const uint64_t part : parts) {
+      hash = std::rotl(hash ^ part, 29) * 0x94D049BB133111EBull;
+    }
+  }
+  if (kept_textures_.empty()) {
+    kept_textures_.resize(kKeptTextureEntries);
+  }
+  auto& kept = kept_textures_[size_t(hash ^ (hash >> 32)) & (kKeptTextureEntries - 1)];
+  const uint32_t sampler_settings = (uint32_t(REXCVAR_GET(anisotropic_override)) << 1) |
+                                    (REXCVAR_GET(non_seamless_cube_map) ? 1u : 0u);
+  hit = kept.binding_version == texture_cache_->binding_version() &&
+        kept.submission == clock_.next && kept.vertex == &vs && kept.pixel == ps &&
+        kept.fetch_mask == fetch_mask && kept.sampler_settings == sampler_settings;
+  uint32_t used = 0;
+  for (uint32_t bits = fetch_mask; hit && bits; bits &= bits - 1, ++used) {
+    hit = std::memcmp(&kept.fetch[used * 6], constants + std::countr_zero(bits) * 6,
+                      6 * sizeof(uint32_t)) == 0;
+  }
+  if (hit) {
+    return &kept;
+  }
+  kept.binding_version = 0;
+  kept.submission = clock_.next;
+  kept.vertex = &vs;
+  kept.pixel = ps;
+  kept.sampler_settings = sampler_settings;
+  kept.fetch_mask = fetch_mask;
+  used = 0;
+  for (uint32_t bits = fetch_mask; bits; bits &= bits - 1, ++used) {
+    std::memcpy(&kept.fetch[used * 6], constants + std::countr_zero(bits) * 6,
+                6 * sizeof(uint32_t));
+  }
+  return &kept;
+}
+
+void NativeCommandProcessor::KeepDrawTextures(KeptDrawTextures& kept, const DrawInput& input,
+                                              const DrawPass& pass) {
+  const auto ops = std::span(pending_texture_ops_)
+                       .subspan(pass.first_texture_op(), pass.texture_op_count());
+  if (!std::ranges::all_of(ops, IsSampledResolveOp)) {
+    // Something is uploaded for this draw; the next one finds it done.
+    return;
+  }
+  kept.ops.assign(ops.begin(), ops.end());
+  kept.binding_counts = {uint32_t(input.vertex_texture_bindings.size()),
+                         uint32_t(input.vertex_samplers.size()),
+                         uint32_t(input.texture_bindings.size()), uint32_t(input.samplers.size())};
+  kept.textures_resolution_scaled = input.system.textures_resolution_scaled;
+  std::ranges::copy(input.system.texture_swizzled_signs, kept.texture_swizzled_signs.begin());
+  std::ranges::copy(input.system.texture_swizzles, kept.texture_swizzles.begin());
+  kept.sets = {pass.descriptor_set(2), pass.descriptor_set(3)};
+  // The version as it is now: reading the textures may have evicted others.
+  kept.binding_version = texture_cache_->binding_version();
+}
+
+void NativeCommandProcessor::CheckKeptTextures(const KeptDrawTextures& kept,
+                                               const DrawInput& input, const DrawPass& pass) {
+  const std::array<uint32_t, 4> counts{
+      uint32_t(input.vertex_texture_bindings.size()), uint32_t(input.vertex_samplers.size()),
+      uint32_t(input.texture_bindings.size()), uint32_t(input.samplers.size())};
+  const auto ops = std::span(pending_texture_ops_)
+                       .subspan(pass.first_texture_op(), pass.texture_op_count());
+  CheckKeptState(kept.binding_counts == counts, "texture binding counts");
+  CheckKeptState(kept.sets[0] == pass.descriptor_set(2) && kept.sets[1] == pass.descriptor_set(3),
+                 "texture descriptor sets");
+  CheckKeptState(
+      kept.textures_resolution_scaled == input.system.textures_resolution_scaled &&
+          std::ranges::equal(kept.texture_swizzled_signs, input.system.texture_swizzled_signs) &&
+          std::ranges::equal(kept.texture_swizzles, input.system.texture_swizzles),
+      "texture system constants");
+  CheckKeptState(std::ranges::equal(kept.ops, ops, {}, &DrawTextureOp::resolved,
+                                    &DrawTextureOp::resolved) &&
+                     std::ranges::all_of(ops, IsSampledResolveOp),
+                 "sampled resolves");
+}
+
 size_t NativeCommandProcessor::AddPendingPass(const DrawInput& input,
                                               const IndexBinding& index_binding,
                                               std::span<const uint32_t> inline_indices,
                                               const Shader::Translation& vertex,
                                               const Shader::Translation* pixel,
                                               VkBuffer shared_vertex_buffer,
-                                              const PreuploadedConstants* preuploaded_constants) {
+                                              const PreuploadedConstants* preuploaded_constants,
+                                              const KeptDrawTextures* kept_textures) {
   if (draw_recorder_ && pending_passes_.size() == pending_passes_.capacity()) {
     // Growing moves the passes the recording thread reads. Only the first frames do that: the
     // frame slots hand their vectors on.
@@ -3171,7 +3311,7 @@ size_t NativeCommandProcessor::AddPendingPass(const DrawInput& input,
                        clock_.retired, guest_frame_count() + 1,
                        DrawBindings::kPendingTextureSetSlot, shared_vertex_buffer,
                        pipeline_creation_.get(), &pipeline_cache_mutex_, preuploaded_constants,
-                       depth_resolve_.get(), &pending_texture_ops_)) {
+                       depth_resolve_.get(), &pending_texture_ops_, kept_textures)) {
     pending_passes_.pop_back();
     return SIZE_MAX;
   }

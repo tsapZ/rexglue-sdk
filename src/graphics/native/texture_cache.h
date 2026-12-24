@@ -131,7 +131,15 @@ class NativeTextureCache {
                : 0;
   }
 
-  std::unordered_map<uint32_t, CachedResolve>& resolved_images() { return resolved_images_; }
+  std::unordered_map<uint32_t, CachedResolve>& resolved_images() {
+    // The caller may add, replace or drop a resolve.
+    ++binding_version_;
+    return resolved_images_;
+  }
+  // Changes whenever the same shaders and fetch constants may be given other textures, views or
+  // samplers than before. What ReadTextures returned stays right as long as this, the submission
+  // (textures are kept alive per submission) and the sampler settings are the same.
+  uint64_t binding_version() const { return binding_version_; }
   // Guest textures decoded since the previous call, for the statistics.
   struct DecodeStats {
     uint64_t count = 0;
@@ -352,6 +360,7 @@ class NativeTextureCache {
   };
   uint64_t cache_epoch_ = 1;
   uint64_t sampler_epoch_ = 1;
+  uint64_t binding_version_ = 1;
   std::array<SamplerFastSlot, kSamplerFastCacheSize> sampler_fast_cache_{};
   std::array<RawSamplerCacheEntry, kRawSamplerCacheSize> raw_sampler_cache_{};
   std::array<RawFetchCacheEntry, kRawFetchCacheSize> raw_fetch_cache_{};
