@@ -3353,7 +3353,7 @@ void D3D12TextureCache::RefreshPatchedTextures() {
   size_t count = 0;
   ForEachTexture([&](Texture& found) {
     D3D12Texture& texture = static_cast<D3D12Texture&>(found);
-    if (!texture.checked_hash_valid || !HasTexturePatch(texture.checked_hash)) return;
+    if (!texture.checked_hash_valid || !RefreshesTexturePatch(texture.checked_hash)) return;
     if (texture.replaced_mip_levels()) {
       std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> retired;
       if (!texture.RevertReplacement(retired)) return;  // keeps the old picture rather than none
@@ -3388,7 +3388,7 @@ void D3D12TextureCache::ApplyReadyReplacements() {
     if (!texture.checked_hash_valid || texture.checked_hash != result.hash) continue;
     // A patch drawn before a RefreshTexturePatches: its texture was queued again since, for the
     // same guest data (same hash), and this older picture would win.
-    if (result.patched && result.generation != patch_generation_) continue;
+    if (result.patched && result.generation != patch_generation_ && RefreshesTexturePatch(result.hash)) continue;
     ApplyReplacement(texture, result, true);
     applied = true;
   }

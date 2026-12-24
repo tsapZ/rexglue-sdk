@@ -14,6 +14,7 @@ struct Entry {
   TexturePatch fn = nullptr;
   void* user = nullptr;
   uint32_t width = 0, height = 0;
+  bool refresh = true;
 };
 
 std::shared_mutex g_mutex;
@@ -34,12 +35,12 @@ void Forget(std::unordered_map<uint64_t, Entry>::iterator it) {
 }  // namespace
 
 void RegisterTexturePatch(uint64_t hash, uint32_t width, uint32_t height, TexturePatch fn,
-                          void* user) {
+                          void* user, bool refresh) {
   std::unique_lock lock(g_mutex);
   const auto it = g_patches.find(hash);
   if (it != g_patches.end()) Forget(it);
   if (fn) {
-    g_patches[hash] = Entry{fn, user, width, height};
+    g_patches[hash] = Entry{fn, user, width, height, refresh};
     ++g_sizes[std::make_pair(width, height)];
   }
   g_any.store(!g_patches.empty());
@@ -68,6 +69,13 @@ bool HasTexturePatch(uint64_t hash) {
   if (!HasTexturePatches()) return false;
   std::shared_lock lock(g_mutex);
   return g_patches.count(hash) != 0;
+}
+
+bool RefreshesTexturePatch(uint64_t hash) {
+  if (!HasTexturePatches()) return false;
+  std::shared_lock lock(g_mutex);
+  const auto it = g_patches.find(hash);
+  return it != g_patches.end() && it->second.refresh;
 }
 
 bool ApplyTexturePatch(uint64_t hash, uint32_t width, uint32_t height, const uint8_t* data,
