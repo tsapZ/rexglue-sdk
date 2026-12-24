@@ -1,3 +1,13 @@
+/**
+ * @file        system/texture_patch.cpp
+ * @brief       Lets game code redraw a texture, see texture_patch.h
+ *
+ * @copyright   Copyright (c) 2026 tsapZ and Skylanders: Core of Light contributors
+ *
+ * @license     BSD 3-Clause License
+ *              See LICENSE file in the project root for full license text.
+ */
+
 #include <rex/graphics/texture_patch.h>
 
 #include <atomic>

@@ -1,3 +1,13 @@
+/**
+ * @file        rex/graphics/texture_patch.h
+ * @brief       Lets game code redraw a texture when the GPU first loads it
+ *
+ * @copyright   Copyright (c) 2026 tsapZ and Skylanders: Core of Light contributors
+ *
+ * @license     BSD 3-Clause License
+ *              See LICENSE file in the project root for full license text.
+ */
+
 // Lets game code redraw a texture when the GPU first loads it (Direct3D 12). A texture is named by
 // the hash texture_dump_dir gives its file (its top level's content, format and size). The
 // callback gets that top level as such a dump has it (untiled, little-endian: DXT1/3/5 blocks, or

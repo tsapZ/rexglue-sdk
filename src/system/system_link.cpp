@@ -1,6 +1,11 @@
 /**
  * @file        system/system_link.cpp
  * @brief       System link settings, see system_link.h
+ *
+ * @copyright   Copyright (c) 2026 tsapZ and Skylanders: Core of Light contributors
+ *
+ * @license     BSD 3-Clause License
+ *              See LICENSE file in the project root for full license text.
  */
 
 #include <rex/system/system_link.h>

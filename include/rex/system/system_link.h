@@ -5,6 +5,11 @@
  * Off unless the system_link_address setting names an address. Then the XNet calls answer as on a console with a network
  * cable, every socket lives on that address, and a broadcast goes to each address of system_link_peers. With addresses out
  * of 127.0.0.0/8 several copies on one PC see each other as several consoles.
+ *
+ * @copyright   Copyright (c) 2026 tsapZ and Skylanders: Core of Light contributors
+ *
+ * @license     BSD 3-Clause License
+ *              See LICENSE file in the project root for full license text.
  */
 #pragma once
 

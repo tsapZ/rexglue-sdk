@@ -1,3 +1,13 @@
+/**
+ * @file        tests/unit/core/vfs_overlay_test.cpp
+ * @brief       Overlay folders over the game data (vfs_overlay_roots)
+ *
+ * @copyright   Copyright (c) 2026 tsapZ and Skylanders: Core of Light contributors
+ *
+ * @license     BSD 3-Clause License
+ *              See LICENSE file in the project root for full license text.
+ */
+
 // HostPathDevice::AddOverlay (vfs_overlay_roots, mods): files of an overlay take the place of the
 // device's files at the same path (names without case), new ones are added, folders merge, a later
 // overlay wins, and the device's own folder is never written.

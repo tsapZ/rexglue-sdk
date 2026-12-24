@@ -9,6 +9,8 @@
  * the GPU went on with the old bytes. The tests play that late request by
  * calling EnablePhysicalMemoryAccessCallbacks at the same points.
  *
+ * @copyright   Copyright (c) 2026 tsapZ and Skylanders: Core of Light contributors
+ *
  * @license     BSD 3-Clause License
  */
 

@@ -1,3 +1,13 @@
+/**
+ * @file        rex/thread/wait_stats.h
+ * @brief       How the guest's wait loops end, per host thread
+ *
+ * @copyright   Copyright (c) 2026 tsapZ and Skylanders: Core of Light contributors
+ *
+ * @license     BSD 3-Clause License
+ *              See LICENSE file in the project root for full license text.
+ */
+
 #pragma once
 
 // How the guest's wait loops end up on each host thread, for the FPS log lines (Core of Light #136, 2026-12-07: on a

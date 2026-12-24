@@ -1,5 +1,10 @@
 /**
  * The guest wait-loop counters per host thread (wait_stats.h): registration and the log lines.
+ *
+ * @copyright   Copyright (c) 2026 tsapZ and Skylanders: Core of Light contributors
+ *
+ * @license     BSD 3-Clause License
+ *              See LICENSE file in the project root for full license text.
  */
 
 #include <rex/thread/wait_stats.h>

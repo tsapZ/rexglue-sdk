@@ -1,6 +1,11 @@
 /**
  * @file        ui/d3d12/d3d12_frame_share.cpp
  * @brief       Hands the presented picture to another program on this PC, on the graphics card
+ *
+ * @copyright   Copyright (c) 2026 tsapZ and Skylanders: Core of Light contributors
+ *
+ * @license     BSD 3-Clause License
+ *              See LICENSE file in the project root for full license text.
  */
 
 #include <algorithm>
