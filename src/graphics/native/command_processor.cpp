@@ -74,6 +74,10 @@ REXCVAR_DEFINE_BOOL(native_used_fetch_constants, false, "GPU/Native",
                     "Upload only the fetch constants a draw's shaders read, and only when one of "
                     "those was written")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+// The table in front of the pipeline map had 64 slots, and what missed it went through the map.
+REXCVAR_DEFINE_BOOL(native_fast_pipeline_lookup, false, "GPU/Native",
+                    "Look for a draw's pipeline at the draw before it first, and in a larger table")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 // The default backend keeps the viewport the same way.
 REXCVAR_DEFINE_BOOL(native_keep_viewport, false, "GPU/Native",
                     "Compute the host viewport only when a register it depends on changed")
@@ -3520,6 +3524,7 @@ size_t NativeCommandProcessor::AddPendingPass(const DrawInput& input,
   auto& pass = pending_passes_.emplace_back(*vulkan_device_, vma_allocator_);
   const uint32_t shared_count = uint32_t(1) << translator_->GetSharedMemoryStorageBufferCountLog2();
   const size_t pipeline_count = pipelines_.size();
+  pipelines_.SetWide(REXCVAR_GET(native_fast_pipeline_lookup));
   if (!pass.Initialize(input, index_binding, inline_indices, vertex, pixel, shared_count,
                        pipeline_cache_, pipelines_, draw_bindings_, *draw_uploads_, clock_.next,
                        clock_.retired, guest_frame_count() + 1,

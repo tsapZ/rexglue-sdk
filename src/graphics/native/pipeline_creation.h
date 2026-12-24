@@ -126,6 +126,8 @@ constexpr uint32_t kMaxPipelineAttempts = 3;
 // destroyed.
 struct DrawPipelines {
   static constexpr size_t kFastCacheSize = 64;
+  // With native_fast_pipeline_lookup: levels with thousands of draws use hundreds of pipelines.
+  static constexpr size_t kWideFastCacheSize = 1024;
   struct FastSlot {
     uint64_t epoch = 0;
     DrawPipelineKey key{};
@@ -141,15 +143,31 @@ struct DrawPipelines {
   // They point into `map` or `retired`, which keep them alive until clear().
   std::vector<PendingPipeline*> unreported;
   uint64_t fast_epoch_ = 1;
-  std::array<FastSlot, kFastCacheSize> fast_cache_{};
+  std::array<FastSlot, kWideFastCacheSize> fast_cache_{};
+  size_t fast_mask_ = kFastCacheSize - 1;
   // For the statistics: lookups that found the same pipeline as the one before, and lookups that
   // had to go to the map.
   uint64_t repeated_lookups = 0;
   uint64_t map_lookups = 0;
-  const PendingPipeline* last_found_ = nullptr;
+  // What the lookup before found, null if that entry may have changed since.
+  PendingPipeline* last_found_ = nullptr;
+  DrawPipelineKey last_key_{};
+
+  // Uses the large table, and compares with the draw before first.
+  void SetWide(bool wide) {
+    const size_t mask = (wide ? kWideFastCacheSize : kFastCacheSize) - 1;
+    if (fast_mask_ != mask) {
+      fast_mask_ = mask;
+      ++fast_epoch_;
+    }
+  }
 
   PendingPipeline* FindOrNull(const DrawPipelineKey& key) {
-    const size_t idx = DrawPipelineKeyHash{}(key) & (kFastCacheSize - 1);
+    if (fast_mask_ == kWideFastCacheSize - 1 && last_found_ && last_key_ == key) {
+      ++repeated_lookups;
+      return last_found_;
+    }
+    const size_t idx = DrawPipelineKeyHash{}(key) & fast_mask_;
     auto& slot = fast_cache_[idx];
     PendingPipeline* found = nullptr;
     if (slot.epoch == fast_epoch_ && slot.key == key) {
@@ -163,6 +181,7 @@ struct DrawPipelines {
     }
     repeated_lookups += found && found == last_found_;
     last_found_ = found;
+    last_key_ = key;
     return found;
   }
   PendingPipeline* Insert(const DrawPipelineKey& key, std::shared_ptr<PendingPipeline> pipeline) {
@@ -171,7 +190,8 @@ struct DrawPipelines {
     if (inserted_new) {
       unreported.push_back(inserted);
     }
-    fast_cache_[DrawPipelineKeyHash{}(key) & (kFastCacheSize - 1)] = {fast_epoch_, key, inserted};
+    fast_cache_[DrawPipelineKeyHash{}(key) & fast_mask_] = {fast_epoch_, key, inserted};
+    last_found_ = nullptr;
     return inserted;
   }
   // Replaces a failed entry with a new attempt; the failed job moves to `retired`.
@@ -183,7 +203,8 @@ struct DrawPipelines {
     entry = std::move(pipeline);
     PendingPipeline* const inserted = entry.get();
     unreported.push_back(inserted);
-    fast_cache_[DrawPipelineKeyHash{}(key) & (kFastCacheSize - 1)] = {fast_epoch_, key, inserted};
+    fast_cache_[DrawPipelineKeyHash{}(key) & fast_mask_] = {fast_epoch_, key, inserted};
+    last_found_ = nullptr;
     return inserted;
   }
   size_t size() const { return map.size(); }

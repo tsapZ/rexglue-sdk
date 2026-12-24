@@ -134,6 +134,40 @@ TEST_CASE("Native pipeline cache replaces a failed entry and keeps the old job a
   CHECK(pipelines.FindOrNull(key) == nullptr);
 }
 
+TEST_CASE("Native pipeline lookup finds the same entries through the large table",
+          "[gpu][native]") {
+  native::DrawPipelines pipelines;
+  // More keys than either table has slots, so slots are shared.
+  constexpr uintptr_t kKeys = 3000;
+  std::vector<native::PendingPipeline*> entries;
+  pipelines.SetWide(true);
+  for (uintptr_t i = 0; i < kKeys; ++i) {
+    entries.push_back(FindOrInsert(pipelines, MakeKey(0x1000 + i * 0x40, 0, i % 7, 2)));
+  }
+  bool right = pipelines.size() == kKeys;
+  for (const bool wide : {true, false, true}) {
+    pipelines.SetWide(wide);
+    for (uintptr_t i = 0; i < kKeys; ++i) {
+      const auto key = MakeKey(0x1000 + i * 0x40, 0, i % 7, 2);
+      right &= pipelines.FindOrNull(key) == entries[i];
+      right &= pipelines.FindOrNull(key) == entries[i];
+    }
+  }
+  CHECK(right);
+  // Neither a replaced entry nor one from before a clear is found again, though it was looked up
+  // last.
+  const auto key = MakeKey(0x1000, 0, 0, 2);
+  CHECK(pipelines.FindOrNull(key) == entries[0]);
+  entries[0]->Complete(VK_NULL_HANDLE, true, 1);
+  native::PendingPipeline* const retry =
+      pipelines.Replace(key, std::make_shared<native::PendingPipeline>(key));
+  CHECK(retry != entries[0]);
+  CHECK(pipelines.FindOrNull(key) == retry);
+  CHECK(pipelines.FindOrNull(key) == retry);
+  pipelines.clear();
+  CHECK(pipelines.FindOrNull(key) == nullptr);
+}
+
 TEST_CASE("Native pipeline retries wait for a later frame", "[gpu][native]") {
   native::PendingPipeline job(MakeKey(0xE000));
   job.attempt = 0;
