@@ -33,6 +33,14 @@ REXCVAR_DEFINE_BOOL(vulkan_require_vertex_pipeline_stores_and_atomics, true, "UI
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 // Apple Silicon / MoltenVK does not expose geometryShader or fillModeNonSolid;
 // default both to false on macOS so the device can still be selected.
+// AMD's RDNA performance guide: a dynamic buffer takes 2 of the 13 fast words of a pipeline layout, 4 with robust access.
+// The native renderer's 5 dynamic constant buffers and 4 sets are 24 with it and 14 without. Off is for measurements: an
+// access outside a buffer then is undefined, up to a lost device.
+REXCVAR_DEFINE_BOOL(vulkan_robust_buffer_access, true, "UI/Vulkan",
+                    "Let the driver check every buffer access of a shader against the buffer's size (false: for "
+                    "measurements only)")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
 REXCVAR_DEFINE_BOOL(vulkan_require_geometry_shader, !REX_PLATFORM_MAC, "UI/Vulkan",
                     "Require geometryShader support for Vulkan GPU emulation (disable to allow "
                     "fallback primitive emulation paths)")
@@ -628,7 +636,9 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
   XE_UI_VULKAN_LIMIT(nonCoherentAtomSize)
 
   if (with_gpu_emulation) {
-    XE_UI_VULKAN_FEATURE(robustBufferAccess)
+    if (REXCVAR_GET(vulkan_robust_buffer_access)) {
+      XE_UI_VULKAN_FEATURE(robustBufferAccess)
+    }
     XE_UI_VULKAN_FEATURE(shaderStorageImageExtendedFormats)
     XE_UI_VULKAN_FEATURE(fullDrawIndexUint32)
     XE_UI_VULKAN_FEATURE(independentBlend)
