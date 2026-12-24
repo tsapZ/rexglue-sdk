@@ -28,6 +28,7 @@
 #include "draw_input.h"
 #include "draw_pass.h"
 #include "draw_profile.h"
+#include "draw_recorder.h"
 #include "gpu_pass_timer.h"
 #include "image_readback.h"
 #include "index_cache.h"
@@ -288,6 +289,8 @@ class NativeCommandProcessor : public CommandProcessor {
     uint64_t submission = 0;
     std::vector<FrameCommand> commands;
     std::vector<DrawPass> passes;
+    // The command buffers the recording thread filled for the submission.
+    DrawRecorder::Commands recorded;
     std::vector<DrawTextureOp> texture_ops;
     std::vector<std::shared_ptr<CachedTexture>> kept_textures;
     std::vector<std::shared_ptr<ColorImage>> kept_images;
@@ -306,6 +309,17 @@ class NativeCommandProcessor : public CommandProcessor {
                         const Shader::Translation& vertex, const Shader::Translation* pixel,
                         VkBuffer shared_vertex_buffer = VK_NULL_HANDLE,
                         const PreuploadedConstants* preuploaded_constants = nullptr);
+  // Hands the draws queued so far to the recording thread in chunks; called after each draw is
+  // added to pending_. Does nothing without native_threaded_recording.
+  void ChunkQueuedDraw();
+  // Ends the run of draws being chunked, before anything records or drops pending_.
+  void CloseDrawChunk();
+  // The chunks that hold exactly the draws of `commands`, all recorded, for a render pass with
+  // the attachments of `draw`, the first one; an empty range if they have to be recorded here.
+  std::pair<size_t, size_t> FindRecordedChunks(std::span<const FrameCommand> commands,
+                                               const QueuedDraw& draw);
+  // Drops what the recording thread did since the last submission, before its passes go.
+  void DiscardRecordedChunks();
   // Uses the title's VkPipelineCache file from now on and merges what it holds.
   void LoadPipelineCache(const std::filesystem::path& cache_root, uint32_t title_id);
   // Opens the title's pipeline storage and has the creation threads make the pipelines in it,
@@ -390,6 +404,7 @@ class NativeCommandProcessor : public CommandProcessor {
   std::optional<uint64_t> last_pipeline_save_attempt_swap_;
   PFN_vkCmdResolveImage cmd_resolve_image_ = nullptr;
   PFN_vkCmdBlitImage cmd_blit_image_ = nullptr;
+  PFN_vkCmdExecuteCommands cmd_execute_commands_ = nullptr;
   bool r8_resolve_blit_ = false;
   bool rg8_resolve_blit_ = false;
   // Guest 2x MSAA needs 2x color and depth attachments that can also be sampled; Vulkan only
@@ -477,6 +492,14 @@ class NativeCommandProcessor : public CommandProcessor {
     uint64_t issued_draws = 0;
     DrawSectionTicks section_ticks{};
     uint64_t copy_ticks = 0;
+    // Draws the recording thread recorded (they count in recorded_draws too), in how many chunks,
+    // how long that took it and how long this thread waited for it, and the runs that had chunks
+    // but were recorded here (a pipeline was not ready).
+    uint64_t threaded_draws = 0;
+    uint64_t threaded_chunks = 0;
+    uint64_t threaded_ns = 0;
+    uint64_t threaded_wait_ns = 0;
+    uint64_t threaded_fallbacks = 0;
     // Work a draw does only when something it uses is not in a cache: textures decoded, index
     // buffers decoded for the index cache and for one draw only, vertex data copied. Every one of
     // them runs on this thread.
@@ -690,6 +713,17 @@ class NativeCommandProcessor : public CommandProcessor {
 
   std::vector<FrameCommand> pending_;
   std::vector<DrawPass> pending_passes_;
+  // Records runs of pending_passes_ while the frame is still being issued. Made by the first draw
+  // with native_threaded_recording; the attachments and the index in pending_ are those of the
+  // last draw the chunker got.
+  std::unique_ptr<DrawRecorder> draw_recorder_;
+  bool draw_recorder_failed_ = false;
+  DrawChunker draw_chunker_;
+  DrawRecorder::Target chunk_target_;
+  size_t chunk_last_command_ = 0;
+  // The first chunk RecordDraws has not looked at yet.
+  size_t recorded_chunk_cursor_ = 0;
+  std::vector<VkCommandBuffer> execute_commands_scratch_;
   std::vector<DrawTextureOp> pending_texture_ops_;
   std::vector<std::shared_ptr<CachedTexture>> pending_kept_textures_;
   std::vector<std::shared_ptr<ColorImage>> pending_kept_images_;

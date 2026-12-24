@@ -11,6 +11,8 @@
 
 #include <rex/graphics/pipeline/texture/util.h>
 
+#include "../../../src/graphics/native/draw_chunks.h"
+#include "../../../src/graphics/native/draw_profile.h"
 #include "../../../src/graphics/native/host_helpers.h"
 #include "../../../src/graphics/native/memexport_tracker.h"
 #include "../../../src/graphics/native/resolve_guest_memory.h"
@@ -28,6 +30,92 @@ TEST_CASE("Native DMA draws decode guest indices", "[gpu][native]") {
   CHECK(indices[0] == 0x60007);
   CHECK_FALSE(native::DecodeDmaIndices(index_bytes, xenos::IndexFormat::kInt32,
                                        xenos::Endian::k8in32, indices));
+}
+
+TEST_CASE("Native draw runs are cut into chunks completely or not at all", "[gpu][native]") {
+  constexpr uint32_t kFull = native::DrawChunker::kChunkDraws;
+  constexpr uint32_t kMin = native::DrawChunker::kMinRunDraws;
+  // Chunks of a run of `draws` draws whose first pass is `first`.
+  const auto cut = [](size_t first, uint32_t draws) {
+    std::vector<native::DrawChunk> chunks;
+    native::DrawChunker chunker;
+    CHECK_FALSE(chunker.CanContinue(first));
+    chunker.Begin(first);
+    for (uint32_t i = 1; i < draws; ++i) {
+      REQUIRE(chunker.CanContinue(first + i));
+      if (const auto chunk = chunker.Continue()) {
+        chunks.push_back(*chunk);
+      }
+    }
+    if (const auto chunk = chunker.Close()) {
+      chunks.push_back(*chunk);
+    }
+    CHECK_FALSE(chunker.Close());
+    return chunks;
+  };
+  CHECK(cut(7, 1).empty());
+  CHECK(cut(7, kMin - 1).empty());
+  for (const uint32_t draws : {kMin, kFull - 1, kFull, kFull + 1, kFull * 2, kFull * 3 + 5}) {
+    const auto chunks = cut(7, draws);
+    CHECK(chunks.size() == (draws + kFull - 1) / kFull);
+    size_t next = 7;
+    for (const auto& chunk : chunks) {
+      CHECK(chunk.first == next);
+      CHECK(chunk.count > 0);
+      next += chunk.count;
+    }
+    CHECK(next == 7 + draws);
+  }
+  native::DrawChunker chunker;
+  chunker.Begin(3);
+  CHECK_FALSE(chunker.CanContinue(3));
+  CHECK_FALSE(chunker.CanContinue(5));
+}
+
+TEST_CASE("Native recorded chunks replace a run only when they are exactly it", "[gpu][native]") {
+  const std::vector<native::DrawChunk> chunks{{10, 96}, {106, 4}, {200, 96}, {296, 10}};
+  const auto at = [&](size_t i) -> const native::DrawChunk& { return chunks[i]; };
+  const auto count = [&](size_t& cursor, size_t first, size_t draws) {
+    return native::CountRunChunks(at, chunks.size(), cursor, first, draws);
+  };
+  size_t cursor = 0;
+  // A short run without chunks before the first one.
+  CHECK(count(cursor, 0, 10) == 0);
+  CHECK(cursor == 0);
+  CHECK(count(cursor, 10, 100) == 2);
+  cursor = 2;
+  CHECK(count(cursor, 110, 90) == 0);
+  CHECK(cursor == 2);
+  // Cut short, too long, or starting earlier: recorded again as a whole.
+  CHECK(count(cursor, 200, 100) == 0);
+  CHECK(count(cursor, 200, 110) == 0);
+  CHECK(count(cursor, 199, 97) == 0);
+  CHECK(count(cursor, 200, 106) == 2);
+  // Chunks of a run that was recorded without them are passed over.
+  cursor = 0;
+  CHECK(count(cursor, 200, 106) == 2);
+  CHECK(cursor == 2);
+  CHECK(count(cursor, 306, 1) == 0);
+  CHECK(cursor == 4);
+}
+
+TEST_CASE("Native draw sections add up", "[gpu][native]") {
+  native::DrawSectionTicks sums{};
+  const uint64_t start = native::ProfileTicks();
+  {
+    native::DrawSectionTimer timer(&sums, native::DrawSection::kShaders);
+    timer.Next(native::DrawSection::kTextures);
+    timer.Next(native::DrawSection::kShaders);
+  }
+  const uint64_t whole = native::ProfileTicks() - start;
+  uint64_t sum = 0;
+  for (const uint64_t part : sums) {
+    sum += part;
+  }
+  CHECK(sum <= whole);
+  CHECK(sums[size_t(native::DrawSection::kPass)] == 0);
+  native::DrawSectionTimer off(nullptr, native::DrawSection::kShaders);
+  off.Next(native::DrawSection::kPass);
 }
 
 TEST_CASE("Native draw uploads stay inside guest physical memory", "[gpu][native]") {

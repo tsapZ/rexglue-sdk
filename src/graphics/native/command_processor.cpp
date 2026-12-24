@@ -48,6 +48,14 @@ REXCVAR_DEFINE_BOOL(native_frame_stats, false, "GPU/Native",
                     "Log the native renderer's statistics every 300 frames, with the time each "
                     "part of a draw takes")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+// The whole frame is recorded at the swap, on the thread that also parses the guest's commands, and
+// in levels with thousands of draws that thread is the limit. The draws inside a render pass depend
+// on nothing the rest of the frame decides, so they can be recorded while it goes on. Off until it
+// has been measured; the picture must not change with it.
+REXCVAR_DEFINE_BOOL(native_threaded_recording, false, "GPU/Native",
+                    "Record the draws of long render passes on a second thread while the frame is "
+                    "still being issued")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DECLARE(bool, present_use_actual_aspect);
 REXCVAR_DECLARE(bool, readback_memexport_fast);
 REXCVAR_DECLARE(std::string, readback_resolve_addresses);
@@ -221,6 +229,8 @@ bool NativeCommandProcessor::SetupContext() {
       instance.vkGetDeviceProcAddr(device, "vkCmdResolveImage"));
   cmd_blit_image_ =
       reinterpret_cast<PFN_vkCmdBlitImage>(instance.vkGetDeviceProcAddr(device, "vkCmdBlitImage"));
+  cmd_execute_commands_ = reinterpret_cast<PFN_vkCmdExecuteCommands>(
+      instance.vkGetDeviceProcAddr(device, "vkCmdExecuteCommands"));
   if (cmd_blit_image_) {
     r8_resolve_blit_ =
         SupportsResolveFormatBlit(*vulkan_device_, ColorImage::kFormat, VK_FORMAT_R8_UNORM);
@@ -508,6 +518,11 @@ void NativeCommandProcessor::FrameStats::Add(const FrameStats& other) {
     section_ticks[i] += other.section_ticks[i];
   }
   copy_ticks += other.copy_ticks;
+  threaded_draws += other.threaded_draws;
+  threaded_chunks += other.threaded_chunks;
+  threaded_ns += other.threaded_ns;
+  threaded_wait_ns += other.threaded_wait_ns;
+  threaded_fallbacks += other.threaded_fallbacks;
   texture_decodes += other.texture_decodes;
   texture_decode_ns += other.texture_decode_ns;
   index_cached += other.index_cached;
@@ -615,6 +630,14 @@ void NativeCommandProcessor::LogDrawCost(const FrameStats& stats, uint64_t frame
       section(DrawSection::kVertices), section(DrawSection::kTargets),
       section(DrawSection::kConstants), section(DrawSection::kPass), section(DrawSection::kQueue),
       double(stats.record_us) * 1e3 / draws);
+  if (stats.threaded_chunks || stats.threaded_fallbacks) {
+    REXGPU_INFO(
+        "Native Vulkan recording thread (frame {}), per frame: {:.0f} draws in {:.1f} chunks, "
+        "{:.2f} ms, waited for {:.3f} ms; {:.2f} runs recorded again",
+        frame, double(stats.threaded_draws) / frames, double(stats.threaded_chunks) / frames,
+        double(stats.threaded_ns) / 1e6 / frames, double(stats.threaded_wait_ns) / 1e6 / frames,
+        double(stats.threaded_fallbacks) / frames);
+  }
   REXGPU_INFO(
       "Native Vulkan misses (frame {}), per frame: {:.1f} textures decoded ({:.3f} ms), {:.1f} "
       "index buffers cached, {:.1f} decoded for one draw ({:.0f} indices), {:.1f} vertex copies "
@@ -681,6 +704,14 @@ void NativeCommandProcessor::ShutdownContext() {
   if (frame_timing_.is_open()) {
     frame_timing_.close();
   }
+  DiscardRecordedChunks();
+  if (draw_recorder_) {
+    for (auto& frame : frames_) {
+      draw_recorder_->Destroy(frame.recorded);
+    }
+    draw_recorder_.reset();
+  }
+  draw_recorder_failed_ = false;
   pending_.clear();
   pending_passes_.clear();
   deferred_clears_.clear();
@@ -1534,6 +1565,7 @@ void NativeCommandProcessor::ClearCachesKeepingPipelines(bool keep_pipelines) {
   WaitForAllSubmissions();
   DestroyMemexportReadbacks();
   FreeResolveDescriptors(pending_);
+  DiscardRecordedChunks();
   pending_.clear();
   pending_passes_.clear();
   deferred_clears_.clear();
@@ -2593,6 +2625,7 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
     const auto draw_colors = draw.colors;
     ColorImage* const draw_depth = draw.depth;
     pending_.emplace_back(std::move(draw));
+    ChunkQueuedDraw();
     if (draw_memexport) {
       ResetCurrentRunVertexReads();
     } else {
@@ -2921,6 +2954,119 @@ void NativeCommandProcessor::QueueReplayDraw(const DrawInput& input,
       last_run_depth_ = draw.depth;
     }
     pending_.emplace_back(std::move(draw));
+    ChunkQueuedDraw();
+  }
+}
+
+void NativeCommandProcessor::ChunkQueuedDraw() {
+  if (!REXCVAR_GET(native_threaded_recording) || draw_recorder_failed_) {
+    CloseDrawChunk();
+    return;
+  }
+  if (!draw_recorder_) {
+    auto recorder = std::make_unique<DrawRecorder>(*vulkan_device_);
+    if (!cmd_execute_commands_ || !recorder->Initialize()) {
+      draw_recorder_failed_ = true;
+      REXGPU_WARN("Native Vulkan: no recording thread; draws are recorded at the swap");
+      return;
+    }
+    draw_recorder_ = std::move(recorder);
+  }
+  const size_t command = pending_.size() - 1;
+  const auto& draw = std::get<QueuedDraw>(pending_[command]);
+  // A memexport draw has a render pass of its own, and the few replayed clears that render into
+  // another view of an image have attachment formats the image does not tell.
+  const bool eligible =
+      !draw.memexport &&
+      std::ranges::all_of(draw.color_views, [](VkImageView view) { return view == VK_NULL_HANDLE; });
+  // The same rule RecordPending makes its runs by.
+  bool continues = eligible && draw_chunker_.CanContinue(draw.pass_index) &&
+                   draw.colors == chunk_target_.colors && draw.depth == chunk_target_.depth;
+  for (size_t i = chunk_last_command_ + 1; continues && i < command; ++i) {
+    const auto* upload = std::get_if<QueuedBufferUpload>(&pending_[i]);
+    continues = upload ? upload->hoist_safe : std::holds_alternative<QueuedIndexUpload>(pending_[i]);
+  }
+  if (continues) {
+    chunk_last_command_ = command;
+    if (const auto chunk = draw_chunker_.Continue()) {
+      draw_recorder_->Push(*chunk, chunk_target_, &pending_passes_[chunk->first]);
+    }
+    return;
+  }
+  CloseDrawChunk();
+  if (!eligible) {
+    return;
+  }
+  chunk_last_command_ = command;
+  chunk_target_ = {draw.colors, draw.depth, draw.color_count, {UINT32_MAX, UINT32_MAX}};
+  const auto take_extent = [this](const ColorImage* image) {
+    if (image) {
+      chunk_target_.extent.width = std::min(chunk_target_.extent.width, image->extent().width);
+      chunk_target_.extent.height = std::min(chunk_target_.extent.height, image->extent().height);
+    }
+  };
+  for (uint32_t i = 0; i < draw.color_count; ++i) {
+    take_extent(draw.colors[i]);
+  }
+  take_extent(draw.depth);
+  if (chunk_target_.extent.width == UINT32_MAX) {
+    return;
+  }
+  draw_chunker_.Begin(draw.pass_index);
+}
+
+void NativeCommandProcessor::CloseDrawChunk() {
+  if (const auto chunk = draw_chunker_.Close()) {
+    draw_recorder_->Push(*chunk, chunk_target_, &pending_passes_[chunk->first]);
+  }
+}
+
+std::pair<size_t, size_t> NativeCommandProcessor::FindRecordedChunks(
+    std::span<const FrameCommand> commands, const QueuedDraw& draw) {
+  if (!draw_recorder_ || draw.memexport) {
+    return {};
+  }
+  const size_t count = CountRunChunks(
+      [this](size_t i) -> const DrawChunk& { return draw_recorder_->job(i).chunk; },
+      draw_recorder_->job_count(), recorded_chunk_cursor_, draw.pass_index, commands.size());
+  if (!count) {
+    // Too short a run, or its chunks are not exactly it: they are skipped by the next run.
+    if (recorded_chunk_cursor_ < draw_recorder_->job_count() &&
+        draw_recorder_->job(recorded_chunk_cursor_).chunk.first < draw.pass_index + commands.size()) {
+      ++stats_.threaded_fallbacks;
+    }
+    return {};
+  }
+  const size_t begin = recorded_chunk_cursor_;
+  recorded_chunk_cursor_ += count;
+  bool usable = true;
+  for (size_t i = begin; i < begin + count; ++i) {
+    const auto& job = draw_recorder_->job(i);
+    if (!job.done.load(std::memory_order_acquire)) {
+      const auto wait_start = std::chrono::steady_clock::now();
+      draw_recorder_->Wait(job);
+      stats_.threaded_wait_ns += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                              std::chrono::steady_clock::now() - wait_start)
+                                              .count());
+    }
+    // The same images, so the same formats, sample count and extent.
+    usable &= job.complete && job.target.colors == draw.colors && job.target.depth == draw.depth &&
+              job.target.color_count == draw.color_count;
+  }
+  if (!usable) {
+    ++stats_.threaded_fallbacks;
+    return {};
+  }
+  return {begin, begin + count};
+}
+
+void NativeCommandProcessor::DiscardRecordedChunks() {
+  // Nothing is handed over any more: what the open run holds is dropped with the rest.
+  draw_chunker_ = {};
+  chunk_last_command_ = 0;
+  recorded_chunk_cursor_ = 0;
+  if (draw_recorder_) {
+    draw_recorder_->Discard();
   }
 }
 
@@ -2931,6 +3077,11 @@ size_t NativeCommandProcessor::AddPendingPass(const DrawInput& input,
                                               const Shader::Translation* pixel,
                                               VkBuffer shared_vertex_buffer,
                                               const PreuploadedConstants* preuploaded_constants) {
+  if (draw_recorder_ && pending_passes_.size() == pending_passes_.capacity()) {
+    // Growing moves the passes the recording thread reads. Only the first frames do that: the
+    // frame slots hand their vectors on.
+    draw_recorder_->WaitIdle();
+  }
   auto& pass = pending_passes_.emplace_back(*vulkan_device_, vma_allocator_);
   const uint32_t shared_count = uint32_t(1) << translator_->GetSharedMemoryStorageBufferCountLog2();
   const size_t pipeline_count = pipelines_.size();
@@ -4530,7 +4681,20 @@ bool NativeCommandProcessor::RecordDraws(std::span<const FrameCommand> commands,
     upload_ops.clear();
     upload_barriers.clear();
   };
+  const auto [first_chunk, end_chunk] = FindRecordedChunks(commands, draw);
+  const bool execute_chunks = first_chunk != end_chunk;
+  bool texture_record_ops = !execute_chunks;
+  for (size_t i = first_chunk; i < end_chunk; ++i) {
+    const auto& job = draw_recorder_->job(i);
+    covered.width = std::max(covered.width, job.covered.width);
+    covered.height = std::max(covered.height, job.covered.height);
+    texture_record_ops |= job.texture_record_ops;
+  }
   for (const auto& command : commands) {
+    if (!texture_record_ops) {
+      // Everything this loop is for came with the chunks.
+      break;
+    }
     const auto& pass = pending_passes_[std::get<QueuedDraw>(command).pass_index];
     const VkExtent2D bounds = ComputeClippedDrawBounds(pass.scissor(), pass.viewport(),
                                                        pass.clip_disable(), pass.is_point());
@@ -4886,10 +5050,30 @@ bool NativeCommandProcessor::RecordDraws(std::span<const FrameCommand> commands,
                             0, 0, nullptr, 1, &barrier, 0, nullptr);
   }
   ++stats_.render_passes;
+  if (execute_chunks) {
+    rendering.flags |= VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;
+  }
   gpu_pass_timer_.BeginPass(draw.color_count ? GpuPass::kColor : GpuPass::kDepth);
   vk.vkCmdBeginRendering(command_buffer_, &rendering);
   DrawRenderState state;
   uint32_t recorded_draws = 0;
+  if (execute_chunks) {
+    execute_commands_scratch_.clear();
+    for (size_t i = first_chunk; i < end_chunk; ++i) {
+      const auto& job = draw_recorder_->job(i);
+      execute_commands_scratch_.push_back(job.commands);
+      recorded_draws += job.recorded;
+      stats_.draws_dropped += job.dropped;
+      stats_.pipeline_us += job.pipeline_wait_ns / 1000;
+      stats_.threaded_ns += job.record_ns;
+    }
+    stats_.threaded_draws += recorded_draws;
+    stats_.threaded_chunks += end_chunk - first_chunk;
+    cmd_execute_commands_(command_buffer_, uint32_t(execute_commands_scratch_.size()),
+                          execute_commands_scratch_.data());
+    // The chunks hold every draw of the run.
+    commands = {};
+  }
   // A frame that never reaches IssueSwap still starts with a fresh budget on the next guest
   // frame; a mid-frame flush of the same frame keeps what it has already used.
   if (guest_frame_count() != pipeline_wait_budget_frame_) {
@@ -5469,6 +5653,9 @@ size_t NativeCommandProcessor::RecordPending() {
   if (time_record) {
     record_start = std::chrono::steady_clock::now();
   }
+  // The thread can start on the last chunk while everything before it is recorded.
+  CloseDrawChunk();
+  recorded_chunk_cursor_ = 0;
   // Clear the fallback textures and move them to the shader-read layout once,
   // before any draw that may sample them.
   texture_cache_->RecordNullTextureInitialization(command_buffer_);
@@ -5611,6 +5798,10 @@ size_t NativeCommandProcessor::RecordPending() {
     }
   }
   FlushAllDeferredClears();
+  if (draw_recorder_) {
+    // Chunks nobody used too: what follows may move or drop their passes.
+    draw_recorder_->WaitIdle();
+  }
   if (time_record) {
     stats_.record_us += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
                                      std::chrono::steady_clock::now() - record_start)
@@ -5682,6 +5873,10 @@ bool NativeCommandProcessor::SubmitCommands() {
   }
   frame.commands.swap(pending_);
   frame.passes.swap(pending_passes_);
+  if (draw_recorder_) {
+    // The slot was retired before this frame was recorded, so its old command buffers are free.
+    draw_recorder_->Submitted(frame.recorded);
+  }
   frame.texture_ops.swap(pending_texture_ops_);
   frame.kept_textures.swap(pending_kept_textures_);
   frame.kept_images.swap(pending_kept_images_);
@@ -5730,6 +5925,7 @@ void NativeCommandProcessor::AbandonRecording() {
     }
   }
   FreeResolveDescriptors(pending_);
+  DiscardRecordedChunks();
   pending_.clear();
   pending_passes_.clear();
   deferred_clears_.clear();
