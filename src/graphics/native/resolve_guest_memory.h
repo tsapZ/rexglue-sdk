@@ -48,6 +48,23 @@ inline bool TiledResolve32Fits(std::span<uint8_t> guest, uint32_t pitch,
                                                    pitch, 2) <= guest.size();
 }
 
+// A range of guest bytes, from a tiled 32-bit texture's address on.
+struct TiledRows {
+  size_t offset = 0;
+  size_t size = 0;
+};
+
+// The bytes of `rect` if it covers whole rows of tiles, so every byte of them is one of its texels;
+// empty otherwise.
+inline TiledRows WholeTileRows32bpp(uint32_t pitch, const ResolveRectangle& rect) {
+  if (!pitch || !rect.height || rect.x || ((rect.width | rect.y | rect.height) & 31) ||
+      rect.width != ((pitch + 31) & ~UINT32_C(31))) {
+    return {};
+  }
+  const size_t row_size = size_t(rect.width >> 5) << 12;
+  return {(rect.y >> 5) * row_size, (rect.height >> 5) * row_size};
+}
+
 // Writes rect's texels, texel_at(x, y) relative to the rectangle, as tiled 32-bit words, one at a
 // time (the reference the faster stores below are tested against).
 template <typename TexelAt>

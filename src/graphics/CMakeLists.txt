@@ -182,6 +182,7 @@ if(REXGLUE_BUILD_NATIVE_GPU)
         native/depth_resolve.cpp
         native/draw_pass.cpp
         native/draw_recorder.cpp
+        native/resolve_converter.cpp
         native/gpu_pass_timer.cpp
         native/index_cache.cpp
         native/output_gamma.cpp

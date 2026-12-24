@@ -85,6 +85,13 @@ REXCVAR_DEFINE_BOOL(native_reuse_pass_memory, false, "GPU/Native",
                     "Use the same memory for the draws of every frame when nothing of the last one "
                     "is needed any more")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+// Spyro's Adventure reads a 1280x704 depth resolve every frame. Packing and tiling its 900000
+// texels was done on the command processor thread, in the middle of the frame, though the copy is
+// there long before the frame it belongs to asks for it.
+REXCVAR_DEFINE_BOOL(native_threaded_resolve_store, false, "GPU/Native",
+                    "Convert the resolves the game's CPU reads on a second thread as soon as the "
+                    "GPU is done with them")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 // The default backend keeps the viewport the same way.
 REXCVAR_DEFINE_BOOL(native_keep_viewport, false, "GPU/Native",
                     "Compute the host viewport only when a register it depends on changed")
@@ -584,6 +591,7 @@ void NativeCommandProcessor::FrameStats::Add(const FrameStats& other) {
   registers_written += other.registers_written;
   copies += other.copies;
   resolve_store_ticks += other.resolve_store_ticks;
+  resolves_converted += other.resolves_converted;
   watch_arm_ticks += other.watch_arm_ticks;
   submit_ns += other.submit_ns;
   guest_waits.ring_ns += other.guest_waits.ring_ns;
@@ -708,13 +716,14 @@ void NativeCommandProcessor::LogDrawCost(const FrameStats& stats, uint64_t frame
   REXGPU_INFO(
       "Native Vulkan packets (frame {}), per frame: {:.0f} register writes with {:.0f} registers, "
       "{:.1f} waits for commands, {:.1f} waits in packets, {:.1f} copies, {:.3f} ms writing "
-      "resolves to guest memory, {:.3f} ms setting write watches; per 100 draws: {:.0f} "
+      "resolves to guest memory ({:.1f} converted ahead), {:.3f} ms setting write watches; per 100 draws: {:.0f} "
       "with the pipeline of the draw before, {:.0f} pipelines and {:.0f} texture sets not in the "
       "small table; {} bytes per pass, {} per command",
       frame, double(stats.register_writes) / frames, double(stats.registers_written) / frames,
       double(stats.guest_waits.ring_count) / frames,
       double(stats.guest_waits.packet_count) / frames, double(stats.copies) / frames,
       double(stats.resolve_store_ticks) * ns_per_tick / 1e6 / frames,
+      double(stats.resolves_converted) / frames,
       double(stats.watch_arm_ticks) * ns_per_tick / 1e6 / frames,
       double(stats.pipelines_repeated) * 100.0 / draws,
       double(stats.pipeline_map_lookups) * 100.0 / draws,
@@ -809,6 +818,8 @@ void NativeCommandProcessor::ShutdownContext() {
   const VkDevice device = vulkan_device_->device();
   WaitForAllSubmissions();
   DestroyMemexportReadbacks();
+  resolve_converter_.reset();
+  resolve_converter_failed_ = false;
   if (frame_timing_.is_open()) {
     frame_timing_.close();
   }
@@ -2232,6 +2243,7 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   const RegisterFile& regs = *register_file_;
   const auto mode = regs.Get<reg::RB_MODECONTROL>().edram_mode;
   if (mode == xenos::EdramMode::kCopy) {
+    StartResolveConversions();
     if (!debug_stats_enabled_) {
       return IssueCopy();
     }
@@ -4182,6 +4194,9 @@ void NativeCommandProcessor::MergeSegmentToGuest(const MemexportTracker::OwnedSe
 
 void NativeCommandProcessor::DestroyMemexportReadbacks() {
   // The delayed resolve readbacks' slots too (commands still holding one keep it alive).
+  if (resolve_converter_) {
+    resolve_converter_->WaitIdle();
+  }
   resolve_readbacks_.clear();
   if (!vulkan_device_) {
     memexport_readbacks_.clear();
@@ -4693,6 +4708,110 @@ bool NativeCommandProcessor::StoreResolvePixels(uint32_t address, uint32_t end, 
   return stored;
 }
 
+void NativeCommandProcessor::StartResolveConversions() {
+  if (resolve_readbacks_.empty() || resolve_converter_failed_ ||
+      !REXCVAR_GET(native_threaded_resolve_store)) {
+    return;
+  }
+  const uint64_t completed = PollCompletedSubmission();
+  for (auto& [address, entry] : resolve_readbacks_) {
+    // The one the next resolve to the address stores, unless a newer one is done by then.
+    ResolveReadbackSlot* newest = nullptr;
+    for (const auto& slot : entry.slots) {
+      if (slot->submission_written > entry.stored_submission &&
+          slot->submission_written <= completed &&
+          (!newest || slot->submission_written > newest->submission_written)) {
+        newest = slot.get();
+      }
+    }
+    if (!newest || newest->conversion_submission == newest->submission_written) {
+      continue;
+    }
+    newest->conversion_submission = newest->submission_written;
+    const TiledRows rows = WholeTileRows32bpp(newest->pitch, newest->rect);
+    const uint32_t guest_width = newest->extent.width / std::max(newest->scale_x, 1u);
+    const auto pixels = newest->pixels ? newest->pixels->MapRecorded() : std::span<const uint8_t>{};
+    if (!rows.size || guest_width != newest->rect.width || pixels.empty() ||
+        address + uint64_t(rows.offset) + rows.size > newest->end) {
+      // Left to the resolve that stores it.
+      continue;
+    }
+    if (!resolve_converter_) {
+      auto converter = std::make_unique<ResolveConverter>();
+      if (!converter->Initialize()) {
+        REXGPU_WARN("Native Vulkan: could not start the thread for resolves");
+        resolve_converter_failed_ = true;
+        return;
+      }
+      resolve_converter_ = std::move(converter);
+    }
+    if (newest->conversion) {
+      resolve_converter_->Wait(*newest->conversion);
+    }
+    auto conversion = std::make_shared<ResolveConversion>();
+    if (newest->conversion) {
+      conversion->guest = std::move(newest->conversion->guest);
+    }
+    conversion->submission = newest->submission_written;
+    conversion->pixels = pixels;
+    const auto stencil =
+        newest->stencil ? newest->stencil->MapRecorded() : std::span<const uint8_t>{};
+    if (stencil.size() == size_t(newest->extent.width) * newest->extent.height) {
+      conversion->stencil = stencil;
+    }
+    conversion->stencil_width = newest->extent.width;
+    conversion->scale_x = newest->scale_x;
+    conversion->scale_y = newest->scale_y;
+    conversion->pitch = newest->pitch;
+    conversion->width = newest->rect.width;
+    conversion->height = newest->rect.height;
+    conversion->endian = newest->endian;
+    conversion->depth = newest->depth;
+    conversion->float_depth = newest->float_depth;
+    conversion->rows = rows;
+    newest->conversion = conversion;
+    resolve_converter_->Push(std::move(conversion));
+  }
+}
+
+bool NativeCommandProcessor::StoreConvertedResolve(uint32_t address,
+                                                   const ResolveReadbackSlot& slot) {
+  if (!slot.conversion || slot.conversion->submission != slot.submission_written) {
+    return false;
+  }
+  const ResolveConversion& conversion = *slot.conversion;
+  resolve_converter_->Wait(conversion);
+  if (!conversion.converted) {
+    return false;
+  }
+  const auto access = memory_->GetPhysicalHeap()->QueryRangeAccess(address, slot.end - 1);
+  if (access != memory::PageAccess::kReadWrite && access != memory::PageAccess::kExecuteReadWrite) {
+    // As StoreResolvePixels.
+    return true;
+  }
+  if (REXCVAR_GET(native_check_kept_state)) {
+    std::vector<uint8_t> fresh(slot.end - address);
+    const bool stored =
+        conversion.depth
+            ? StoreTiledResolveDepth(fresh, slot.pitch, slot.rect, slot.endian, conversion.pixels,
+                                     slot.float_depth, conversion.stencil, slot.extent.width,
+                                     slot.scale_x, slot.scale_y)
+            : StoreTiledResolveRgba8(fresh, slot.pitch, slot.rect, slot.endian, conversion.pixels);
+    if (!CheckKeptState(stored && std::memcmp(fresh.data() + conversion.rows.offset,
+                                              conversion.guest.data(), conversion.rows.size) == 0,
+                        "converted resolve")) {
+      return false;
+    }
+  }
+  std::memcpy(memory_->TranslatePhysical(address) + conversion.rows.offset,
+              conversion.guest.data(), conversion.rows.size);
+  // As StoreResolvePixels: written past the watches.
+  texture_cache_->InvalidateTextures(address, slot.end - address);
+  InvalidateSharedVertices(address, slot.end - address);
+  ++stats_.resolves_converted;
+  return true;
+}
+
 bool NativeCommandProcessor::QueueResolveReadback(const draw_util::ResolveInfo& copy,
                                                   uint32_t address, uint32_t pitch,
                                                   const QueuedResolve& resolve, uint32_t scale_x,
@@ -4730,11 +4849,13 @@ bool NativeCommandProcessor::QueueResolveReadback(const draw_util::ResolveInfo& 
     const auto mapped = newest->pixels ? newest->pixels->MapRecorded() : std::span<const uint8_t>{};
     if (!mapped.empty()) {
       const uint64_t store_start = debug_stats_enabled_ ? ProfileTicks() : 0;
-      const auto stencil =
-          newest->stencil ? newest->stencil->MapRecorded() : std::span<const uint8_t>{};
-      StoreResolvePixels(address, newest->end, newest->pitch, newest->rect, newest->endian,
-                         newest->extent, newest->scale_x, newest->scale_y, newest->depth,
-                         newest->float_depth, mapped, stencil);
+      if (!StoreConvertedResolve(address, *newest)) {
+        const auto stencil =
+            newest->stencil ? newest->stencil->MapRecorded() : std::span<const uint8_t>{};
+        StoreResolvePixels(address, newest->end, newest->pitch, newest->rect, newest->endian,
+                           newest->extent, newest->scale_x, newest->scale_y, newest->depth,
+                           newest->float_depth, mapped, stencil);
+      }
       if (debug_stats_enabled_) {
         stats_.resolve_store_ticks += ProfileTicks() - store_start;
       }
@@ -4754,6 +4875,10 @@ bool NativeCommandProcessor::QueueResolveReadback(const draw_util::ResolveInfo& 
       return true;
     }
     slot = entry.slots.emplace_back(std::make_shared<ResolveReadbackSlot>());
+  }
+  if (slot->conversion) {
+    // Its buffers are about to change.
+    resolve_converter_->Wait(*slot->conversion);
   }
   const bool scaled = scale_x > 1 || scale_y > 1;
   if (!guest_extent.width || !guest_extent.height || (scaled && !cmd_blit_image_)) {

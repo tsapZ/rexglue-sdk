@@ -963,6 +963,41 @@ TEST_CASE("Native index cache recycles the chunk with the least live data", "[gp
   CHECK_FALSE(native::PickIndexChunkToDrain(std::vector<IndexChunkUse>{}).has_value());
 }
 
+TEST_CASE("Native resolves of whole tile rows are contiguous in guest memory", "[gpu][native]") {
+  using namespace native;
+  const auto texel = [](uint32_t x, uint32_t y) { return (y << 16) | x | 0x80000000u; };
+  for (const uint32_t pitch : {32u, 96u, 100u, 1280u}) {
+    const uint32_t width = (pitch + 31) & ~31u;
+    for (const uint32_t y : {0u, 32u, 96u}) {
+      const ResolveRectangle rect{0, y, width, 64};
+      const TiledRows rows = WholeTileRows32bpp(pitch, rect);
+      REQUIRE(rows.size == size_t(width) * 64 * 4);
+      // The ones a pitch that is no multiple of a tile can have fail the store itself.
+      if (width != pitch) {
+        continue;
+      }
+      std::vector<uint8_t> whole(size_t(width) * 192 * 4);
+      std::vector<uint8_t> part(rows.size);
+      REQUIRE(StoreTiledResolve32(whole, pitch, rect, xenos::Endian128::k8in32, texel));
+      REQUIRE(StoreTiledResolve32(part, pitch, {0, 0, width, 64}, xenos::Endian128::k8in32, texel));
+      CHECK(std::memcmp(whole.data() + rows.offset, part.data(), rows.size) == 0);
+      // Nothing outside of them was written, and nothing in them left out.
+      bool right = true;
+      for (size_t i = 0; i < whole.size(); i += 4) {
+        uint32_t word;
+        std::memcpy(&word, whole.data() + i, 4);
+        right &= (word != 0) == (i >= rows.offset && i < rows.offset + rows.size);
+      }
+      CHECK(right);
+    }
+  }
+  CHECK(WholeTileRows32bpp(1280, {0, 0, 1280, 720}).size == 0);
+  CHECK(WholeTileRows32bpp(1280, {0, 16, 1280, 64}).size == 0);
+  CHECK(WholeTileRows32bpp(1280, {32, 0, 1248, 64}).size == 0);
+  CHECK(WholeTileRows32bpp(1280, {0, 0, 640, 64}).size == 0);
+  CHECK(WholeTileRows32bpp(0, {0, 0, 0, 0}).size == 0);
+}
+
 TEST_CASE("Native fetch constant pairs match a pair-by-pair oracle", "[gpu][native]") {
   using namespace native;
   const std::vector<FetchPairs> masks{

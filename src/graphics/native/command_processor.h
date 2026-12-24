@@ -37,6 +37,7 @@
 #include "output_gamma.h"
 #include "pipeline_creation.h"
 #include "pipeline_storage.h"
+#include "resolve_converter.h"
 #include "shared_vertex_memory.h"
 #include "target_cache.h"
 #include "texture_cache.h"
@@ -161,6 +162,11 @@ class NativeCommandProcessor : public CommandProcessor {
     uint32_t scale_y = 1;
     bool depth = false;
     bool float_depth = false;
+    // With native_threaded_resolve_store: the slot's copy being made ready for guest memory. Reads
+    // the buffers above, so they must not change before it is done.
+    std::shared_ptr<ResolveConversion> conversion;
+    // The copy it was started for, or that cannot be converted ahead.
+    uint64_t conversion_submission = 0;
   };
   struct QueuedResolveReadback {
     std::shared_ptr<ResolveReadbackSlot> slot;
@@ -544,6 +550,8 @@ class NativeCommandProcessor : public CommandProcessor {
     // The copies among the draws. In their time: writing a resolve the guest reads into its memory.
     uint64_t copies = 0;
     uint64_t resolve_store_ticks = 0;
+    // The ones converted on the other thread.
+    uint64_t resolves_converted = 0;
     // Setting write watches, which is a protection change each. For copies, textures and vertices.
     uint64_t watch_arm_ticks = 0;
     // Ending and submitting the command buffer.
@@ -627,6 +635,12 @@ class NativeCommandProcessor : public CommandProcessor {
   };
   static constexpr size_t kMaxResolveReadbackSlots = 4;
   std::unordered_map<uint32_t, ResolveReadbackEntry> resolve_readbacks_;
+  std::unique_ptr<ResolveConverter> resolve_converter_;
+  bool resolve_converter_failed_ = false;
+  // Hands the copies the GPU has finished since the last call to the converter.
+  void StartResolveConversions();
+  // Copies the slot's converted bytes to guest memory; false if there are none for its copy.
+  bool StoreConvertedResolve(uint32_t address, const ResolveReadbackSlot& slot);
   // Guest bytes whose newest memexport output is still only on the GPU.
   MemexportTracker memexport_gpu_newer_;
   // Guest ranges each texture fetch constant covers, for SyncMemexportForDraw. Keyed by the six
