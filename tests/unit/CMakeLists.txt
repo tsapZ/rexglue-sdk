@@ -44,11 +44,14 @@ if(REXGLUE_USE_VULKAN)
         graphics/native_draw_test.cpp
         graphics/native_pipeline_creation_test.cpp
         graphics/native_pipeline_storage_test.cpp
+        graphics/native_texture_patches_test.cpp
         # The pipeline creation queue and job state are pure thread code. The Vulkan call itself
         # only runs through the queue's creator callback.
         ${PROJECT_SOURCE_DIR}/src/graphics/native/pipeline_creation.cpp
         # File handling only.
         ${PROJECT_SOURCE_DIR}/src/graphics/native/pipeline_storage.cpp
+        # The CPU side of texture patches.
+        ${PROJECT_SOURCE_DIR}/src/graphics/native/texture_patches.cpp
     )
     # renderdoc_app.h, through the Vulkan device header pipeline_creation.cpp includes; not
     # installed on Windows.

@@ -25,6 +25,7 @@
 namespace rex::graphics::native {
 
 class DepthResolve;
+struct PatchedLevels;
 
 // Decoded guest texture uploaded to a device-local image that survives across
 // draws and frames. Owned through shared_ptr so draws keep it alive while their
@@ -56,6 +57,11 @@ struct CachedTexture {
   std::array<uint64_t, kTextureCubeArrayLayers> resolved_face_versions{};
   // Resolve version last copied into a cached cropped 2D GPU resolve.
   uint64_t resolved_crop_version = 0;
+  // Texture patches: the hash of the guest's top level (0 when it wasn't looked at), and for an
+  // image made from a patch its texels until they are uploaded.
+  uint64_t patch_hash = 0;
+  bool patched = false;
+  std::shared_ptr<const PatchedLevels> patched_levels;
   uint64_t last_use_submission = 0;
   uint64_t last_keepalive_submission = 0;
   // Keyed by format (UNORM and SNORM views share MUTABLE_FORMAT images),

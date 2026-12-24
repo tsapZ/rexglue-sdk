@@ -5162,6 +5162,7 @@ void NativeCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t width,
   LogGpuWait();
   if (texture_cache_) {
     texture_cache_->TrimResolveImages();
+    texture_cache_->UpdatePatchedTextures();
     texture_cache_->LimitMemory();
   }
   auto* presenter = graphics_system_->presenter();

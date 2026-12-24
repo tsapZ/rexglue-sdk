@@ -7,6 +7,7 @@
 
 #include <rex/graphics/flags.h>
 #include <rex/graphics/pipeline/texture/util.h>
+#include <rex/graphics/texture_patch.h>
 #include <rex/logging.h>
 #include <rex/ui/vulkan/util.h>
 
@@ -57,6 +58,7 @@ void UnpackTexel(const TextureFormatInfo& info, bool is_signed, const uint8_t* g
 NativeTextureCache::~NativeTextureCache() {
   // Draws still referencing cached textures hold their own shared pointers.
   cached_textures_.clear();
+  patched_textures_.clear();
   resolved_cubes_.clear();
   resolved_crops_.clear();
   resolved_images_.clear();
@@ -82,6 +84,7 @@ void NativeTextureCache::InvalidateAll() {
   // cleared them may have been abandoned before it was submitted.
   null_textures_initialized_ = false;
   cached_textures_.clear();
+  patched_textures_.clear();
   texture_evictions_.clear();
   for (auto& bucket : texture_buckets_) {
     bucket.clear();
@@ -534,11 +537,20 @@ bool NativeTextureCache::ReadTextures(const SpirvShader& shader, bool vertex, Dr
                 sizeof(raw_dwords));
     // The non_seamless_cube_map setting goes into the sampler too, so toggling it at run time
     // must not hit samplers made with the old setting.
+    // A patched texture has mips of its own, more than the guest's fetch constant knows.
+    bool patched = false;
+    if (!patched_textures_.empty()) {
+      for (const uint32_t ti_idx : {slot * 2, slot * 2 + 1}) {
+        const int index = input.texture_indices[ti_idx];
+        patched |= index >= 0 && input.textures[index].cached_texture &&
+                   input.textures[index].cached_texture->patched;
+      }
+    }
     const uint32_t overrides = uint32_t(sampler.min_filter) |
                                (uint32_t(sampler.mag_filter) << 4) |
                                (uint32_t(sampler.mip_filter) << 8) |
                                (uint32_t(sampler.aniso_filter) << 12) |
-                               (non_seamless_cube_map << 16);
+                               (non_seamless_cube_map << 16) | (uint32_t(patched) << 17);
     uint64_t sh = (uint64_t(raw_dwords[0]) | (uint64_t(raw_dwords[1]) << 32)) * 0x9E3779B97F4A7C15ull;
     sh ^= (uint64_t(raw_dwords[2]) | (uint64_t(raw_dwords[3]) << 32)) * 0xBF58476D1CE4E5B9ull;
     sh ^= (uint64_t(raw_dwords[4]) | (uint64_t(raw_dwords[5]) << 32)) * 0x94D049BB133111EBull;
@@ -577,7 +589,9 @@ bool NativeTextureCache::ReadTextures(const SpirvShader& shader, bool vertex, Dr
     // LOD bias is applied by the translated shader, so mipLodBias stays 0.
     const bool base_map = mip_filter == xenos::TextureFilter::kBaseMap;
     out.min_lod = float(mip_min);
-    out.max_lod = base_map ? out.min_lod + 0.25f : float(mip_max);
+    out.max_lod = base_map  ? out.min_lod + 0.25f
+                  : patched ? VK_LOD_CLAMP_NONE
+                            : float(mip_max);
     const auto aniso = sampler.aniso_filter == xenos::AnisoFilter::kUseFetchConst
                            ? fetch.aniso_filter
                            : sampler.aniso_filter;
@@ -1283,6 +1297,141 @@ void NativeTextureCache::TrimResolveImages() {
   }
 }
 
+std::shared_ptr<CachedTexture> NativeTextureCache::CreateCachedTexture(
+    const VkImageCreateInfo& image_info) {
+  auto texture = std::make_shared<CachedTexture>();
+  texture->device = &device_;
+  texture->allocator = allocator_;
+  texture->view_purger = view_purger_;
+  texture->level_count = image_info.mipLevels;
+  texture->mutable_format = (image_info.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) != 0;
+  texture->last_use_submission = clock_.next;
+  if (!CreateDeviceImage(device_, allocator_, image_info, texture->image, texture->memory,
+                         texture->allocation)) {
+    return {};
+  }
+  VkMemoryRequirements requirements{};
+  device_.functions().vkGetImageMemoryRequirements(device_.device(), texture->image, &requirements);
+  texture->memory_size = requirements.size;
+  return texture;
+}
+
+bool NativeTextureCache::ApplyKnownPatch(const xenos::xe_gpu_texture_fetch_t& fetch,
+                                         const GuestTextureKey& key,
+                                         const texture_util::TextureGuestLayout& layout,
+                                         CachedTextureEntry& entry) {
+  CachedTexture& texture = *entry.texture;
+  const auto family = GetPatchFamily(key.format);
+  if (!family || !texture.base_length || !layout.base.row_pitch_bytes) {
+    return false;
+  }
+  auto linear = LinearTopLevel(ReadGuestPhysical(memory_, texture.base_start, texture.base_length),
+                               *family, key.width, key.height, layout.base.row_pitch_bytes,
+                               fetch.tiled != 0, fetch.endianness);
+  if (linear.empty()) {
+    return false;
+  }
+  const uint64_t hash = TexturePatchHash(linear, *family, key.width, key.height);
+  // Kept without a patch too: a refresh looks at the texture again.
+  texture.patch_hash = hash;
+  if (!HasTexturePatch(hash)) {
+    return false;
+  }
+  if (const auto known = patched_textures_.find(key);
+      known != patched_textures_.end() && known->second->patch_hash == hash &&
+      known->second->uploaded) {
+    // The same key covers the same guest bytes, so the entry's place in the buckets stays right.
+    entry.texture = known->second;
+    entry.texture->last_use_submission = clock_.next;
+    return true;
+  }
+  patch_workers_.Queue(
+      {key, hash, *family, key.width, key.height, patch_generation_, std::move(linear)});
+  return false;
+}
+
+void NativeTextureCache::UpdatePatchedTextures() {
+  if (!HasTexturePatches()) {
+    return;
+  }
+  if (const uint32_t generation = TexturePatchGeneration(); generation != patch_generation_) {
+    patch_generation_ = generation;
+    std::vector<GuestTextureKey> victims;
+    std::vector<const CachedTextureEntry*> entries;
+    for (const auto& [key, entry] : cached_textures_) {
+      if (entry.texture->patch_hash && RefreshesTexturePatch(entry.texture->patch_hash)) {
+        victims.push_back(key);
+        entries.push_back(&entry);
+      }
+    }
+    std::erase_if(patched_textures_, [](const auto& patched) {
+      return RefreshesTexturePatch(patched.second->patch_hash);
+    });
+    EraseTextures(victims, entries);
+    REXGPU_INFO("Texture patches: {} texture(s) load again for their patches", victims.size());
+  }
+  for (PatchResult& result : patch_workers_.TakeReady()) {
+    // The texture may have gone since, or hold other data.
+    const auto found = cached_textures_.find(result.key);
+    if (found == cached_textures_.end() || found->second.texture->patched ||
+        found->second.texture->patch_hash != result.hash) {
+      continue;
+    }
+    // Made before a refresh: the texture was queued again since, and this older picture would win.
+    if (result.generation != patch_generation_ && RefreshesTexturePatch(result.hash)) {
+      continue;
+    }
+    const CachedTexture& guest = *found->second.texture;
+    const PatchedLevels& levels = result.levels;
+    const uint32_t max_size = device_.properties().maxImageDimension2D;
+    VkImageCreateInfo image{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    image.imageType = VK_IMAGE_TYPE_2D;
+    image.format = GetTextureFormatInfo(result.key.format).format;
+    image.extent = {levels.width, levels.height, 1};
+    image.mipLevels = uint32_t(levels.levels.size());
+    image.arrayLayers = 1;
+    image.samples = VK_SAMPLE_COUNT_1_BIT;
+    image.tiling = VK_IMAGE_TILING_OPTIMAL;
+    image.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    image.flags = guest.mutable_format ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0;
+    auto patched = levels.width <= max_size && levels.height <= max_size
+                       ? CreateCachedTexture(image)
+                       : nullptr;
+    if (!patched) {
+      REXGPU_WARN("Texture replacement: no {}x{} image for the patch of {:016X}", levels.width,
+                  levels.height, result.hash);
+      continue;
+    }
+    patched->base_start = guest.base_start;
+    patched->base_length = guest.base_length;
+    patched->mip_start = guest.mip_start;
+    patched->mip_length = guest.mip_length;
+    patched->patch_hash = result.hash;
+    patched->patched = true;
+    ++patches_applied_;
+    if (patches_applied_ <= 20 || patches_applied_ % 100 == 0) {
+      REXGPU_INFO("Texture replacement: {:016X}.dds ({}x{} -> {}x{}, {} mips, {:.1f} ms), {} so far",
+                  result.hash, result.guest_width, result.guest_height, levels.width, levels.height,
+                  levels.levels.size(), double(result.make_us) / 1000.0, patches_applied_);
+    }
+    patched->patched_levels = std::make_shared<const PatchedLevels>(std::move(result.levels));
+    // Raw fetch slots hold views of the guest's texture. Draws already read keep it alive.
+    const CachedTextureEntry* const changed = &found->second;
+    InvalidateRawFetchEntries({&changed, 1});
+    found->second.texture = patched;
+    patched_textures_[result.key] = std::move(patched);
+  }
+  std::erase_if(patched_textures_, [this](const auto& known) {
+    CachedTexture& texture = *known.second;
+    if (texture.uploaded) {
+      texture.patched_levels.reset();
+    }
+    // Used by nothing but this map: no entry, no draw, no submission in flight.
+    return known.second.use_count() == 1 &&
+           texture.last_use_submission + kPatchedTextureKeepSubmissions < clock_.next;
+  });
+}
+
 template <typename EntryMap, typename Key, typename OnCreated>
 std::shared_ptr<CachedTexture> NativeTextureCache::GetOrCreateCachedTexture(
     EntryMap& cache, size_t max_entries, const Key& key, const VkImageCreateInfo& image_info,
@@ -1318,21 +1467,11 @@ std::shared_ptr<CachedTexture> NativeTextureCache::GetOrCreateCachedTexture(
   if (cache.size() >= max_entries) {
     return {};
   }
-  auto entry = std::make_shared<CachedTexture>();
-  entry->device = &device_;
-  entry->allocator = allocator_;
-  entry->view_purger = view_purger_;
-  entry->level_count = image_info.mipLevels;
-  entry->mutable_format = (image_info.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) != 0;
-  entry->last_use_submission = clock_.next;
-  if (!CreateDeviceImage(device_, allocator_, image_info, entry->image, entry->memory,
-                         entry->allocation)) {
+  auto entry = CreateCachedTexture(image_info);
+  if (!entry) {
     failed = true;
     return {};
   }
-  VkMemoryRequirements requirements{};
-  device_.functions().vkGetImageMemoryRequirements(device_.device(), entry->image, &requirements);
-  entry->memory_size = requirements.size;
   on_created(*entry);
   auto [inserted, _] = cache.emplace(key, CachedTextureEntry{entry, clock_.next});
   if (entry_out) {
@@ -1723,6 +1862,23 @@ bool NativeTextureCache::ReadTexture(const SlotSubresourceCache& slot_info, Draw
       }
       return true;
     }
+    if (entry_ref->patched_levels) {
+      const PatchedLevels& levels = *entry_ref->patched_levels;
+      const VkImageView image_view = entry_ref->GetOrCreateView(texture.view_type, texture.format,
+                                                                texture.swizzle, view_layers);
+      if (image_view == VK_NULL_HANDLE) {
+        return false;
+      }
+      // Only the upload uses the size here; shaders get the guest's from the fetch constant.
+      texture.width = levels.width;
+      texture.height = levels.height;
+      texture.level_count = entry_ref->level_count;
+      texture.levels = levels.levels;
+      texture.cached_texture = KeepTextureAlive(entry_ref);
+      texture.cached_view = image_view;
+      texture.upload_cached = true;
+      return true;
+    }
     entry = entry_ref;
   }
 
@@ -1825,7 +1981,18 @@ bool NativeTextureCache::ReadTexture(const SlotSubresourceCache& slot_info, Draw
     }
   }
 
-  const bool upload = !entry || !entry->uploaded;
+  bool upload = !entry || !entry->uploaded;
+  // Before the guest's texels are read: a patch made for the same data a moment ago needs none.
+  if (upload && entry && !cube && !is_3d && texture.array_layers == 1 && !signed_variant &&
+      !entry->patch_hash && IsPatchCandidate(key.format, key.width, key.height)) {
+    if (const auto created = cached_textures_.find(key);
+        created != cached_textures_.end() &&
+        ApplyKnownPatch(fetch, key, layout, created->second)) {
+      entry = created->second.texture;
+      texture.level_count = entry->level_count;
+      upload = false;
+    }
+  }
   if (upload && !DecodeTextureLevels(fetch, info, layout, address, mip_page, signed_variant,
                                      texture, uploads, submission)) {
     return false;

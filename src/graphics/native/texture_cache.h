@@ -20,6 +20,7 @@
 
 #include "color_image.h"
 #include "draw_pass.h"
+#include "texture_patches.h"
 
 namespace rex::graphics::native {
 
@@ -112,6 +113,9 @@ class NativeTextureCache {
   // Once a second at a guest swap: frees the textures that weren't used for longest while the
   // cache takes more memory than its limits.
   void LimitMemory();
+  // Once a frame: puts the textures finished patches made in the place of the guest's, and reads
+  // the patched ones again after a RefreshTexturePatches.
+  void UpdatePatchedTextures();
   void ClearSamplers();
   void PruneResolvedDependents();
   // An image for a resolve's destination, with undefined contents: one that an earlier resolve left
@@ -236,6 +240,14 @@ class NativeTextureCache {
                                                           OnCreated&& on_created, bool& failed,
                                                           CachedTextureEntry** entry_out = nullptr);
 
+  // An image for a cached texture, without texels; null if it can't be made.
+  std::shared_ptr<CachedTexture> CreateCachedTexture(const VkImageCreateInfo& image_info);
+  // Called with a texture whose guest data was just read into `entry`. If a patch is registered for
+  // it, true with `entry` holding the texture the patch made for the same data a moment ago, else
+  // the patch is queued.
+  bool ApplyKnownPatch(const xenos::xe_gpu_texture_fetch_t& fetch, const GuestTextureKey& key,
+                       const texture_util::TextureGuestLayout& layout, CachedTextureEntry& entry);
+
   static constexpr uint32_t kBucketShift = 18;  // 256 KiB = 64 pages = 1 bitmap word
   static constexpr size_t kBucketCount = kPhysicalMemorySize >> kBucketShift;
 
@@ -311,6 +323,15 @@ class NativeTextureCache {
   std::unordered_map<ResolvedCubeKey, CachedTextureEntry, ResolvedCubeKeyHash> resolved_cubes_;
   std::unordered_map<ResolvedCropKey, CachedTextureEntry, ResolvedCropKeyHash> resolved_crops_;
   std::array<std::vector<const GuestTextureKey*>, kBucketCount> texture_buckets_;
+  // The textures made by patches. They outlive their entries in cached_textures_ for a moment: a
+  // guest write beside a texture drops its entry, and the same data read again needs no new patch.
+  std::unordered_map<GuestTextureKey, std::shared_ptr<CachedTexture>, GuestTextureKeyHash>
+      patched_textures_;
+  static constexpr uint64_t kPatchedTextureKeepSubmissions = 300;
+  uint32_t patch_generation_ = 0;
+  uint32_t patches_applied_ = 0;
+  // Last, so its threads end before anything else here goes.
+  TexturePatchWorkers patch_workers_;
   // Fixed-size bitsets; resolved_pages_ is read atomically from guest threads (ResolvedPagesWord).
   std::vector<uint64_t> cached_only_pages_;
   std::vector<uint64_t> resolved_pages_;
