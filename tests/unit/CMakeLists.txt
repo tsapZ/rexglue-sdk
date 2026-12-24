@@ -5,6 +5,7 @@ add_executable(unit_tests
     memory/heap_allocation_test.cpp
     memory/copy_and_swap_test.cpp
     memory/physical_release_race_test.cpp
+    memory/physical_alloc_invalidate_test.cpp
     kernel/object_table_test.cpp
     kernel/noncontroller_test.cpp
     core/cvar_test.cpp
