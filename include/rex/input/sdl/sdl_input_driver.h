@@ -84,8 +84,11 @@ class SDLInputDriver final : public InputDriver, public rex::ui::WindowListener 
     SteamCopyWatch watch;
     uint32_t fed_by = 0;
   };
-  // Pairs the entries again after one came, went or got its data from Steam.
-  void PairSteamCopiesLocked();
+  // Pairs the entries again after one came, went or got its data from Steam, or after presses that say the pairs are wrong
+  // (`pressed`). A device stays with the entry that feeds it, so nobody's player moves.
+  void PairSteamCopiesLocked(bool pressed = false);
+  // Any event of a controller, for SteamPresses.
+  void NoteSteamTouchLocked(const SDL_Event& event);
   ControllerState* PartnerOf(const ControllerState& controller);
   // Stands behind the entry that connected first, so the input system doesn't see it.
   bool IsBehindPartner(const ControllerState& controller);
@@ -129,6 +132,7 @@ class SDLInputDriver final : public InputDriver, public rex::ui::WindowListener 
   // Appended in connection order, never re-sorted, and unbounded: the
   // assignment decides how many the guest sees.
   std::vector<ControllerState> controllers_;
+  SteamPresses steam_presses_;
   std::mutex controllers_mutex_;
   std::mutex event_queue_mutex_;
   std::vector<SDL_Event> pending_events_;

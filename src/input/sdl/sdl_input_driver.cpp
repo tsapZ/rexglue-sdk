@@ -477,7 +477,9 @@ std::unique_lock<std::mutex> SDLInputDriver::DrainAndLock() {
   std::unique_lock<std::mutex> guard(controllers_mutex_);
   for (const auto& event : events) {
     ProcessEventLocked(event);
+    NoteSteamTouchLocked(event);
   }
+  PairSteamCopiesLocked(true);
   return guard;
 }
 
@@ -531,6 +533,7 @@ void SDLInputDriver::OnControllerDeviceAddedLocked(const SDL_Event& event) {
   UpdateXCapabilities(state);
   state.steam.instance = event.gdevice.which;
   state.fed_by = state.steam.instance;
+  state.steam.arrived_ms = SDL_NS_TO_MS(event.common.timestamp);
   ReadSteamData(controller, state.steam);
   // The lowest free number, not the list's length: a pad that comes back after a dropped connection gets the player it had
   // (InputSystem::RefreshDevices does the same with the guest user).
@@ -555,7 +558,56 @@ void SDLInputDriver::OnSteamDataLocked(const SDL_Event& event) {
   PairSteamCopiesLocked();
 }
 
-void SDLInputDriver::PairSteamCopiesLocked() {
+void SDLInputDriver::NoteSteamTouchLocked(const SDL_Event& event) {
+  // Only while there is a copy: nothing to tell apart without one.
+  if (std::none_of(controllers_.begin(), controllers_.end(), [](const ControllerState& c) { return c.steam.copy; })) {
+    return;
+  }
+  SDL_JoystickID which = 0;
+  bool pressed = false;
+  switch (event.type) {
+    case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+    case SDL_EVENT_GAMEPAD_BUTTON_UP:
+      which = event.gbutton.which;
+      pressed = event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN;
+      break;
+    case SDL_EVENT_GAMEPAD_AXIS_MOTION:
+      which = event.gaxis.which;
+      break;
+    case SDL_EVENT_JOYSTICK_BUTTON_DOWN:
+    case SDL_EVENT_JOYSTICK_BUTTON_UP:
+      which = event.jbutton.which;  // also one that is no gamepad button, but may have a job in Steam
+      break;
+    case SDL_EVENT_JOYSTICK_HAT_MOTION:
+      which = event.jhat.which;
+      break;
+    case SDL_EVENT_GAMEPAD_TOUCHPAD_DOWN:
+    case SDL_EVENT_GAMEPAD_TOUCHPAD_MOTION:
+    case SDL_EVENT_GAMEPAD_TOUCHPAD_UP:
+      which = event.gtouchpad.which;
+      break;
+    default:
+      return;
+  }
+  const auto idx = GetControllerIndexFromInstanceID(which);
+  if (!idx) {
+    return;
+  }
+  const X_INPUT_GAMEPAD& pad = controllers_[*idx].state.gamepad;
+  const bool held = PlayButtons(pad) || AnalogTouched(pad, 8000);
+  const uint32_t instance = controllers_[*idx].steam.instance;
+  const uint64_t now = SDL_NS_TO_MS(event.common.timestamp);
+  if (event.type == SDL_EVENT_GAMEPAD_AXIS_MOTION && !held) {
+    steam_presses_.Rest(instance, now);
+  } else {
+    steam_presses_.Touch(instance, held, pressed && PlayButtons(pad), now);
+  }
+}
+
+void SDLInputDriver::PairSteamCopiesLocked(bool pressed) {
+  if (pressed && !steam_presses_.Waiting()) {
+    return;
+  }
   std::vector<SteamPad> pads;
   for (const auto& controller : controllers_) {
     pads.push_back(controller.steam);
@@ -563,23 +615,115 @@ void SDLInputDriver::PairSteamCopiesLocked() {
       pads.back().copy = false;
     }
   }
-  PairSteamCopies(pads);
+  if (pressed && !steam_presses_.Settle(pads, SDL_GetTicks())) {
+    return;
+  }
+  PairSteamCopies(pads, steam_presses_.apart());
+  if (std::equal(pads.begin(), pads.end(), controllers_.begin(),
+                 [](const SteamPad& pad, const ControllerState& c) { return pad.partner == c.steam.partner; })) {
+    return;
+  }
+
+  // The devices the input system knows, and the entry that feeds each: the device goes where that entry goes.
+  struct Device {
+    uint32_t feeder = 0;
+    DeviceId id{};
+    KeystrokeState keystroke{};
+    X_INPUT_STATE state{};
+    bool is_active = false;
+    int player_light = 0;
+    bool taken = false;
+  };
+  std::vector<Device> devices;  // the first connected first
+  for (auto& controller : controllers_) {
+    if (!IsBehindPartner(controller)) {
+      devices.push_back({SourceOf(controller, false).steam.instance, controller.id, controller.keystroke, controller.state,
+                         controller.is_active, controller.player_light});
+    }
+  }
+  std::vector<uint32_t> before;
   for (size_t i = 0; i < pads.size(); ++i) {
-    const bool fresh = pads[i].partner && pads[i].partner != controllers_[i].steam.partner;
+    before.push_back(controllers_[i].steam.partner);
     controllers_[i].steam.partner = pads[i].partner;
-    if (!fresh || !IsBehindPartner(controllers_[i])) {
+  }
+  // Each changed one's own device first, then what is left for the rest: nobody gets a new device while an old one is free.
+  std::vector<Device*> goes_to(controllers_.size(), nullptr);
+  const auto changed = [&](size_t i) {
+    return controllers_[i].steam.partner != before[i] && !IsBehindPartner(controllers_[i]);
+  };
+  for (size_t i = 0; i < controllers_.size(); ++i) {
+    if (!changed(i) && !IsBehindPartner(controllers_[i])) {
+      for (Device& device : devices) {
+        device.taken |= device.id == controllers_[i].id;
+      }
+    }
+  }
+  for (const bool own : {true, false}) {
+    for (size_t i = 0; i < controllers_.size(); ++i) {
+      if (!changed(i) || goes_to[i]) {
+        continue;
+      }
+      const ControllerState* const other = PartnerOf(controllers_[i]);
+      const auto old = std::find_if(devices.begin(), devices.end(), [&](const Device& device) {
+        return !device.taken && (!own || device.feeder == controllers_[i].steam.instance ||
+                                 (other && device.feeder == other->steam.instance));
+      });
+      if (old != devices.end()) {
+        old->taken = true;
+        goes_to[i] = &*old;
+      }
+    }
+  }
+  for (size_t i = 0; i < controllers_.size(); ++i) {
+    if (!changed(i)) {
       continue;
     }
-    ControllerState& behind = controllers_[i];
-    ControllerState& front = *PartnerOf(behind);
-    front.watch = {};
-    behind.player_light = front.player_light;
-    SDL_SetGamepadPlayerIndex(behind.sdl, behind.player_light);
-    // The one that doesn't feed the pair from now on may still be shaking.
-    SDL_RumbleGamepad((front.steam.copy ? behind : front).sdl, 0, 0, 0);
-    REXLOG_INFO("SDL: device {} and device {} are one controller, the real one and Steam Input's copy: it plays as device "
-                "{}, with the layout made in Steam",
-                static_cast<uint64_t>(front.id), static_cast<uint64_t>(behind.id), static_cast<uint64_t>(front.id));
+    ControllerState& controller = controllers_[i];
+    ControllerState* const behind = PartnerOf(controller);
+    if (const Device* const old = goes_to[i]) {
+      controller.id = old->id;
+      controller.keystroke = old->keystroke;
+      controller.state.packet_number = old->state.packet_number;
+      controller.is_active = old->is_active;
+      controller.player_light = old->player_light;
+    } else {
+      // The other half of a pair that was none: a controller of its own from now on, as if it had just connected.
+      controller.id = AllocateDeviceId();
+      controller.keystroke = {};
+      controller.player_light = 0;
+      while (std::any_of(devices.begin(), devices.end(),
+                         [&](const Device& device) { return device.player_light == controller.player_light; })) {
+        ++controller.player_light;
+      }
+    }
+    controller.state_changed = true;
+    controller.watch = {};
+    SDL_SetGamepadPlayerIndex(controller.sdl, controller.player_light);
+    if (behind) {
+      behind->id = AllocateDeviceId();  // nobody asks for it; never the same as a device's
+      behind->player_light = controller.player_light;
+      behind->state_changed = true;
+      SDL_SetGamepadPlayerIndex(behind->sdl, behind->player_light);
+    }
+  }
+  for (size_t i = 0; i < controllers_.size(); ++i) {
+    ControllerState& real = controllers_[i];
+    if (pads[i].copy || pads[i].partner == before[i]) {
+      continue;
+    }
+    const uint64_t instance = real.steam.instance;
+    if (const ControllerState* const copy = PartnerOf(real)) {
+      steam_presses_.Paired(real.steam.instance, copy->steam.instance);
+      SDL_RumbleGamepad(real.sdl, 0, 0, 0);  // the copy shakes it from now on
+      const ControllerState& front = IsBehindPartner(real) ? *copy : real;
+      REXLOG_INFO("SDL: controllers {} and {} are one, the real one and Steam Input's copy: device {}, with the layout made "
+                  "in Steam{}",
+                  instance, copy->steam.instance, static_cast<uint64_t>(front.id),
+                  before[i] ? " (what they press says so)" : "");
+    } else if (pressed) {
+      REXLOG_INFO("SDL: controllers {} and {} are two, each was pressed alone: device {} is a controller of its own",
+                  instance, before[i], static_cast<uint64_t>(real.id));
+    }
   }
 }
 
@@ -649,6 +793,7 @@ void SDLInputDriver::OnControllerDeviceRemovedLocked(const SDL_Event& event) {
     partner->state_changed = true;
   }
   SDL_CloseGamepad(gone.sdl);
+  steam_presses_.Forget(gone.steam.instance);
   controllers_.erase(controllers_.begin() + static_cast<ptrdiff_t>(*idx));
   PairSteamCopiesLocked();
 
