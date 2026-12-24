@@ -43,6 +43,41 @@ REXCVAR_DEFINE_INT32(pipeline_wait_budget_ms, 4, "GPU",
                      "pipeline still being created before they are skipped (0 = skip at once)")
     .range(0, 50)
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+// The same statistics at the debug log level cost far more than they measure: with debug logging
+// every register write is looked up by name and the bulk register paths are off.
+REXCVAR_DEFINE_BOOL(native_frame_stats, false, "GPU/Native",
+                    "Log the native renderer's statistics every 300 frames, with the time each "
+                    "part of a draw takes")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+// The whole frame is recorded at the swap, on the thread that also parses the guest's commands, and
+// in levels with thousands of draws that thread is the limit. The draws inside a render pass depend
+// on nothing the rest of the frame decides, so they can be recorded while it goes on. Off until it
+// has been measured; the picture must not change with it.
+REXCVAR_DEFINE_BOOL(native_threaded_recording, false, "GPU/Native",
+                    "Record the draws of long render passes on a second thread while the frame is "
+                    "still being issued")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+// Games rewrite whole blocks of constants before a draw with the values they already have; each
+// such write made the draw upload the constant buffer again. The default backend skips them too.
+REXCVAR_DEFINE_BOOL(native_skip_unchanged_constants, false, "GPU/Native",
+                    "Don't upload shader constants again when a write changed none of them")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+// A frame draws the same materials over and over, and every draw looked up each of its textures,
+// samplers and descriptor sets again. The default backend only does that for a fetch constant that
+// was written.
+REXCVAR_DEFINE_BOOL(native_keep_draw_textures, false, "GPU/Native",
+                    "Give a draw the textures of an earlier one in the frame that had the same "
+                    "shaders and texture constants")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+// The default backend keeps the viewport the same way.
+REXCVAR_DEFINE_BOOL(native_keep_viewport, false, "GPU/Native",
+                    "Compute the host viewport only when a register it depends on changed")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+// For testing the options that keep state from one draw to the next. Slow.
+REXCVAR_DEFINE_BOOL(native_check_kept_state, false, "GPU/Native",
+                    "Debugging: build the state a draw keeps from the one before it anyway, and "
+                    "log where the two differ")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DECLARE(bool, present_use_actual_aspect);
 REXCVAR_DECLARE(bool, readback_memexport_fast);
 REXCVAR_DECLARE(std::string, readback_resolve_addresses);
@@ -216,6 +251,8 @@ bool NativeCommandProcessor::SetupContext() {
       instance.vkGetDeviceProcAddr(device, "vkCmdResolveImage"));
   cmd_blit_image_ =
       reinterpret_cast<PFN_vkCmdBlitImage>(instance.vkGetDeviceProcAddr(device, "vkCmdBlitImage"));
+  cmd_execute_commands_ = reinterpret_cast<PFN_vkCmdExecuteCommands>(
+      instance.vkGetDeviceProcAddr(device, "vkCmdExecuteCommands"));
   if (cmd_blit_image_) {
     r8_resolve_blit_ =
         SupportsResolveFormatBlit(*vulkan_device_, ColorImage::kFormat, VK_FORMAT_R8_UNORM);
@@ -496,17 +533,50 @@ void NativeCommandProcessor::FrameStats::Add(const FrameStats& other) {
   pipeline_job_us += other.pipeline_job_us;
   draws_dropped += other.draws_dropped;
   draws_deferred += other.draws_deferred;
+  frames += other.frames;
+  frame_ns += other.frame_ns;
+  issued_draws += other.issued_draws;
+  for (size_t i = 0; i < section_ticks.size(); ++i) {
+    section_ticks[i] += other.section_ticks[i];
+  }
+  copy_ticks += other.copy_ticks;
+  threaded_draws += other.threaded_draws;
+  threaded_chunks += other.threaded_chunks;
+  threaded_ns += other.threaded_ns;
+  threaded_wait_ns += other.threaded_wait_ns;
+  threaded_fallbacks += other.threaded_fallbacks;
+  texture_decodes += other.texture_decodes;
+  texture_decode_ns += other.texture_decode_ns;
+  kept_textures += other.kept_textures;
+  index_cached += other.index_cached;
+  index_streamed += other.index_streamed;
+  index_streamed_count += other.index_streamed_count;
+  vertex_uploads += other.vertex_uploads;
+  vertex_upload_bytes += other.vertex_upload_bytes;
+  for (size_t i = 0; i < constant_uploads.size(); ++i) {
+    constant_uploads[i] += other.constant_uploads[i];
+  }
   gpu.Add(other.gpu);
 }
 
 void NativeCommandProcessor::RefreshDebugStatsEnabled() {
   auto* gpu_log = ::rex::GetLoggerRaw(::rex::log::gpu());
-  debug_stats_enabled_ = gpu_log && gpu_log->should_log(spdlog::level::debug);
+  debug_stats_enabled_ = REXCVAR_GET(native_frame_stats) ||
+                         (gpu_log && gpu_log->should_log(spdlog::level::debug));
+  if (debug_stats_enabled_ && !profile_start_ticks_) {
+    profile_start_ = std::chrono::steady_clock::now();
+    profile_start_ticks_ = ProfileTicks();
+  }
 }
 
 void NativeCommandProcessor::AddWindowStatsToTotal() {
   stats_.watch_faults = stat_watch_faults_.exchange(0, std::memory_order_relaxed);
   stats_.watch_fault_pages = stat_watch_fault_pages_.exchange(0, std::memory_order_relaxed);
+  if (texture_cache_) {
+    const auto decodes = texture_cache_->TakeDecodeStats();
+    stats_.texture_decodes = decodes.count;
+    stats_.texture_decode_ns = decodes.ns;
+  }
   total_stats_.Add(stats_);
 }
 
@@ -514,7 +584,8 @@ void NativeCommandProcessor::LogFrameStats(const FrameStats& stats, uint64_t fra
   const auto gpu_ms = [&stats](GpuPass pass) {
     return stats.gpu.pass_ns[size_t(pass)] / 1000000;
   };
-  REXGPU_DEBUG(
+  // One text for both levels.
+  std::string text = fmt::format(
       "Native Vulkan stats (frame {}): passes={} draws={} inline_res={} sep_res={} "
       "compute_color_res={} depth_res={} dont_care_color={} dont_care_depth={} "
       "load_clear_fold={} hoist_blocked={} memexport_fast={} memexport_full={} "
@@ -535,6 +606,81 @@ void NativeCommandProcessor::LogFrameStats(const FrameStats& stats, uint64_t fra
       stats.draws_deferred, stats.gpu.total_ns / 1000000, gpu_ms(GpuPass::kColor),
       gpu_ms(GpuPass::kDepth), gpu_ms(GpuPass::kColorResolve), gpu_ms(GpuPass::kDepthResolve),
       gpu_ms(GpuPass::kPresent), stats.gpu.untimed_passes);
+  if (!REXCVAR_GET(native_frame_stats)) {
+    REXGPU_DEBUG("{}", text);
+    return;
+  }
+  REXGPU_INFO("{}", text);
+  LogDrawCost(stats, frame);
+}
+
+void NativeCommandProcessor::LogDrawCost(const FrameStats& stats, uint64_t frame) const {
+  const uint64_t ticks = ProfileTicks() - profile_start_ticks_;
+  if (!stats.frames || !stats.issued_draws || !profile_start_ticks_ || !ticks) {
+    return;
+  }
+  const double ns_per_tick = std::chrono::duration<double, std::nano>(
+                                 std::chrono::steady_clock::now() - profile_start_)
+                                 .count() /
+                             double(ticks);
+  const double frames = double(stats.frames);
+  const double draws = double(stats.issued_draws);
+  const auto section = [&](DrawSection which) {
+    return double(stats.section_ticks[size_t(which)]) * ns_per_tick / draws;
+  };
+  uint64_t section_ticks = 0;
+  for (const uint64_t part : stats.section_ticks) {
+    section_ticks += part;
+  }
+  const double frame_ms = double(stats.frame_ns) / 1e6 / frames;
+  const double issue_ms = double(section_ticks) * ns_per_tick / 1e6 / frames;
+  const double copy_ms = double(stats.copy_ticks) * ns_per_tick / 1e6 / frames;
+  const double record_ms = double(stats.record_us) / 1e3 / frames;
+  const double fence_ms = double(stats.fence_wait_us) / 1e3 / frames;
+  // The swap holds the recording and, normally, the fence wait.
+  const double swap_ms = double(stats.swap_us) / 1e3 / frames;
+  // What is left is the PM4 parsing with its register writes, and waiting for the guest.
+  const double other_ms = frame_ms - double(stats.draw_ns) / 1e6 / frames - swap_ms;
+  REXGPU_INFO(
+      "Native Vulkan cost (frame {}): {:.2f} ms per frame = draws {:.2f} + copies {:.2f} + swap "
+      "{:.2f} (recording {:.2f}, fence {:.2f}) + parsing and idle {:.2f}; {:.0f} draws per frame, "
+      "ns per draw: shaders {:.0f}, state {:.0f}, textures {:.0f}, viewport {:.0f}, indices {:.0f}, "
+      "vertices {:.0f}, targets {:.0f}, constants {:.0f}, pass {:.0f}, queue {:.0f}, recording "
+      "{:.0f}",
+      frame, frame_ms, issue_ms, copy_ms, swap_ms, record_ms, fence_ms, other_ms, draws / frames,
+      section(DrawSection::kShaders), section(DrawSection::kState), section(DrawSection::kTextures),
+      section(DrawSection::kViewport), section(DrawSection::kIndices),
+      section(DrawSection::kVertices), section(DrawSection::kTargets),
+      section(DrawSection::kConstants), section(DrawSection::kPass), section(DrawSection::kQueue),
+      double(stats.record_us) * 1e3 / draws);
+  if (stats.threaded_chunks || stats.threaded_fallbacks) {
+    REXGPU_INFO(
+        "Native Vulkan recording thread (frame {}), per frame: {:.0f} draws in {:.1f} chunks, "
+        "{:.2f} ms, waited for {:.3f} ms; {:.2f} runs recorded again",
+        frame, double(stats.threaded_draws) / frames, double(stats.threaded_chunks) / frames,
+        double(stats.threaded_ns) / 1e6 / frames, double(stats.threaded_wait_ns) / 1e6 / frames,
+        double(stats.threaded_fallbacks) / frames);
+  }
+  if (kept_state_checks_) {
+    REXGPU_INFO("Native Vulkan kept state (frame {}): {} comparisons so far, {} differences", frame,
+                kept_state_checks_, kept_state_errors_);
+  }
+  REXGPU_INFO(
+      "Native Vulkan misses (frame {}), per frame: {:.1f} textures decoded ({:.3f} ms), {:.1f} "
+      "index buffers cached, {:.1f} decoded for one draw ({:.0f} indices), {:.1f} vertex copies "
+      "({:.0f} KiB), {:.1f} write faults; per 100 draws: {:.0f} with kept textures, uploads of "
+      "system constants {:.0f}, vertex "
+      "{:.0f}, pixel {:.0f}, bool/loop {:.0f}, fetch {:.0f}",
+      frame, double(stats.texture_decodes) / frames,
+      double(stats.texture_decode_ns) / 1e6 / frames, double(stats.index_cached) / frames,
+      double(stats.index_streamed) / frames, double(stats.index_streamed_count) / frames,
+      double(stats.vertex_uploads) / frames, double(stats.vertex_upload_bytes) / 1024.0 / frames,
+      double(stats.watch_faults) / frames, double(stats.kept_textures) * 100.0 / draws,
+      double(stats.constant_uploads[Translator::kConstantBufferSystem]) * 100.0 / draws,
+      double(stats.constant_uploads[Translator::kConstantBufferFloatVertex]) * 100.0 / draws,
+      double(stats.constant_uploads[Translator::kConstantBufferFloatPixel]) * 100.0 / draws,
+      double(stats.constant_uploads[Translator::kConstantBufferBoolLoop]) * 100.0 / draws,
+      double(stats.constant_uploads[Translator::kConstantBufferFetch]) * 100.0 / draws);
 }
 
 void NativeCommandProcessor::DestroyCachedPipelines() {
@@ -586,6 +732,14 @@ void NativeCommandProcessor::ShutdownContext() {
   if (frame_timing_.is_open()) {
     frame_timing_.close();
   }
+  DiscardRecordedChunks();
+  if (draw_recorder_) {
+    for (auto& frame : frames_) {
+      draw_recorder_->Destroy(frame.recorded);
+    }
+    draw_recorder_.reset();
+  }
+  draw_recorder_failed_ = false;
   pending_.clear();
   pending_passes_.clear();
   deferred_clears_.clear();
@@ -615,6 +769,7 @@ void NativeCommandProcessor::ShutdownContext() {
   DestroyCachedPipelines();
   pipeline_creation_.reset();
   draw_bindings_.clear();
+  kept_textures_.clear();
   presented_.reset();
   target_cache_.reset();
   texture_cache_.reset();
@@ -1047,6 +1202,12 @@ void NativeCommandProcessor::FlushShaderStorage() {
 }
 
 void NativeCommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
+  if (index >= XE_GPU_REG_SHADER_CONSTANT_000_X && index <= XE_GPU_REG_SHADER_CONSTANT_LOOP_31 &&
+      register_file_->values[index] == value && REXCVAR_GET(native_skip_unchanged_constants)) {
+    // Float, fetch, bool and loop constants are only stored. Vertex and texture data rewritten in
+    // place under the same fetch constant is found through the page watches.
+    return;
+  }
   CommandProcessor::WriteRegister(index, value);
   if (index >= XE_GPU_REG_SHADER_CONSTANT_000_X && index <= XE_GPU_REG_SHADER_CONSTANT_255_W) {
     const uint32_t vec4 = (index - XE_GPU_REG_SHADER_CONSTANT_000_X) >> 2;
@@ -1092,9 +1253,19 @@ void NativeCommandProcessor::WriteRegistersFromMem(uint32_t start_index, uint32_
     CopyAndSwap32Fast(register_file_->values + start_index, base, num_registers);
     return;
   }
+  // Returns whether the write can matter to a constant buffer.
+  const auto store_constants = [&]() {
+    if (REXCVAR_GET(native_skip_unchanged_constants)) {
+      return CopyAndSwap32Changed(register_file_->values + start_index, base, num_registers);
+    }
+    CopyAndSwap32Fast(register_file_->values + start_index, base, num_registers);
+    return true;
+  };
   if (start_index >= XE_GPU_REG_SHADER_CONSTANT_000_X &&
       end_index <= XE_GPU_REG_SHADER_CONSTANT_511_W) {
-    CopyAndSwap32Fast(register_file_->values + start_index, base, num_registers);
+    if (!store_constants()) {
+      return;
+    }
     if (start_index <= XE_GPU_REG_SHADER_CONSTANT_255_W) {
       const uint32_t vs_first = (start_index - XE_GPU_REG_SHADER_CONSTANT_000_X) >> 2;
       const uint32_t vs_last =
@@ -1121,14 +1292,16 @@ void NativeCommandProcessor::WriteRegistersFromMem(uint32_t start_index, uint32_
   }
   if (start_index >= XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031 &&
       end_index <= XE_GPU_REG_SHADER_CONSTANT_LOOP_31) {
-    CopyAndSwap32Fast(register_file_->values + start_index, base, num_registers);
-    dirty_constants_ |= UINT32_C(1) << Translator::kConstantBufferBoolLoop;
+    if (store_constants()) {
+      dirty_constants_ |= UINT32_C(1) << Translator::kConstantBufferBoolLoop;
+    }
     return;
   }
   if (start_index >= XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 &&
       end_index <= XE_GPU_REG_SHADER_CONSTANT_FETCH_31_5) {
-    CopyAndSwap32Fast(register_file_->values + start_index, base, num_registers);
-    dirty_constants_ |= UINT32_C(1) << Translator::kConstantBufferFetch;
+    if (store_constants()) {
+      dirty_constants_ |= UINT32_C(1) << Translator::kConstantBufferFetch;
+    }
     return;
   }
   CommandProcessor::WriteRegistersFromMem(start_index, base, num_registers);
@@ -1442,6 +1615,7 @@ void NativeCommandProcessor::ClearCachesKeepingPipelines(bool keep_pipelines) {
   WaitForAllSubmissions();
   DestroyMemexportReadbacks();
   FreeResolveDescriptors(pending_);
+  DiscardRecordedChunks();
   pending_.clear();
   pending_passes_.clear();
   deferred_clears_.clear();
@@ -1467,6 +1641,8 @@ void NativeCommandProcessor::ClearCachesKeepingPipelines(bool keep_pipelines) {
     DestroyCachedPipelines();
   }
   draw_bindings_.clear();
+  // Their descriptor sets are gone.
+  kept_textures_.clear();
   texture_cache_->ClearSamplers();
   target_cache_->Clear();
   view_purger_.context = &draw_bindings_;
@@ -1501,6 +1677,8 @@ bool NativeCommandProcessor::EnsureSharedVertexRange(uint32_t address, uint32_t 
         // invalidates them before a later draw reads stale vertices.
         WatchPhysicalRange(chunk_addr, chunk_size);
         std::memcpy(dst, bytes.data(), chunk_size);
+        ++stats_.vertex_uploads;
+        stats_.vertex_upload_bytes += chunk_size;
         // A refill that needs memexport output restored stays in order with the restore.
         const bool memexport_newer = memexport_gpu_newer_.Overlaps(chunk_addr, chunk_size);
         const bool hoist_safe =
@@ -1595,6 +1773,67 @@ std::pair<uint32_t, uint32_t> NativeCommandProcessor::MemoryInvalidationCallback
   return {physical_address_start, length};
 }
 
+void NativeCommandProcessor::GetViewport(uint32_t scale_x, uint32_t scale_y,
+                                         reg::RB_DEPTHCONTROL depth_control, bool float_depth,
+                                         bool writes_depth, draw_util::ViewportInfo& out) {
+  const RegisterFile& regs = *register_file_;
+  const auto compute = [&](draw_util::ViewportInfo& viewport) {
+    const auto& limits = vulkan_device_->properties().maxViewportDimensions;
+    draw_util::GetHostViewportInfo(regs, scale_x, scale_y, false, limits[0], limits[1], true,
+                                   depth_control, float_depth, true, writes_depth, viewport);
+  };
+  if (!REXCVAR_GET(native_keep_viewport)) {
+    last_viewport_key_.reset();
+    compute(out);
+    return;
+  }
+  ViewportKey key;
+  key.clip_cntl = regs.values[XE_GPU_REG_PA_CL_CLIP_CNTL];
+  key.vte_cntl = regs.values[XE_GPU_REG_PA_CL_VTE_CNTL];
+  key.mode_cntl = regs.values[XE_GPU_REG_PA_SU_SC_MODE_CNTL];
+  key.vtx_cntl = regs.values[XE_GPU_REG_PA_SU_VTX_CNTL];
+  key.window_offset = regs.values[XE_GPU_REG_PA_SC_WINDOW_OFFSET];
+  key.depth_control = depth_control.value;
+  std::memcpy(key.viewport.data(), &regs.values[XE_GPU_REG_PA_CL_VPORT_XSCALE],
+              sizeof(key.viewport));
+  key.flags = uint32_t(float_depth) | (uint32_t(writes_depth) << 1) |
+              (uint32_t(REXCVAR_GET(half_pixel_offset)) << 2) | (scale_x << 8) | (scale_y << 16);
+  if (last_viewport_key_ == key) {
+    if (REXCVAR_GET(native_check_kept_state)) {
+      draw_util::ViewportInfo fresh{};
+      compute(fresh);
+      if (!CheckKeptState(std::ranges::equal(fresh.xy_offset, last_viewport_.xy_offset) &&
+                              std::ranges::equal(fresh.xy_extent, last_viewport_.xy_extent) &&
+                              fresh.z_min == last_viewport_.z_min &&
+                              fresh.z_max == last_viewport_.z_max &&
+                              std::ranges::equal(fresh.ndc_scale, last_viewport_.ndc_scale) &&
+                              std::ranges::equal(fresh.ndc_offset, last_viewport_.ndc_offset),
+                          "viewport")) {
+        last_viewport_ = fresh;
+      }
+    }
+    out = last_viewport_;
+    return;
+  }
+  compute(out);
+  last_viewport_key_ = key;
+  // The draw may change its own copy afterwards.
+  last_viewport_ = out;
+}
+
+bool NativeCommandProcessor::CheckKeptState(bool same, std::string_view what) {
+  ++kept_state_checks_;
+  if (same) {
+    return true;
+  }
+  constexpr uint64_t kLoggedErrors = 50;
+  if (++kept_state_errors_ <= kLoggedErrors) {
+    REXGPU_ERROR("Native Vulkan: kept state differs at frame {} (command {}): {}",
+                 guest_frame_count(), pending_.size(), what);
+  }
+  return false;
+}
+
 bool NativeCommandProcessor::PreparePreuploadedConstants(const DrawInput& input,
                                                          const SpirvShader& vs,
                                                          const SpirvShader* ps,
@@ -1644,6 +1883,80 @@ bool NativeCommandProcessor::PreparePreuploadedConstants(const DrawInput& input,
     }
   }
 
+  const auto constant_bytes = [&](uint32_t i) -> VkDeviceSize {
+    switch (i) {
+      case Translator::kConstantBufferSystem:
+        return sizeof(input.system);
+      case Translator::kConstantBufferFloatVertex:
+        return std::max<VkDeviceSize>(16, VkDeviceSize(vs_map.float_count) * 16);
+      case Translator::kConstantBufferFloatPixel:
+        return std::max<VkDeviceSize>(
+            16, VkDeviceSize(ps ? ps->constant_register_map().float_count : 0) * 16);
+      case Translator::kConstantBufferBoolLoop:
+        return sizeof(input.bool_loop);
+      case Translator::kConstantBufferFetch:
+        return sizeof(input.fetch);
+      default:
+        return 16;
+    }
+  };
+  const auto write_constants = [&](uint32_t i, uint8_t* dst) {
+    switch (i) {
+      case Translator::kConstantBufferSystem:
+        std::memcpy(dst, &input.system, sizeof(input.system));
+        break;
+      case Translator::kConstantBufferFloatVertex:
+        if (vs_map.float_count == 0) {
+          std::memset(dst, 0, 16);
+        } else {
+          CopyFloatConstantBitmap(dst, &regs.values[XE_GPU_REG_SHADER_CONSTANT_000_X],
+                                  vs_map.float_bitmap);
+        }
+        break;
+      case Translator::kConstantBufferFloatPixel:
+        if (!ps || ps->constant_register_map().float_count == 0) {
+          std::memset(dst, 0, 16);
+        } else {
+          CopyFloatConstantBitmap(dst, &regs.values[XE_GPU_REG_SHADER_CONSTANT_256_X],
+                                  ps->constant_register_map().float_bitmap);
+        }
+        break;
+      case Translator::kConstantBufferBoolLoop:
+        std::memcpy(dst, &regs.values[XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031],
+                    sizeof(input.bool_loop));
+        break;
+      case Translator::kConstantBufferFetch:
+        std::memcpy(dst,
+                    use_shared_vertices
+                        ? reinterpret_cast<const void*>(
+                              &regs.values[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0])
+                        : reinterpret_cast<const void*>(input.fetch.data()),
+                    sizeof(input.fetch));
+        break;
+    }
+  };
+
+  const bool check_kept = REXCVAR_GET(native_check_kept_state);
+  if (check_kept) {
+    static constexpr std::array<const char*, Translator::kConstantBufferCount> kNames{
+        "system constants", "vertex float constants", "pixel float constants",
+        "bool and loop constants", "fetch constants"};
+    for (uint32_t i = 0; i < Translator::kConstantBufferCount; ++i) {
+      // A shader without float constants does not read the buffer, whatever is still bound.
+      const bool unused = (i == Translator::kConstantBufferFloatVertex && !vs_map.float_count) ||
+                          (i == Translator::kConstantBufferFloatPixel &&
+                           (!ps || !ps->constant_register_map().float_count));
+      if ((upload_mask & (UINT32_C(1) << i)) || unused || kept_constants_[i].empty()) {
+        continue;
+      }
+      kept_constants_scratch_.resize(size_t(constant_bytes(i)));
+      write_constants(i, kept_constants_scratch_.data());
+      if (!CheckKeptState(kept_constants_[i] == kept_constants_scratch_, kNames[i])) {
+        upload_mask |= UINT32_C(1) << i;
+      }
+    }
+  }
+
   const VkDeviceSize align = vulkan_device_->properties().minUniformBufferOffsetAlignment;
   auto compute_dirty_layout = [&](uint32_t mask,
                                   std::array<VkDeviceSize, Translator::kConstantBufferCount>& rel,
@@ -1657,26 +1970,7 @@ bool NativeCommandProcessor::PreparePreuploadedConstants(const DrawInput& input,
       sz = rex::align(sz, align);
       rel[i] = sz;
       max_dynamic_end = std::max<VkDeviceSize>(max_dynamic_end, sz + kDynamicConstantBufferRanges[i]);
-      VkDeviceSize bytes = 16;
-      switch (i) {
-        case Translator::kConstantBufferSystem:
-          bytes = sizeof(input.system);
-          break;
-        case Translator::kConstantBufferFloatVertex:
-          bytes = std::max<VkDeviceSize>(16, VkDeviceSize(vs_map.float_count) * 16);
-          break;
-        case Translator::kConstantBufferFloatPixel:
-          bytes = std::max<VkDeviceSize>(
-              16, VkDeviceSize(ps ? ps->constant_register_map().float_count : 0) * 16);
-          break;
-        case Translator::kConstantBufferBoolLoop:
-          bytes = sizeof(input.bool_loop);
-          break;
-        case Translator::kConstantBufferFetch:
-          bytes = sizeof(input.fetch);
-          break;
-      }
-      sz += bytes;
+      sz += constant_bytes(i);
     }
     return sz;
   };
@@ -1722,46 +2016,28 @@ bool NativeCommandProcessor::PreparePreuploadedConstants(const DrawInput& input,
     if (!(upload_mask & (UINT32_C(1) << i))) {
       continue;
     }
-    uint8_t* dst = mapped + rel_offsets[i];
-    switch (i) {
-      case Translator::kConstantBufferSystem:
-        std::memcpy(dst, &input.system, sizeof(input.system));
-        last_system_constants_ = input.system;
-        has_last_system_constants_ = true;
-        break;
-      case Translator::kConstantBufferFloatVertex:
-        if (vs_map.float_count == 0) {
-          std::memset(dst, 0, 16);
-        } else {
-          CopyFloatConstantBitmap(dst, &regs.values[XE_GPU_REG_SHADER_CONSTANT_000_X],
-                                  vs_map.float_bitmap);
-        }
-        break;
-      case Translator::kConstantBufferFloatPixel:
-        if (!ps || ps->constant_register_map().float_count == 0) {
-          std::memset(dst, 0, 16);
-        } else {
-          CopyFloatConstantBitmap(dst, &regs.values[XE_GPU_REG_SHADER_CONSTANT_256_X],
-                                  ps->constant_register_map().float_bitmap);
-        }
-        break;
-      case Translator::kConstantBufferBoolLoop:
-        std::memcpy(dst, &regs.values[XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031],
-                    sizeof(input.bool_loop));
-        break;
-      case Translator::kConstantBufferFetch:
-        std::memcpy(dst,
-                    use_shared_vertices
-                        ? reinterpret_cast<const void*>(
-                              &regs.values[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0])
-                        : reinterpret_cast<const void*>(input.fetch.data()),
-                    sizeof(input.fetch));
-        break;
+    ++stats_.constant_uploads[i];
+    write_constants(i, mapped + rel_offsets[i]);
+    if (i == Translator::kConstantBufferSystem) {
+      last_system_constants_ = input.system;
+      has_last_system_constants_ = true;
+    }
+    if (check_kept) {
+      // Written again: the upload memory is not meant to be read back.
+      kept_constants_[i].resize(size_t(constant_bytes(i)));
+      write_constants(i, kept_constants_[i].data());
+    } else {
+      kept_constants_[i].clear();
     }
     last_constant_offsets_[i] = uint32_t(buf_off + rel_offsets[i]);
   }
   last_constant_buffer_ = buf;
   dirty_constants_ = use_shared_vertices ? 0u : (UINT32_C(1) << Translator::kConstantBufferFetch);
+  if (!ps && (upload_mask & (UINT32_C(1) << Translator::kConstantBufferFloatPixel))) {
+    // Without a pixel shader there was nothing to put into its buffer. The next pixel shader's
+    // constants have to go in even if it uses the same ones as the last did and none was written.
+    last_ps_float_bitmap_.fill(0);
+  }
   out.buffer = last_constant_buffer_;
   out.dynamic_offsets = last_constant_offsets_;
   return true;
@@ -1789,11 +2065,20 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   const RegisterFile& regs = *register_file_;
   const auto mode = regs.Get<reg::RB_MODECONTROL>().edram_mode;
   if (mode == xenos::EdramMode::kCopy) {
-    return IssueCopy();
+    if (!debug_stats_enabled_) {
+      return IssueCopy();
+    }
+    const uint64_t copy_start = ProfileTicks();
+    const bool copied = IssueCopy();
+    stats_.copy_ticks += ProfileTicks() - copy_start;
+    return copied;
   }
   if (!active_vertex_shader_) {
     return false;
   }
+  DrawSectionTimer section(debug_stats_enabled_ ? &stats_.section_ticks : nullptr,
+                           DrawSection::kShaders);
+  ++stats_.issued_draws;
   auto& candidate_vs = *static_cast<SpirvShader*>(active_vertex_shader_);
   if (!candidate_vs.is_ucode_analyzed()) {
     string::StringBuffer disassembly;
@@ -1926,6 +2211,7 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
     return false;
   }
 
+  section.Next(DrawSection::kState);
   scratch_input_.Clear();
   DrawInput& input = scratch_input_;
   struct ScratchInputGuard {
@@ -2002,18 +2288,40 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   for (size_t channel = 0; channel < input.blend_constants.size(); ++channel) {
     input.blend_constants[channel] = regs.Get<float>(XE_GPU_REG_RB_BLEND_RED + uint32_t(channel));
   }
+  section.Next(DrawSection::kTextures);
   DrainMemoryInvalidations();
-  if (!texture_cache_->ReadTextures(vs, true, input, draw_uploads_.get(), clock_.next) ||
-      (ps && !texture_cache_->ReadTextures(*ps, false, input, draw_uploads_.get(), clock_.next))) {
+  KeptDrawTextures* kept_textures = nullptr;
+  bool use_kept_textures = false;
+  bool check_kept_textures = false;
+  // The draws that may be clears look at the textures themselves below.
+  if (REXCVAR_GET(native_keep_draw_textures) && use_shared_vertices && !may_memexport) {
+    kept_textures = FindKeptTextures(vs, ps, use_kept_textures);
+    if (use_kept_textures && REXCVAR_GET(native_check_kept_state)) {
+      check_kept_textures = true;
+      use_kept_textures = false;
+    }
+  }
+  if (use_kept_textures) {
+    ++stats_.kept_textures;
+    // DrawPass and the pipeline storage only ask for the sizes.
+    input.vertex_texture_bindings.resize(kept_textures->binding_counts[0]);
+    input.vertex_samplers.resize(kept_textures->binding_counts[1]);
+    input.texture_bindings.resize(kept_textures->binding_counts[2]);
+    input.samplers.resize(kept_textures->binding_counts[3]);
+    input.system.textures_resolution_scaled = kept_textures->textures_resolution_scaled;
+    std::ranges::copy(kept_textures->texture_swizzled_signs, input.system.texture_swizzled_signs);
+    std::ranges::copy(kept_textures->texture_swizzles, input.system.texture_swizzles);
+  } else if (!texture_cache_->ReadTextures(vs, true, input, draw_uploads_.get(), clock_.next) ||
+             (ps && !texture_cache_->ReadTextures(*ps, false, input, draw_uploads_.get(),
+                                                  clock_.next))) {
     return false;
   }
   input.memexport = memexport;
   input.clip_disable = clip_cntl.clip_disable != 0;
   input.is_point = point;
   input.rasterizer_discard = !use_color && !use_depth;
-  draw_util::GetHostViewportInfo(regs, sx, sy, false, properties.maxViewportDimensions[0],
-                                 properties.maxViewportDimensions[1], true, depth_control,
-                                 float_depth, true, ps && ps->writes_depth(), input.viewport);
+  section.Next(DrawSection::kViewport);
+  GetViewport(sx, sy, depth_control, float_depth, ps && ps->writes_depth(), input.viewport);
   draw_util::GetScissor(regs, input.scissor);
   input.scissor.offset[0] *= sx;
   input.scissor.offset[1] *= sy;
@@ -2036,6 +2344,7 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
     input.scissor = {};
     input.scissor.extent[0] = input.scissor.extent[1] = 1;
   }
+  section.Next(DrawSection::kState);
   const auto transform = regs.Get<reg::PA_CL_VTE_CNTL>();
   const auto color = regs.Get<reg::RB_COLORCONTROL>();
   input.system.flags =
@@ -2094,6 +2403,7 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
                          reinterpret_cast<uint32_t*>(input.vertices.data()), index_count);
     }
   }
+  section.Next(DrawSection::kIndices);
   IndexBinding index_binding{};
   std::span<const uint32_t> inline_indices{};
   if (expanded) {
@@ -2137,11 +2447,14 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
           index_cache_->GetOrCreate(cache_key, src_bytes, *draw_uploads_, index_binding,
                                     queued_upload, uploaded, true)) {
         if (uploaded) {
+          ++stats_.index_cached;
           pending_.emplace_back(QueuedIndexUpload{queued_upload.src_buffer, queued_upload.src_offset,
                                                   queued_upload.dst_buffer, queued_upload.dst_offset,
                                                   queued_upload.size});
         }
       } else {
+      ++stats_.index_streamed;
+      stats_.index_streamed_count += index_count;
       const VkDeviceSize host_stride = use_uint16 ? sizeof(uint16_t) : sizeof(uint32_t);
       const VkDeviceSize host_bytes = VkDeviceSize(index_count) * host_stride;
       VkBuffer up_buf = VK_NULL_HANDLE;
@@ -2173,6 +2486,7 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   } else {
     index_binding = {false, VK_NULL_HANDLE, 0, VK_INDEX_TYPE_UINT32, index_count};
   }
+  section.Next(DrawSection::kState);
   if (point) {
     const auto minmax = regs.Get<reg::PA_SU_POINT_MINMAX>();
     const auto size = regs.Get<reg::PA_SU_POINT_SIZE>();
@@ -2229,6 +2543,7 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
     }
   }
 
+  section.Next(DrawSection::kVertices);
   uint64_t uploaded_lo = 0;
   uint64_t uploaded_hi = 0;
   std::array<std::pair<uint32_t, uint32_t>, 97> shared_vertex_reads;
@@ -2307,6 +2622,7 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
     }
   }
 
+  section.Next(DrawSection::kTargets);
   const auto layout = ActiveEdramLayout();
   // Guest rows the draw may touch, for EDRAM tile ownership.
   const VkExtent2D draw_bounds =
@@ -2467,21 +2783,30 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
       }
       draw.depth = depth_target;
     }
+    section.Next(DrawSection::kConstants);
     PreuploadedConstants preuploaded_constants{};
     if (!PreparePreuploadedConstants(input, vs, ps, use_shared_vertices, preuploaded_constants)) {
       return false;
     }
+    section.Next(DrawSection::kPass);
     draw.pass_index =
         AddPendingPass(input, index_binding, inline_indices, vertex, pixel,
                        use_shared_vertices ? shared_vertex_->buffer() : VK_NULL_HANDLE,
-                       &preuploaded_constants);
+                       &preuploaded_constants, use_kept_textures ? kept_textures : nullptr);
     if (draw.pass_index == SIZE_MAX) {
       return false;
     }
+    if (check_kept_textures) {
+      CheckKeptTextures(*kept_textures, input, pending_passes_[draw.pass_index]);
+    } else if (kept_textures && !use_kept_textures) {
+      KeepDrawTextures(*kept_textures, input, pending_passes_[draw.pass_index]);
+    }
+    section.Next(DrawSection::kQueue);
     const bool draw_memexport = draw.memexport;
     const auto draw_colors = draw.colors;
     ColorImage* const draw_depth = draw.depth;
     pending_.emplace_back(std::move(draw));
+    ChunkQueuedDraw();
     if (draw_memexport) {
       ResetCurrentRunVertexReads();
     } else {
@@ -2810,7 +3135,220 @@ void NativeCommandProcessor::QueueReplayDraw(const DrawInput& input,
       last_run_depth_ = draw.depth;
     }
     pending_.emplace_back(std::move(draw));
+    ChunkQueuedDraw();
   }
+}
+
+void NativeCommandProcessor::ChunkQueuedDraw() {
+  if (!REXCVAR_GET(native_threaded_recording) || draw_recorder_failed_) {
+    CloseDrawChunk();
+    return;
+  }
+  if (!draw_recorder_) {
+    auto recorder = std::make_unique<DrawRecorder>(*vulkan_device_);
+    if (!cmd_execute_commands_ || !recorder->Initialize()) {
+      draw_recorder_failed_ = true;
+      REXGPU_WARN("Native Vulkan: no recording thread; draws are recorded at the swap");
+      return;
+    }
+    draw_recorder_ = std::move(recorder);
+  }
+  const size_t command = pending_.size() - 1;
+  const auto& draw = std::get<QueuedDraw>(pending_[command]);
+  // A memexport draw has a render pass of its own, and the few replayed clears that render into
+  // another view of an image have attachment formats the image does not tell.
+  const bool eligible =
+      !draw.memexport &&
+      std::ranges::all_of(draw.color_views, [](VkImageView view) { return view == VK_NULL_HANDLE; });
+  // The same rule RecordPending makes its runs by.
+  bool continues = eligible && draw_chunker_.CanContinue(draw.pass_index) &&
+                   draw.colors == chunk_target_.colors && draw.depth == chunk_target_.depth;
+  for (size_t i = chunk_last_command_ + 1; continues && i < command; ++i) {
+    const auto* upload = std::get_if<QueuedBufferUpload>(&pending_[i]);
+    continues = upload ? upload->hoist_safe : std::holds_alternative<QueuedIndexUpload>(pending_[i]);
+  }
+  if (continues) {
+    chunk_last_command_ = command;
+    if (const auto chunk = draw_chunker_.Continue()) {
+      draw_recorder_->Push(*chunk, chunk_target_, &pending_passes_[chunk->first]);
+    }
+    return;
+  }
+  CloseDrawChunk();
+  if (!eligible) {
+    return;
+  }
+  chunk_last_command_ = command;
+  chunk_target_ = {draw.colors, draw.depth, draw.color_count, {UINT32_MAX, UINT32_MAX}};
+  const auto take_extent = [this](const ColorImage* image) {
+    if (image) {
+      chunk_target_.extent.width = std::min(chunk_target_.extent.width, image->extent().width);
+      chunk_target_.extent.height = std::min(chunk_target_.extent.height, image->extent().height);
+    }
+  };
+  for (uint32_t i = 0; i < draw.color_count; ++i) {
+    take_extent(draw.colors[i]);
+  }
+  take_extent(draw.depth);
+  if (chunk_target_.extent.width == UINT32_MAX) {
+    return;
+  }
+  draw_chunker_.Begin(draw.pass_index);
+}
+
+void NativeCommandProcessor::CloseDrawChunk() {
+  if (const auto chunk = draw_chunker_.Close()) {
+    draw_recorder_->Push(*chunk, chunk_target_, &pending_passes_[chunk->first]);
+  }
+}
+
+std::pair<size_t, size_t> NativeCommandProcessor::FindRecordedChunks(
+    std::span<const FrameCommand> commands, const QueuedDraw& draw) {
+  if (!draw_recorder_ || draw.memexport) {
+    return {};
+  }
+  const size_t count = CountRunChunks(
+      [this](size_t i) -> const DrawChunk& { return draw_recorder_->job(i).chunk; },
+      draw_recorder_->job_count(), recorded_chunk_cursor_, draw.pass_index, commands.size());
+  if (!count) {
+    // Too short a run, or its chunks are not exactly it: they are skipped by the next run.
+    if (recorded_chunk_cursor_ < draw_recorder_->job_count() &&
+        draw_recorder_->job(recorded_chunk_cursor_).chunk.first < draw.pass_index + commands.size()) {
+      ++stats_.threaded_fallbacks;
+    }
+    return {};
+  }
+  const size_t begin = recorded_chunk_cursor_;
+  recorded_chunk_cursor_ += count;
+  bool usable = true;
+  for (size_t i = begin; i < begin + count; ++i) {
+    const auto& job = draw_recorder_->job(i);
+    if (!job.done.load(std::memory_order_acquire)) {
+      const auto wait_start = std::chrono::steady_clock::now();
+      draw_recorder_->Wait(job);
+      stats_.threaded_wait_ns += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                              std::chrono::steady_clock::now() - wait_start)
+                                              .count());
+    }
+    // The same images, so the same formats, sample count and extent.
+    usable &= job.complete && job.target.colors == draw.colors && job.target.depth == draw.depth &&
+              job.target.color_count == draw.color_count;
+  }
+  if (!usable) {
+    ++stats_.threaded_fallbacks;
+    return {};
+  }
+  return {begin, begin + count};
+}
+
+void NativeCommandProcessor::DiscardRecordedChunks() {
+  // Nothing is handed over any more: what the open run holds is dropped with the rest.
+  draw_chunker_ = {};
+  chunk_last_command_ = 0;
+  recorded_chunk_cursor_ = 0;
+  if (draw_recorder_) {
+    draw_recorder_->Discard();
+  }
+}
+
+KeptDrawTextures* NativeCommandProcessor::FindKeptTextures(const SpirvShader& vs,
+                                                           const SpirvShader* ps, bool& hit) {
+  hit = false;
+  uint32_t fetch_mask = 0;
+  for (const SpirvShader* shader : {&vs, ps}) {
+    if (!shader) {
+      continue;
+    }
+    for (const auto& binding : shader->GetTextureBindingsAfterTranslation()) {
+      fetch_mask |= UINT32_C(1) << binding.fetch_constant;
+    }
+    for (const auto& binding : shader->GetSamplerBindingsAfterTranslation()) {
+      fetch_mask |= UINT32_C(1) << binding.fetch_constant;
+    }
+  }
+  if (uint32_t(std::popcount(fetch_mask)) > KeptDrawTextures::kMaxFetchConstants) {
+    return nullptr;
+  }
+  const uint32_t* const constants = &register_file_->values[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0];
+  uint64_t hash = (uint64_t(uintptr_t(&vs)) >> 4) * 0x9E3779B97F4A7C15ull;
+  hash ^= (uint64_t(uintptr_t(ps)) >> 4) * 0xBF58476D1CE4E5B9ull;
+  for (uint32_t bits = fetch_mask; bits; bits &= bits - 1) {
+    std::array<uint64_t, 3> parts;
+    std::memcpy(parts.data(), constants + std::countr_zero(bits) * 6, sizeof(parts));
+    for (const uint64_t part : parts) {
+      hash = std::rotl(hash ^ part, 29) * 0x94D049BB133111EBull;
+    }
+  }
+  if (kept_textures_.empty()) {
+    kept_textures_.resize(kKeptTextureEntries);
+  }
+  auto& kept = kept_textures_[size_t(hash ^ (hash >> 32)) & (kKeptTextureEntries - 1)];
+  const uint32_t sampler_settings = (uint32_t(REXCVAR_GET(anisotropic_override)) << 1) |
+                                    (REXCVAR_GET(non_seamless_cube_map) ? 1u : 0u);
+  hit = kept.binding_version == texture_cache_->binding_version() &&
+        kept.submission == clock_.next && kept.vertex == &vs && kept.pixel == ps &&
+        kept.fetch_mask == fetch_mask && kept.sampler_settings == sampler_settings;
+  uint32_t used = 0;
+  for (uint32_t bits = fetch_mask; hit && bits; bits &= bits - 1, ++used) {
+    hit = std::memcmp(&kept.fetch[used * 6], constants + std::countr_zero(bits) * 6,
+                      6 * sizeof(uint32_t)) == 0;
+  }
+  if (hit) {
+    return &kept;
+  }
+  kept.binding_version = 0;
+  kept.submission = clock_.next;
+  kept.vertex = &vs;
+  kept.pixel = ps;
+  kept.sampler_settings = sampler_settings;
+  kept.fetch_mask = fetch_mask;
+  used = 0;
+  for (uint32_t bits = fetch_mask; bits; bits &= bits - 1, ++used) {
+    std::memcpy(&kept.fetch[used * 6], constants + std::countr_zero(bits) * 6,
+                6 * sizeof(uint32_t));
+  }
+  return &kept;
+}
+
+void NativeCommandProcessor::KeepDrawTextures(KeptDrawTextures& kept, const DrawInput& input,
+                                              const DrawPass& pass) {
+  const auto ops = std::span(pending_texture_ops_)
+                       .subspan(pass.first_texture_op(), pass.texture_op_count());
+  if (!std::ranges::all_of(ops, IsSampledResolveOp)) {
+    // Something is uploaded for this draw; the next one finds it done.
+    return;
+  }
+  kept.ops.assign(ops.begin(), ops.end());
+  kept.binding_counts = {uint32_t(input.vertex_texture_bindings.size()),
+                         uint32_t(input.vertex_samplers.size()),
+                         uint32_t(input.texture_bindings.size()), uint32_t(input.samplers.size())};
+  kept.textures_resolution_scaled = input.system.textures_resolution_scaled;
+  std::ranges::copy(input.system.texture_swizzled_signs, kept.texture_swizzled_signs.begin());
+  std::ranges::copy(input.system.texture_swizzles, kept.texture_swizzles.begin());
+  kept.sets = {pass.descriptor_set(2), pass.descriptor_set(3)};
+  // The version as it is now: reading the textures may have evicted others.
+  kept.binding_version = texture_cache_->binding_version();
+}
+
+void NativeCommandProcessor::CheckKeptTextures(const KeptDrawTextures& kept,
+                                               const DrawInput& input, const DrawPass& pass) {
+  const std::array<uint32_t, 4> counts{
+      uint32_t(input.vertex_texture_bindings.size()), uint32_t(input.vertex_samplers.size()),
+      uint32_t(input.texture_bindings.size()), uint32_t(input.samplers.size())};
+  const auto ops = std::span(pending_texture_ops_)
+                       .subspan(pass.first_texture_op(), pass.texture_op_count());
+  CheckKeptState(kept.binding_counts == counts, "texture binding counts");
+  CheckKeptState(kept.sets[0] == pass.descriptor_set(2) && kept.sets[1] == pass.descriptor_set(3),
+                 "texture descriptor sets");
+  CheckKeptState(
+      kept.textures_resolution_scaled == input.system.textures_resolution_scaled &&
+          std::ranges::equal(kept.texture_swizzled_signs, input.system.texture_swizzled_signs) &&
+          std::ranges::equal(kept.texture_swizzles, input.system.texture_swizzles),
+      "texture system constants");
+  CheckKeptState(std::ranges::equal(kept.ops, ops, {}, &DrawTextureOp::resolved,
+                                    &DrawTextureOp::resolved) &&
+                     std::ranges::all_of(ops, IsSampledResolveOp),
+                 "sampled resolves");
 }
 
 size_t NativeCommandProcessor::AddPendingPass(const DrawInput& input,
@@ -2819,7 +3357,13 @@ size_t NativeCommandProcessor::AddPendingPass(const DrawInput& input,
                                               const Shader::Translation& vertex,
                                               const Shader::Translation* pixel,
                                               VkBuffer shared_vertex_buffer,
-                                              const PreuploadedConstants* preuploaded_constants) {
+                                              const PreuploadedConstants* preuploaded_constants,
+                                              const KeptDrawTextures* kept_textures) {
+  if (draw_recorder_ && pending_passes_.size() == pending_passes_.capacity()) {
+    // Growing moves the passes the recording thread reads. Only the first frames do that: the
+    // frame slots hand their vectors on.
+    draw_recorder_->WaitIdle();
+  }
   auto& pass = pending_passes_.emplace_back(*vulkan_device_, vma_allocator_);
   const uint32_t shared_count = uint32_t(1) << translator_->GetSharedMemoryStorageBufferCountLog2();
   const size_t pipeline_count = pipelines_.size();
@@ -2828,7 +3372,7 @@ size_t NativeCommandProcessor::AddPendingPass(const DrawInput& input,
                        clock_.retired, guest_frame_count() + 1,
                        DrawBindings::kPendingTextureSetSlot, shared_vertex_buffer,
                        pipeline_creation_.get(), &pipeline_cache_mutex_, preuploaded_constants,
-                       depth_resolve_.get(), &pending_texture_ops_)) {
+                       depth_resolve_.get(), &pending_texture_ops_, kept_textures)) {
     pending_passes_.pop_back();
     return SIZE_MAX;
   }
@@ -4419,7 +4963,20 @@ bool NativeCommandProcessor::RecordDraws(std::span<const FrameCommand> commands,
     upload_ops.clear();
     upload_barriers.clear();
   };
+  const auto [first_chunk, end_chunk] = FindRecordedChunks(commands, draw);
+  const bool execute_chunks = first_chunk != end_chunk;
+  bool texture_record_ops = !execute_chunks;
+  for (size_t i = first_chunk; i < end_chunk; ++i) {
+    const auto& job = draw_recorder_->job(i);
+    covered.width = std::max(covered.width, job.covered.width);
+    covered.height = std::max(covered.height, job.covered.height);
+    texture_record_ops |= job.texture_record_ops;
+  }
   for (const auto& command : commands) {
+    if (!texture_record_ops) {
+      // Everything this loop is for came with the chunks.
+      break;
+    }
     const auto& pass = pending_passes_[std::get<QueuedDraw>(command).pass_index];
     const VkExtent2D bounds = ComputeClippedDrawBounds(pass.scissor(), pass.viewport(),
                                                        pass.clip_disable(), pass.is_point());
@@ -4775,10 +5332,30 @@ bool NativeCommandProcessor::RecordDraws(std::span<const FrameCommand> commands,
                             0, 0, nullptr, 1, &barrier, 0, nullptr);
   }
   ++stats_.render_passes;
+  if (execute_chunks) {
+    rendering.flags |= VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;
+  }
   gpu_pass_timer_.BeginPass(draw.color_count ? GpuPass::kColor : GpuPass::kDepth);
   vk.vkCmdBeginRendering(command_buffer_, &rendering);
   DrawRenderState state;
   uint32_t recorded_draws = 0;
+  if (execute_chunks) {
+    execute_commands_scratch_.clear();
+    for (size_t i = first_chunk; i < end_chunk; ++i) {
+      const auto& job = draw_recorder_->job(i);
+      execute_commands_scratch_.push_back(job.commands);
+      recorded_draws += job.recorded;
+      stats_.draws_dropped += job.dropped;
+      stats_.pipeline_us += job.pipeline_wait_ns / 1000;
+      stats_.threaded_ns += job.record_ns;
+    }
+    stats_.threaded_draws += recorded_draws;
+    stats_.threaded_chunks += end_chunk - first_chunk;
+    cmd_execute_commands_(command_buffer_, uint32_t(execute_commands_scratch_.size()),
+                          execute_commands_scratch_.data());
+    // The chunks hold every draw of the run.
+    commands = {};
+  }
   // A frame that never reaches IssueSwap still starts with a fresh budget on the next guest
   // frame; a mid-frame flush of the same frame keeps what it has already used.
   if (guest_frame_count() != pipeline_wait_budget_frame_) {
@@ -5207,6 +5784,15 @@ void NativeCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t width,
   std::chrono::steady_clock::time_point swap_start{};
   if (time_swap) {
     swap_start = std::chrono::steady_clock::now();
+    if (last_swap_time_) {
+      ++stats_.frames;
+      stats_.frame_ns += uint64_t(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(swap_start - *last_swap_time_)
+              .count());
+    }
+    last_swap_time_ = swap_start;
+  } else {
+    last_swap_time_.reset();
   }
   const bool ready = presenter && output_extent.width && output_extent.height &&
                      presenter->RefreshGuestOutput(
@@ -5354,6 +5940,9 @@ size_t NativeCommandProcessor::RecordPending() {
   if (time_record) {
     record_start = std::chrono::steady_clock::now();
   }
+  // The thread can start on the last chunk while everything before it is recorded.
+  CloseDrawChunk();
+  recorded_chunk_cursor_ = 0;
   // Clear the fallback textures and move them to the shader-read layout once,
   // before any draw that may sample them.
   texture_cache_->RecordNullTextureInitialization(command_buffer_);
@@ -5496,6 +6085,10 @@ size_t NativeCommandProcessor::RecordPending() {
     }
   }
   FlushAllDeferredClears();
+  if (draw_recorder_) {
+    // Chunks nobody used too: what follows may move or drop their passes.
+    draw_recorder_->WaitIdle();
+  }
   if (time_record) {
     stats_.record_us += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
                                      std::chrono::steady_clock::now() - record_start)
@@ -5567,6 +6160,10 @@ bool NativeCommandProcessor::SubmitCommands() {
   }
   frame.commands.swap(pending_);
   frame.passes.swap(pending_passes_);
+  if (draw_recorder_) {
+    // The slot was retired before this frame was recorded, so its old command buffers are free.
+    draw_recorder_->Submitted(frame.recorded);
+  }
   frame.texture_ops.swap(pending_texture_ops_);
   frame.kept_textures.swap(pending_kept_textures_);
   frame.kept_images.swap(pending_kept_images_);
@@ -5615,6 +6212,7 @@ void NativeCommandProcessor::AbandonRecording() {
     }
   }
   FreeResolveDescriptors(pending_);
+  DiscardRecordedChunks();
   pending_.clear();
   pending_passes_.clear();
   deferred_clears_.clear();

@@ -11,6 +11,7 @@
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <string_view>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -27,6 +28,8 @@
 #include "depth_resolve.h"
 #include "draw_input.h"
 #include "draw_pass.h"
+#include "draw_profile.h"
+#include "draw_recorder.h"
 #include "gpu_pass_timer.h"
 #include "image_readback.h"
 #include "index_cache.h"
@@ -288,6 +291,8 @@ class NativeCommandProcessor : public CommandProcessor {
     uint64_t submission = 0;
     std::vector<FrameCommand> commands;
     std::vector<DrawPass> passes;
+    // The command buffers the recording thread filled for the submission.
+    DrawRecorder::Commands recorded;
     std::vector<DrawTextureOp> texture_ops;
     std::vector<std::shared_ptr<CachedTexture>> kept_textures;
     std::vector<std::shared_ptr<ColorImage>> kept_images;
@@ -305,7 +310,27 @@ class NativeCommandProcessor : public CommandProcessor {
                         std::span<const uint32_t> inline_indices,
                         const Shader::Translation& vertex, const Shader::Translation* pixel,
                         VkBuffer shared_vertex_buffer = VK_NULL_HANDLE,
-                        const PreuploadedConstants* preuploaded_constants = nullptr);
+                        const PreuploadedConstants* preuploaded_constants = nullptr,
+                        const KeptDrawTextures* kept_textures = nullptr);
+  // The entry for a draw's shaders and fetch constants, or null if they use too many. `hit` tells
+  // whether it can be used; otherwise its key is filled in and the results are to be stored.
+  KeptDrawTextures* FindKeptTextures(const SpirvShader& vs, const SpirvShader* ps, bool& hit);
+  // Takes over the results of a draw that went the long way, unless it had something to upload.
+  void KeepDrawTextures(KeptDrawTextures& kept, const DrawInput& input, const DrawPass& pass);
+  // With native_check_kept_state: compares an entry with a draw that did not use it.
+  void CheckKeptTextures(const KeptDrawTextures& kept, const DrawInput& input,
+                         const DrawPass& pass);
+  // Hands the draws queued so far to the recording thread in chunks; called after each draw is
+  // added to pending_. Does nothing without native_threaded_recording.
+  void ChunkQueuedDraw();
+  // Ends the run of draws being chunked, before anything records or drops pending_.
+  void CloseDrawChunk();
+  // The chunks that hold exactly the draws of `commands`, all recorded, for a render pass with
+  // the attachments of `draw`, the first one; an empty range if they have to be recorded here.
+  std::pair<size_t, size_t> FindRecordedChunks(std::span<const FrameCommand> commands,
+                                               const QueuedDraw& draw);
+  // Drops what the recording thread did since the last submission, before its passes go.
+  void DiscardRecordedChunks();
   // Uses the title's VkPipelineCache file from now on and merges what it holds.
   void LoadPipelineCache(const std::filesystem::path& cache_root, uint32_t title_id);
   // Opens the title's pipeline storage and has the creation threads make the pipelines in it,
@@ -336,8 +361,11 @@ class NativeCommandProcessor : public CommandProcessor {
   void TakePipelineStats();
   // Folds the current window counters into total_stats_; called before each statistics report.
   void AddWindowStatsToTotal();
-  // Writes one REXGPU_DEBUG statistics line for a window or for the lifetime totals.
+  // Writes the statistics lines for a window or for the lifetime totals, at the info level with
+  // native_frame_stats and at the debug level otherwise.
   void LogFrameStats(const FrameStats& stats, uint64_t frame) const;
+  // The second of those lines: where the command processor thread's time went, per frame and draw.
+  void LogDrawCost(const FrameStats& stats, uint64_t frame) const;
 
   ui::vulkan::VulkanDevice* vulkan_device_ = nullptr;
   VmaAllocator vma_allocator_ = VK_NULL_HANDLE;
@@ -387,6 +415,7 @@ class NativeCommandProcessor : public CommandProcessor {
   std::optional<uint64_t> last_pipeline_save_attempt_swap_;
   PFN_vkCmdResolveImage cmd_resolve_image_ = nullptr;
   PFN_vkCmdBlitImage cmd_blit_image_ = nullptr;
+  PFN_vkCmdExecuteCommands cmd_execute_commands_ = nullptr;
   bool r8_resolve_blit_ = false;
   bool rg8_resolve_blit_ = false;
   // Guest 2x MSAA needs 2x color and depth attachments that can also be sampled; Vulkan only
@@ -467,6 +496,35 @@ class NativeCommandProcessor : public CommandProcessor {
     // was still being created at the wait deadline.
     uint64_t draws_dropped = 0;
     uint64_t draws_deferred = 0;
+    // Guest swaps and their wall time, the draws issued (not copies) with the split of their time,
+    // and the time of the copies, which draw_ns includes.
+    uint64_t frames = 0;
+    uint64_t frame_ns = 0;
+    uint64_t issued_draws = 0;
+    DrawSectionTicks section_ticks{};
+    uint64_t copy_ticks = 0;
+    // Draws the recording thread recorded (they count in recorded_draws too), in how many chunks,
+    // how long that took it and how long this thread waited for it, and the runs that had chunks
+    // but were recorded here (a pipeline was not ready).
+    uint64_t threaded_draws = 0;
+    uint64_t threaded_chunks = 0;
+    uint64_t threaded_ns = 0;
+    uint64_t threaded_wait_ns = 0;
+    uint64_t threaded_fallbacks = 0;
+    // Work a draw does only when something it uses is not in a cache: textures decoded, index
+    // buffers decoded for the index cache and for one draw only, vertex data copied. Every one of
+    // them runs on this thread.
+    uint64_t texture_decodes = 0;
+    uint64_t texture_decode_ns = 0;
+    // Draws that took their textures and descriptor sets from an earlier one.
+    uint64_t kept_textures = 0;
+    uint64_t index_cached = 0;
+    uint64_t index_streamed = 0;
+    uint64_t index_streamed_count = 0;
+    uint64_t vertex_uploads = 0;
+    uint64_t vertex_upload_bytes = 0;
+    // Draws that uploaded each constant buffer.
+    std::array<uint64_t, SpirvShaderTranslator::kConstantBufferCount> constant_uploads{};
     // GPU time of the submissions that were retired in this window.
     GpuPassTimes gpu;
 
@@ -477,6 +535,10 @@ class NativeCommandProcessor : public CommandProcessor {
   FrameStats total_stats_;
   bool debug_stats_enabled_ = false;
   void RefreshDebugStatsEnabled();
+  // Start of the statistics on both clocks, to turn profile ticks into time; and the last swap.
+  uint64_t profile_start_ticks_ = 0;
+  std::chrono::steady_clock::time_point profile_start_{};
+  std::optional<std::chrono::steady_clock::time_point> last_swap_time_;
   // Records nothing while debug_stats_enabled_ is false.
   GpuPassTimer gpu_pass_timer_;
   static_assert(GpuPassTimer::kSlotCount == kMaxFramesInFlight);
@@ -584,6 +646,15 @@ class NativeCommandProcessor : public CommandProcessor {
     has_last_system_constants_ = false;
     has_last_float_bitmaps_ = false;
   }
+  // With native_check_kept_state: the contents each constant buffer was uploaded with last, to
+  // compare with what a draw that keeps the buffer would upload now.
+  std::array<std::vector<uint8_t>, SpirvShaderTranslator::kConstantBufferCount> kept_constants_;
+  std::vector<uint8_t> kept_constants_scratch_;
+  // Differences native_check_kept_state found, for the statistics; the first few are logged.
+  uint64_t kept_state_checks_ = 0;
+  uint64_t kept_state_errors_ = 0;
+  // Counts a comparison; logs `what` if it failed. Returns `same`.
+  bool CheckKeptState(bool same, std::string_view what);
   bool PreparePreuploadedConstants(const DrawInput& input, const SpirvShader& vs,
                                    const SpirvShader* ps, bool use_shared_vertices,
                                    PreuploadedConstants& out);
@@ -664,7 +735,41 @@ class NativeCommandProcessor : public CommandProcessor {
 
   std::vector<FrameCommand> pending_;
   std::vector<DrawPass> pending_passes_;
+  // Records runs of pending_passes_ while the frame is still being issued. Made by the first draw
+  // with native_threaded_recording; the attachments and the index in pending_ are those of the
+  // last draw the chunker got.
+  std::unique_ptr<DrawRecorder> draw_recorder_;
+  bool draw_recorder_failed_ = false;
+  DrawChunker draw_chunker_;
+  DrawRecorder::Target chunk_target_;
+  size_t chunk_last_command_ = 0;
+  // The first chunk RecordDraws has not looked at yet.
+  size_t recorded_chunk_cursor_ = 0;
+  std::vector<VkCommandBuffer> execute_commands_scratch_;
   std::vector<DrawTextureOp> pending_texture_ops_;
+  // Everything the last draw's host viewport was computed from, and the result.
+  struct ViewportKey {
+    uint32_t clip_cntl;
+    uint32_t vte_cntl;
+    uint32_t mode_cntl;
+    uint32_t vtx_cntl;
+    uint32_t window_offset;
+    uint32_t depth_control;
+    // Scale and offset of X, Y and Z.
+    std::array<uint32_t, 6> viewport;
+    // The resolution scale, the depth format, whether the pixel shader writes depth, and the
+    // half_pixel_offset setting.
+    uint32_t flags;
+    bool operator==(const ViewportKey&) const = default;
+  };
+  // Computes the host viewport of a draw, or takes the last draw's with native_keep_viewport.
+  void GetViewport(uint32_t scale_x, uint32_t scale_y, reg::RB_DEPTHCONTROL depth_control,
+                   bool float_depth, bool writes_depth, draw_util::ViewportInfo& out);
+  std::optional<ViewportKey> last_viewport_key_;
+  draw_util::ViewportInfo last_viewport_{};
+  // Direct-mapped by the hash of what an entry was made from.
+  static constexpr size_t kKeptTextureEntries = 512;
+  std::vector<KeptDrawTextures> kept_textures_;
   std::vector<std::shared_ptr<CachedTexture>> pending_kept_textures_;
   std::vector<std::shared_ptr<ColorImage>> pending_kept_images_;
   // Reused by RecordDraws (called sequentially from RecordPending) so each run keeps their

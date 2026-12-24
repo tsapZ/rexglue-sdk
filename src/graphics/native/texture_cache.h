@@ -140,7 +140,21 @@ class NativeTextureCache {
                : 0;
   }
 
-  std::unordered_map<uint32_t, CachedResolve>& resolved_images() { return resolved_images_; }
+  std::unordered_map<uint32_t, CachedResolve>& resolved_images() {
+    // The caller may add, replace or drop a resolve.
+    ++binding_version_;
+    return resolved_images_;
+  }
+  // Changes whenever the same shaders and fetch constants may be given other textures, views or
+  // samplers than before. What ReadTextures returned stays right as long as this, the submission
+  // (textures are kept alive per submission) and the sampler settings are the same.
+  uint64_t binding_version() const { return binding_version_; }
+  // Guest textures decoded since the previous call, for the statistics.
+  struct DecodeStats {
+    uint64_t count = 0;
+    uint64_t ns = 0;
+  };
+  DecodeStats TakeDecodeStats() { return std::exchange(decode_stats_, {}); }
   // Physical front buffer address of the last presented resolve. Kept across
   // submissions so eviction cannot drop the image the presenter is showing.
   std::optional<uint32_t>& presented_resolve_address() { return presented_resolve_address_; }
@@ -343,6 +357,7 @@ class NativeTextureCache {
   std::vector<uint64_t> resolved_pages_;
   std::vector<uint64_t> scratch_resolved_pages_;
   std::vector<uint8_t> decode_row_scratch_;
+  DecodeStats decode_stats_;
   static constexpr size_t kSamplerFastCacheSize = 32;
   struct SamplerFastSlot {
     uint64_t epoch = 0;
@@ -391,6 +406,7 @@ class NativeTextureCache {
   };
   uint64_t cache_epoch_ = 1;
   uint64_t sampler_epoch_ = 1;
+  uint64_t binding_version_ = 1;
   std::array<SamplerFastSlot, kSamplerFastCacheSize> sampler_fast_cache_{};
   std::array<RawSamplerCacheEntry, kRawSamplerCacheSize> raw_sampler_cache_{};
   std::array<RawFetchCacheEntry, kRawFetchCacheSize> raw_fetch_cache_{};
