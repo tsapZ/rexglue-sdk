@@ -82,11 +82,16 @@ bool SDLWindowedAppContext::Initialize() {
   }
   wakeup_event_type_ = first;
   paint_event_type_ = first + 1;
+#if REX_PLATFORM_MAC
+  // Only where a quit has to be handled while SDL queues it (WatchEvent). A watch runs under the
+  // lock every SDL_PushEvent takes, and closing the window may wait for a thread that has to push
+  // one first (NotifyUILoopOfPendingFunctions). Elsewhere a quit comes through the queue.
   if (!SDL_AddEventWatch(WatchEvent, this)) {
     REXLOG_ERROR("SDL_AddEventWatch failed: {}", SDL_GetError());
     return false;
   }
   event_watch_registered_ = true;
+#endif
   return true;
 }
 
