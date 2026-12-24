@@ -182,10 +182,11 @@ bool SDLAudioDriver::OpenDevice() {
   // speaker setup and right on another.
   const char* device_name = SDL_GetAudioDeviceName(sdl_device);
   REXAPU_INFO("audio endpoint '{}': {} ch, {} Hz, format 0x{:04X}, {} samples per request; "
-              "submitting {} ch",
+              "submitting {} ch, through {}",
               device_name ? device_name : "?", obtained_spec.channels, obtained_spec.freq,
               static_cast<uint32_t>(obtained_spec.format), device_sample_frames_,
-              static_cast<int>(sdl_device_channels_));
+              static_cast<int>(sdl_device_channels_),
+              SDL_GetCurrentAudioDriver() ? SDL_GetCurrentAudioDriver() : "?");
 
   if (!SDL_ResumeAudioDevice(sdl_device)) {
     REXAPU_ERROR("SDL_ResumeAudioDevice() failed: {}", SDL_GetError());
