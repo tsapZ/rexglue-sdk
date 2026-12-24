@@ -284,10 +284,12 @@ class Input {
   }
 
   // The end of a frame, before the next one starts: tells the other copy that every input up to
-  // now + delay is on its way, and what this copy has calculated.
+  // now + delay is on its way, and what this copy has calculated. Once the other copy is gone this one goes on alone:
+  // its own events still come, or a figure could never be put on the portal again.
   void EndFrame() {
     GuestTurnsLink* link = GuestTurnsLink::Get();
-    if (!link || link->gone()) return;
+    if (!link) return;
+    const bool alone = link->gone();
     const uint64_t work = turns::GetStats().work_hash;
     std::vector<std::string> posted;
     {
@@ -295,17 +297,19 @@ class Input {
       posted.swap(g_posted);
     }
     for (std::string& text : posted) {
-      link->Send(fmt::format("E {} {}", g_frame + link->delay(), text));
+      if (!alone) link->Send(fmt::format("E {} {}", g_frame + link->delay(), text));
       events_[link->player()].emplace_back(g_frame + link->delay(), std::move(text));
     }
-    // The settings once more, as the game's start has left them (guest_turns_session.h).
-    if (!g_frame) {
-      if (const std::string state = link->State(); !state.empty()) link->Send("S " + state);
-    }
-    link->Send(fmt::format("D {} {} {:X}", g_frame + link->delay(), g_frame, work));
-    own_work_.emplace_back(g_frame, work);
-    // Also when the game asks for no input (a load): neither copy gets further ahead than the delay.
-    while (last_known_ < g_frame + 1 && Take(*link)) {
+    if (!alone) {
+      // The settings once more, as the game's start has left them (guest_turns_session.h).
+      if (!g_frame) {
+        if (const std::string state = link->State(); !state.empty()) link->Send("S " + state);
+      }
+      link->Send(fmt::format("D {} {} {:X}", g_frame + link->delay(), g_frame, work));
+      own_work_.emplace_back(g_frame, work);
+      // Also when the game asks for no input (a load): neither copy gets further ahead than the delay.
+      while (last_known_ < g_frame + 1 && Take(*link)) {
+      }
     }
     // Both copies know all events up to this frame now.
     for (uint32_t player = 0; player < kLinkedPlayers; ++player) {
@@ -318,6 +322,7 @@ class Input {
         if (handler != g_handlers.end()) handler->second(player, text.substr(space + 1));
       }
     }
+    if (alone) return;
     Compare();
     if (g_frame && g_frame % 600 == 0) {
       REXSYS_INFO("guest_turns_link: frame {}, waited {:.0f} ms for the other copy in 600 frames, {}",
