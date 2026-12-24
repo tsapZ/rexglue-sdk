@@ -101,6 +101,20 @@ constexpr void ForEachBitmapRangeWord(const std::array<uint64_t, WordCount>& wor
 
 // Whether any of the vec4 constants [first_vec4, end_vec4_exclusive) is set in a 256-entry float
 // constant bitmap (the constants a shader reads).
+// Stores `count` big-endian words into registers; returns whether any of them changed. About as
+// fast as storing them blindly, which is why it does not stop at the first difference.
+inline bool CopyAndSwap32Changed(uint32_t* dst, const uint32_t* src, uint32_t count) {
+  uint32_t changed = 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    uint32_t value;
+    std::memcpy(&value, src + i, sizeof(value));
+    value = rex::byte_swap(value);
+    changed |= dst[i] ^ value;
+    dst[i] = value;
+  }
+  return changed != 0;
+}
+
 inline bool BitmapOverlapsVec4Range(const std::array<uint64_t, 4>& bitmap, uint32_t first_vec4,
                                     uint32_t end_vec4_exclusive) {
   if (end_vec4_exclusive <= first_vec4) {

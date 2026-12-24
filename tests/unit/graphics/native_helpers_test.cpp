@@ -99,6 +99,24 @@ TEST_CASE("Native recorded chunks replace a run only when they are exactly it", 
   CHECK(cursor == 4);
 }
 
+TEST_CASE("Native constant writes tell whether anything changed", "[gpu][native]") {
+  for (const uint32_t count : {1u, 4u, 7u, 16u, 33u}) {
+    std::vector<uint32_t> guest(count);
+    std::vector<uint32_t> registers(count, 0);
+    for (uint32_t i = 0; i < count; ++i) {
+      guest[i] = 0x01020304u + i;
+    }
+    CHECK(native::CopyAndSwap32Changed(registers.data(), guest.data(), count));
+    CHECK(registers[0] == 0x04030201u);
+    CHECK_FALSE(native::CopyAndSwap32Changed(registers.data(), guest.data(), count));
+    // The last word alone is enough, and the others stay.
+    guest[count - 1] ^= 0x80000000u;
+    CHECK(native::CopyAndSwap32Changed(registers.data(), guest.data(), count));
+    CHECK(registers[count - 1] == ((0x04030201u + ((count - 1) << 24)) ^ 0x80u));
+    CHECK_FALSE(native::CopyAndSwap32Changed(registers.data(), guest.data(), count));
+  }
+}
+
 TEST_CASE("Native draw sections add up", "[gpu][native]") {
   native::DrawSectionTicks sums{};
   const uint64_t start = native::ProfileTicks();

@@ -56,6 +56,16 @@ REXCVAR_DEFINE_BOOL(native_threaded_recording, false, "GPU/Native",
                     "Record the draws of long render passes on a second thread while the frame is "
                     "still being issued")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+// Games rewrite whole blocks of constants before a draw with the values they already have; each
+// such write made the draw upload the constant buffer again. The default backend skips them too.
+REXCVAR_DEFINE_BOOL(native_skip_unchanged_constants, false, "GPU/Native",
+                    "Don't upload shader constants again when a write changed none of them")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+// For testing the options that keep state from one draw to the next. Slow.
+REXCVAR_DEFINE_BOOL(native_check_kept_state, false, "GPU/Native",
+                    "Debugging: build the state a draw keeps from the one before it anyway, and "
+                    "log where the two differ")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DECLARE(bool, present_use_actual_aspect);
 REXCVAR_DECLARE(bool, readback_memexport_fast);
 REXCVAR_DECLARE(std::string, readback_resolve_addresses);
@@ -638,6 +648,10 @@ void NativeCommandProcessor::LogDrawCost(const FrameStats& stats, uint64_t frame
         double(stats.threaded_ns) / 1e6 / frames, double(stats.threaded_wait_ns) / 1e6 / frames,
         double(stats.threaded_fallbacks) / frames);
   }
+  if (kept_state_checks_) {
+    REXGPU_INFO("Native Vulkan kept state (frame {}): {} comparisons so far, {} differences", frame,
+                kept_state_checks_, kept_state_errors_);
+  }
   REXGPU_INFO(
       "Native Vulkan misses (frame {}), per frame: {:.1f} textures decoded ({:.3f} ms), {:.1f} "
       "index buffers cached, {:.1f} decoded for one draw ({:.0f} indices), {:.1f} vertex copies "
@@ -1170,6 +1184,12 @@ void NativeCommandProcessor::FlushShaderStorage() {
 }
 
 void NativeCommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
+  if (index >= XE_GPU_REG_SHADER_CONSTANT_000_X && index <= XE_GPU_REG_SHADER_CONSTANT_LOOP_31 &&
+      register_file_->values[index] == value && REXCVAR_GET(native_skip_unchanged_constants)) {
+    // Float, fetch, bool and loop constants are only stored. Vertex and texture data rewritten in
+    // place under the same fetch constant is found through the page watches.
+    return;
+  }
   CommandProcessor::WriteRegister(index, value);
   if (index >= XE_GPU_REG_SHADER_CONSTANT_000_X && index <= XE_GPU_REG_SHADER_CONSTANT_255_W) {
     const uint32_t vec4 = (index - XE_GPU_REG_SHADER_CONSTANT_000_X) >> 2;
@@ -1215,9 +1235,19 @@ void NativeCommandProcessor::WriteRegistersFromMem(uint32_t start_index, uint32_
     CopyAndSwap32Fast(register_file_->values + start_index, base, num_registers);
     return;
   }
+  // Returns whether the write can matter to a constant buffer.
+  const auto store_constants = [&]() {
+    if (REXCVAR_GET(native_skip_unchanged_constants)) {
+      return CopyAndSwap32Changed(register_file_->values + start_index, base, num_registers);
+    }
+    CopyAndSwap32Fast(register_file_->values + start_index, base, num_registers);
+    return true;
+  };
   if (start_index >= XE_GPU_REG_SHADER_CONSTANT_000_X &&
       end_index <= XE_GPU_REG_SHADER_CONSTANT_511_W) {
-    CopyAndSwap32Fast(register_file_->values + start_index, base, num_registers);
+    if (!store_constants()) {
+      return;
+    }
     if (start_index <= XE_GPU_REG_SHADER_CONSTANT_255_W) {
       const uint32_t vs_first = (start_index - XE_GPU_REG_SHADER_CONSTANT_000_X) >> 2;
       const uint32_t vs_last =
@@ -1244,14 +1274,16 @@ void NativeCommandProcessor::WriteRegistersFromMem(uint32_t start_index, uint32_
   }
   if (start_index >= XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031 &&
       end_index <= XE_GPU_REG_SHADER_CONSTANT_LOOP_31) {
-    CopyAndSwap32Fast(register_file_->values + start_index, base, num_registers);
-    dirty_constants_ |= UINT32_C(1) << Translator::kConstantBufferBoolLoop;
+    if (store_constants()) {
+      dirty_constants_ |= UINT32_C(1) << Translator::kConstantBufferBoolLoop;
+    }
     return;
   }
   if (start_index >= XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 &&
       end_index <= XE_GPU_REG_SHADER_CONSTANT_FETCH_31_5) {
-    CopyAndSwap32Fast(register_file_->values + start_index, base, num_registers);
-    dirty_constants_ |= UINT32_C(1) << Translator::kConstantBufferFetch;
+    if (store_constants()) {
+      dirty_constants_ |= UINT32_C(1) << Translator::kConstantBufferFetch;
+    }
     return;
   }
   CommandProcessor::WriteRegistersFromMem(start_index, base, num_registers);
@@ -1721,6 +1753,19 @@ std::pair<uint32_t, uint32_t> NativeCommandProcessor::MemoryInvalidationCallback
   return {physical_address_start, length};
 }
 
+bool NativeCommandProcessor::CheckKeptState(bool same, std::string_view what) {
+  ++kept_state_checks_;
+  if (same) {
+    return true;
+  }
+  constexpr uint64_t kLoggedErrors = 50;
+  if (++kept_state_errors_ <= kLoggedErrors) {
+    REXGPU_ERROR("Native Vulkan: kept state differs at frame {} (command {}): {}",
+                 guest_frame_count(), pending_.size(), what);
+  }
+  return false;
+}
+
 bool NativeCommandProcessor::PreparePreuploadedConstants(const DrawInput& input,
                                                          const SpirvShader& vs,
                                                          const SpirvShader* ps,
@@ -1770,6 +1815,80 @@ bool NativeCommandProcessor::PreparePreuploadedConstants(const DrawInput& input,
     }
   }
 
+  const auto constant_bytes = [&](uint32_t i) -> VkDeviceSize {
+    switch (i) {
+      case Translator::kConstantBufferSystem:
+        return sizeof(input.system);
+      case Translator::kConstantBufferFloatVertex:
+        return std::max<VkDeviceSize>(16, VkDeviceSize(vs_map.float_count) * 16);
+      case Translator::kConstantBufferFloatPixel:
+        return std::max<VkDeviceSize>(
+            16, VkDeviceSize(ps ? ps->constant_register_map().float_count : 0) * 16);
+      case Translator::kConstantBufferBoolLoop:
+        return sizeof(input.bool_loop);
+      case Translator::kConstantBufferFetch:
+        return sizeof(input.fetch);
+      default:
+        return 16;
+    }
+  };
+  const auto write_constants = [&](uint32_t i, uint8_t* dst) {
+    switch (i) {
+      case Translator::kConstantBufferSystem:
+        std::memcpy(dst, &input.system, sizeof(input.system));
+        break;
+      case Translator::kConstantBufferFloatVertex:
+        if (vs_map.float_count == 0) {
+          std::memset(dst, 0, 16);
+        } else {
+          CopyFloatConstantBitmap(dst, &regs.values[XE_GPU_REG_SHADER_CONSTANT_000_X],
+                                  vs_map.float_bitmap);
+        }
+        break;
+      case Translator::kConstantBufferFloatPixel:
+        if (!ps || ps->constant_register_map().float_count == 0) {
+          std::memset(dst, 0, 16);
+        } else {
+          CopyFloatConstantBitmap(dst, &regs.values[XE_GPU_REG_SHADER_CONSTANT_256_X],
+                                  ps->constant_register_map().float_bitmap);
+        }
+        break;
+      case Translator::kConstantBufferBoolLoop:
+        std::memcpy(dst, &regs.values[XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031],
+                    sizeof(input.bool_loop));
+        break;
+      case Translator::kConstantBufferFetch:
+        std::memcpy(dst,
+                    use_shared_vertices
+                        ? reinterpret_cast<const void*>(
+                              &regs.values[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0])
+                        : reinterpret_cast<const void*>(input.fetch.data()),
+                    sizeof(input.fetch));
+        break;
+    }
+  };
+
+  const bool check_kept = REXCVAR_GET(native_check_kept_state);
+  if (check_kept) {
+    static constexpr std::array<const char*, Translator::kConstantBufferCount> kNames{
+        "system constants", "vertex float constants", "pixel float constants",
+        "bool and loop constants", "fetch constants"};
+    for (uint32_t i = 0; i < Translator::kConstantBufferCount; ++i) {
+      // A shader without float constants does not read the buffer, whatever is still bound.
+      const bool unused = (i == Translator::kConstantBufferFloatVertex && !vs_map.float_count) ||
+                          (i == Translator::kConstantBufferFloatPixel &&
+                           (!ps || !ps->constant_register_map().float_count));
+      if ((upload_mask & (UINT32_C(1) << i)) || unused || kept_constants_[i].empty()) {
+        continue;
+      }
+      kept_constants_scratch_.resize(size_t(constant_bytes(i)));
+      write_constants(i, kept_constants_scratch_.data());
+      if (!CheckKeptState(kept_constants_[i] == kept_constants_scratch_, kNames[i])) {
+        upload_mask |= UINT32_C(1) << i;
+      }
+    }
+  }
+
   const VkDeviceSize align = vulkan_device_->properties().minUniformBufferOffsetAlignment;
   auto compute_dirty_layout = [&](uint32_t mask,
                                   std::array<VkDeviceSize, Translator::kConstantBufferCount>& rel,
@@ -1783,26 +1902,7 @@ bool NativeCommandProcessor::PreparePreuploadedConstants(const DrawInput& input,
       sz = rex::align(sz, align);
       rel[i] = sz;
       max_dynamic_end = std::max<VkDeviceSize>(max_dynamic_end, sz + kDynamicConstantBufferRanges[i]);
-      VkDeviceSize bytes = 16;
-      switch (i) {
-        case Translator::kConstantBufferSystem:
-          bytes = sizeof(input.system);
-          break;
-        case Translator::kConstantBufferFloatVertex:
-          bytes = std::max<VkDeviceSize>(16, VkDeviceSize(vs_map.float_count) * 16);
-          break;
-        case Translator::kConstantBufferFloatPixel:
-          bytes = std::max<VkDeviceSize>(
-              16, VkDeviceSize(ps ? ps->constant_register_map().float_count : 0) * 16);
-          break;
-        case Translator::kConstantBufferBoolLoop:
-          bytes = sizeof(input.bool_loop);
-          break;
-        case Translator::kConstantBufferFetch:
-          bytes = sizeof(input.fetch);
-          break;
-      }
-      sz += bytes;
+      sz += constant_bytes(i);
     }
     return sz;
   };
@@ -1848,42 +1948,18 @@ bool NativeCommandProcessor::PreparePreuploadedConstants(const DrawInput& input,
     if (!(upload_mask & (UINT32_C(1) << i))) {
       continue;
     }
-    uint8_t* dst = mapped + rel_offsets[i];
     ++stats_.constant_uploads[i];
-    switch (i) {
-      case Translator::kConstantBufferSystem:
-        std::memcpy(dst, &input.system, sizeof(input.system));
-        last_system_constants_ = input.system;
-        has_last_system_constants_ = true;
-        break;
-      case Translator::kConstantBufferFloatVertex:
-        if (vs_map.float_count == 0) {
-          std::memset(dst, 0, 16);
-        } else {
-          CopyFloatConstantBitmap(dst, &regs.values[XE_GPU_REG_SHADER_CONSTANT_000_X],
-                                  vs_map.float_bitmap);
-        }
-        break;
-      case Translator::kConstantBufferFloatPixel:
-        if (!ps || ps->constant_register_map().float_count == 0) {
-          std::memset(dst, 0, 16);
-        } else {
-          CopyFloatConstantBitmap(dst, &regs.values[XE_GPU_REG_SHADER_CONSTANT_256_X],
-                                  ps->constant_register_map().float_bitmap);
-        }
-        break;
-      case Translator::kConstantBufferBoolLoop:
-        std::memcpy(dst, &regs.values[XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031],
-                    sizeof(input.bool_loop));
-        break;
-      case Translator::kConstantBufferFetch:
-        std::memcpy(dst,
-                    use_shared_vertices
-                        ? reinterpret_cast<const void*>(
-                              &regs.values[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0])
-                        : reinterpret_cast<const void*>(input.fetch.data()),
-                    sizeof(input.fetch));
-        break;
+    write_constants(i, mapped + rel_offsets[i]);
+    if (i == Translator::kConstantBufferSystem) {
+      last_system_constants_ = input.system;
+      has_last_system_constants_ = true;
+    }
+    if (check_kept) {
+      // Written again: the upload memory is not meant to be read back.
+      kept_constants_[i].resize(size_t(constant_bytes(i)));
+      write_constants(i, kept_constants_[i].data());
+    } else {
+      kept_constants_[i].clear();
     }
     last_constant_offsets_[i] = uint32_t(buf_off + rel_offsets[i]);
   }

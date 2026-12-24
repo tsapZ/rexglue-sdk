@@ -11,6 +11,7 @@
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <string_view>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -633,6 +634,15 @@ class NativeCommandProcessor : public CommandProcessor {
     has_last_system_constants_ = false;
     has_last_float_bitmaps_ = false;
   }
+  // With native_check_kept_state: the contents each constant buffer was uploaded with last, to
+  // compare with what a draw that keeps the buffer would upload now.
+  std::array<std::vector<uint8_t>, SpirvShaderTranslator::kConstantBufferCount> kept_constants_;
+  std::vector<uint8_t> kept_constants_scratch_;
+  // Differences native_check_kept_state found, for the statistics; the first few are logged.
+  uint64_t kept_state_checks_ = 0;
+  uint64_t kept_state_errors_ = 0;
+  // Counts a comparison; logs `what` if it failed. Returns `same`.
+  bool CheckKeptState(bool same, std::string_view what);
   bool PreparePreuploadedConstants(const DrawInput& input, const SpirvShader& vs,
                                    const SpirvShader* ps, bool use_shared_vertices,
                                    PreuploadedConstants& out);
