@@ -29,6 +29,7 @@ add_executable(unit_tests
     graphics/shader_constant_overrides_test.cpp
     graphics/blend_constant_test.cpp
     graphics/edram_layout_test.cpp
+    graphics/index_cache_range_test.cpp
     graphics/frame_pacing_test.cpp
     graphics/native_helpers_test.cpp
     codegen/codegen_writer_test.cpp

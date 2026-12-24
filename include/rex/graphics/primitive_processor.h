@@ -173,6 +173,12 @@ class PrimitiveProcessor {
   std::pair<uint32_t, uint32_t> MemoryInvalidationCallback(uint32_t physical_address_start,
                                                            uint32_t length, bool exact_range);
 
+  // Whether size_bytes from base on have a byte in common with [start, end). An empty range has none.
+  static constexpr bool RangeTouches(uint32_t base, uint32_t size_bytes, uint32_t start,
+                                     uint32_t end) {
+    return size_bytes && start < end && base < end && uint64_t(base) + size_bytes > start;
+  }
+
  protected:
   // For host-side index buffer creation, the biggest possibly needed contiguous
   // allocation, in indices.
@@ -792,7 +798,7 @@ class PrimitiveProcessor {
   // long time.
   // If during the conversion the region currently being converted is
   // invalidated, the current entry will not be added to the cache.
-  // Modified by the processor, read by the invalidation callback.
+  // Modified by both: the callback puts the size to 0 when it invalidates the range.
   uint32_t cache_currently_processing_base_ = 0;
   // 0 if not in a cache transaction that hasn't found an existing entry
   // currently.
