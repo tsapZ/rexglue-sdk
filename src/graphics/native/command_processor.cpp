@@ -87,6 +87,14 @@ REXCVAR_DEFINE_BOOL(native_keep_draw_textures, false, "GPU/Native",
                     "Give a draw the textures of an earlier one in the frame that had the same "
                     "shaders and texture constants")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+// Every texture fetch carried a second sample for signed data and the conversions of all four
+// signs, though the games' textures are unsigned or gamma: four times the blocks, which some
+// drivers (Intel) compile for seconds. At most three variants a shader.
+REXCVAR_DEFINE_BOOL(
+    native_texture_sign_variants, true, "GPU/Native",
+    "Translate a shader for the signs its textures really have, so that it is a lot "
+    "smaller")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 // Nearly every draw has vertex buffers of its own, so nearly every draw uploaded all 96 pairs of
 // fetch constant dwords, though its shaders read a handful of them.
 REXCVAR_DEFINE_BOOL(native_used_fetch_constants, false, "GPU/Native",
@@ -2420,8 +2428,26 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   const auto clip_cntl = regs.Get<reg::PA_CL_CLIP_CNTL>();
   const auto ucp = GetUserClipPlaneConfig(clip_cntl, properties.shaderClipDistance,
                                           properties.shaderCullDistance);
+  using TextureSigns = Translator::Modification::TextureSigns;
+  const auto texture_signs = [&](const Shader& shader) {
+    if (!REXCVAR_GET(native_texture_sign_variants)) {
+      return TextureSigns::kAny;
+    }
+    uint32_t all = 0;
+    for (const auto& binding : shader.texture_bindings()) {
+      const uint32_t signs =
+          texture_util::SwizzleSigns(regs.GetTextureFetch(binding.fetch_constant));
+      // Unsigned is 00 and gamma 11.
+      if ((signs ^ (signs >> 1)) & 0b01010101) {
+        return TextureSigns::kAny;
+      }
+      all |= signs;
+    }
+    return all ? TextureSigns::kUnsignedOrGamma : TextureSigns::kUnsigned;
+  };
   Translator::Modification vertex_modification(translator_->GetDefaultVertexShaderModification(
       vs.GetDynamicAddressableRegisterCount(program.vs_num_reg), host_vertex_type));
+  vertex_modification.vertex.texture_signs = texture_signs(vs);
   vertex_modification.vertex.interpolator_mask = interpolators;
   vertex_modification.vertex.user_clip_plane_count = ucp.count;
   vertex_modification.vertex.user_clip_plane_cull = ucp.cull_only ? 1u : 0u;
@@ -2451,6 +2477,7 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
       pixel_modification.pixel.param_gen_point = point;
     }
     pixel_modification.pixel.resolution_scale_native = draw_native_1x ? 1u : 0u;
+    pixel_modification.pixel.texture_signs = texture_signs(*ps);
     pixel_modification.pixel.depth_stencil_mode = SelectPixelDepthStencilMode(
         ps->implicit_early_z_write_allowed(), ps->writes_color_target(0),
         draw_util::DoesCoverageDependOnAlpha(regs.Get<reg::RB_COLORCONTROL>()));

@@ -33,7 +33,17 @@ class SpirvShaderTranslator : public ShaderTranslator {
     // TODO(Triang3l): Change to 0xYYYYMMDD once it's out of the rapid
     // prototyping stage (easier to do small granular updates with an
     // incremental counter).
-    static constexpr uint32_t kVersion = 12;
+    static constexpr uint32_t kVersion = 13;
+
+    // What is known of the signs of all the textures the shader reads
+    // (SystemConstants::texture_swizzled_signs). Without it, every fetch has a second sample for
+    // signed data and the conversions of all four signs, chosen while drawing.
+    enum class TextureSigns : uint32_t {
+      kAny,
+      // Unsigned or gamma in every component.
+      kUnsignedOrGamma,
+      kUnsigned,
+    };
 
     enum class DepthStencilMode : uint32_t {
       kNoModifiers,
@@ -70,6 +80,7 @@ class SpirvShaderTranslator : public ShaderTranslator {
       Shader::HostVertexShaderType host_vertex_shader_type : Shader::kHostVertexShaderTypeBitCount;
       // For domain host vertex shader types only, xenos::TessellationMode.
       uint32_t tessellation_mode : 2;
+      TextureSigns texture_signs : 2;
     } vertex;
     struct PixelShaderModification {
       // uint32_t 0.
@@ -90,6 +101,7 @@ class SpirvShaderTranslator : public ShaderTranslator {
       DepthStencilMode depth_stencil_mode : 3;
       // Draw is at 1x because of draw_resolution_scale_threshold.
       uint32_t resolution_scale_native : 1;
+      TextureSigns texture_signs : 2;
     } pixel;
     uint64_t value = 0;
 
