@@ -26,6 +26,7 @@ add_executable(unit_tests
     system/achievement_manager_test.cpp
     system/function_dispatcher_test.cpp
     input/input_assignment_test.cpp
+    input/steam_pairs_test.cpp
     graphics/shader_constant_overrides_test.cpp
     graphics/blend_constant_test.cpp
     graphics/edram_layout_test.cpp
