@@ -23,6 +23,7 @@
 #include <vector>
 
 #include <rex/graphics/register_file.h>
+#include <rex/graphics/util/draw_list.h>
 #include <rex/graphics/registers.h>
 #include <rex/graphics/xenos.h>
 #include <rex/memory.h>
@@ -329,6 +330,7 @@ class CommandProcessor {
 
   Shader* active_vertex_shader_ = nullptr;
   Shader* active_pixel_shader_ = nullptr;
+  DrawList draw_list_;  // gpu_draw_list
 
   bool paused_ = false;
 

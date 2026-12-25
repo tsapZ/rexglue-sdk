@@ -18,6 +18,7 @@ set(REXGPU_NATIVE_BASE_SOURCES
     graphics_system.cpp
     command_processor.cpp
     util/draw.cpp
+    util/draw_list.cpp
     pipeline/shader/translator.cpp
     pipeline/shader/translator_disasm.cpp
 )

@@ -1391,6 +1391,7 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader, ui
   uint32_t frontbuffer_height = reader->ReadAndSwap<uint32_t>();
   reader->AdvanceRead((count - 4) * sizeof(uint32_t));
 
+  draw_list_.Swap(frontbuffer_width, frontbuffer_height);
   IssueSwap(frontbuffer_ptr, frontbuffer_width, frontbuffer_height);
 
   ++counter_;
@@ -1837,6 +1838,12 @@ bool CommandProcessor::ExecutePacketType3Draw(memory::RingBuffer* reader, uint32
       }
       draw_succeeded = IssueDraw(vgt_draw_initiator.prim_type, vgt_draw_initiator.num_indices,
                                  is_indexed ? &index_buffer_info : nullptr, major_mode_explicit);
+      if (draw_list_.running()) {
+        draw_list_.Draw(*register_file_, active_vertex_shader_, active_pixel_shader_,
+                        uint32_t(vgt_draw_initiator.prim_type), vgt_draw_initiator.num_indices,
+                        is_indexed ? index_buffer_info.guest_base : 0, uint32_t(index_buffer_info.format),
+                        draw_succeeded);
+      }
       if (!draw_succeeded) {
         auto vgt_output_path_cntl = register_file_->Get<reg::VGT_OUTPUT_PATH_CNTL>();
         auto vgt_hos_cntl = register_file_->Get<reg::VGT_HOS_CNTL>();
