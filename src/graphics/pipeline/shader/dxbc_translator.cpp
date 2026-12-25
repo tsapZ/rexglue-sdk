@@ -30,6 +30,8 @@ REXCVAR_DEFINE_BOOL(dxbc_source_map, false, "GPU/Shader", "Generate source maps 
 
 // (defined in graphics/flags.cpp: the SPIR-V translator reads it too)
 
+REXCVAR_DECLARE(int32_t, shader_cache_salt);  // flags.cpp
+
 namespace rex::graphics {
 using namespace ucode;
 
@@ -925,6 +927,12 @@ void DxbcShaderTranslator::StartTranslation() {
   // If not translating anything, don't start the main loop.
   if (is_depth_only_pixel_shader_) {
     return;
+  }
+
+  if (const int32_t salt = REXCVAR_GET(shader_cache_salt)) {
+    // Overwritten at once, pc starts at 0.
+    a_.OpMov(dxbc::Dest::R(system_temp_ps_pc_p0_a0_, 0b0010), dxbc::Src::LU(uint32_t(salt)));
+    a_.OpMov(dxbc::Dest::R(system_temp_ps_pc_p0_a0_, 0b0010), dxbc::Src::LU(0));
   }
 
   // Start the main loop (for jumping to labels by setting pc and continuing).

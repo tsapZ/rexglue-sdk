@@ -55,6 +55,12 @@ REXCVAR_DEFINE_BOOL(texture_plain_formats_first, true, "GPU/Shader",
 // (vkGetShaderInfoAMD, 2026-12-24). 0 * infinity is NaN on the host, so looking at the product alone gives the same
 // result with 47; the only difference is NaN * a number other than 0, which is then 0 and not NaN. 2 leaves the rule out
 // and only shows what it costs: normalising a zero vector then draws NaN.
+REXCVAR_DEFINE_INT32(shader_cache_salt, 0, "GPU/Shader",
+                     "For tests of a first start: a number not used before makes every shader new "
+                     "to the graphics driver, whose own cache would have it otherwise (0 = off). "
+                     "The picture stays the same")
+    .range(0, 1000000)
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_INT32(spirv_zero_multiply, 0, "GPU/Shader",
                      "How Vulkan shaders keep the rule that 0 times anything is 0: 0 looks at both factors, 1 only at "
                      "the product (faster), 2 not at all (for measurements only)")
