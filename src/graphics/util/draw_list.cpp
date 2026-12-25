@@ -1,13 +1,10 @@
 #include <rex/graphics/util/draw_list.h>
 
-#include <atomic>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
-#include <mutex>
 #include <string>
-#include <utility>
 
 #include <fmt/format.h>
 
@@ -68,19 +65,9 @@ constexpr Listed kCopy[] = {
 constexpr size_t kListedCount = std::size(kListed), kCopyCount = std::size(kCopy);
 static_assert(kListedCount + kCopyCount <= 64);
 constexpr uint32_t kCopyMode = 6;
-std::atomic<bool> g_requested{false};  // looked at once per frame, without the lock
-std::mutex g_request_lock;
-std::filesystem::path g_request_file;
-
 constexpr size_t kLongest = 8 * 1024 * 1024;  // a frame of these games is far below 1 MB
 
 }  // namespace
-
-void RequestDrawList(std::filesystem::path file) {
-  std::lock_guard lock(g_request_lock);
-  g_request_file = std::move(file);
-  g_requested.store(true, std::memory_order_release);
-}
 
 void DrawList::Swap(uint32_t width, uint32_t height) {
   if (running_) {
@@ -91,12 +78,7 @@ void DrawList::Swap(uint32_t width, uint32_t height) {
     text_.shrink_to_fit();
     return;
   }
-  if (g_requested.load(std::memory_order_acquire)) {
-    std::lock_guard lock(g_request_lock);
-    file_ = std::move(g_request_file);
-    g_request_file.clear();
-    g_requested.store(false, std::memory_order_relaxed);
-  } else {
+  if (!TakeDrawListRequest(file_)) {
     const uint32_t wanted = REXCVAR_GET(gpu_draw_list);
     if (wanted == asked_) return;
     asked_ = wanted;

@@ -17,6 +17,8 @@ class Shader;
 // Writes the next whole frame's list to `file`, once and shortly after; a second call before that replaces the first.
 // Any thread. The settings gpu_draw_list and gpu_draw_list_file do the same from a script.
 void RequestDrawList(std::filesystem::path file);
+// For the GPU thread: whether there is a request, which it then has in `file`.
+bool TakeDrawListRequest(std::filesystem::path& file);
 
 // GPU command thread only.
 class DrawList {

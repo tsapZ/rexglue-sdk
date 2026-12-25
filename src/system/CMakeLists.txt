@@ -46,6 +46,7 @@ set(REXSYSTEM_SOURCES
     gpu_plugin_loader.cpp
     shader_constant_overrides.cpp
     texture_patch.cpp
+    draw_list_request.cpp
     edram_layout.cpp
     frame_gate.cpp
     thread.cpp
