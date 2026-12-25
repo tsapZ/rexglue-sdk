@@ -353,9 +353,12 @@ bool ReXApp::SetupPresentation() {
       REXLOG_ERROR("Graphics presentation setup failed: {:08X}", status);
       if (rex::system::NoteGpuFailed("its Vulkan device or presenter could not be made")) {
         // Without a word the game would just not start.
+        const bool german = rex::cvar::GetFlagByName("user_language") == "3";  // XLanguage::kGerman, set by the game
         rex::ShowSimpleMessageBox(rex::SimpleMessageBoxType::Error,
-                                  "The Native renderer (Vulkan) could not start on this PC. Start the "
-                                  "game again: it uses the standard renderer then.");
+                                  german ? "Der Renderer \"Native\" (Vulkan) konnte auf diesem PC nicht starten. Starte das "
+                                           "Spiel noch einmal: Dann nimmt es den normalen Renderer."
+                                         : "The Native renderer (Vulkan) could not start on this PC. Start the "
+                                           "game again: it uses the standard renderer then.");
       }
       return false;
     }
