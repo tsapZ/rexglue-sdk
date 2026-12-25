@@ -38,10 +38,15 @@ REXCVAR_DEFINE_INT32(native_pipeline_creation_threads, -1, "GPU/Native",
                      "half the logical processors, at most 8; 0 creates them synchronously)")
     .range(-1, 32)
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
-REXCVAR_DEFINE_BOOL(native_quick_pipelines, false, "GPU/Native",
-                    "Create a pipeline a draw waits for without the driver's optimisations first "
-                    "and replace it by the optimised one made in the background: fewer objects "
-                    "are missing at a first start, which has no stored pipelines")
+// Measured with empty caches in Spyro's Adventure (2026-12-25): an RX 6800 XT needs a fifth less
+// driver time and leaves a third fewer draws out with it. Intel's driver ignores the flag: the good
+// pipeline then came out of its cache at once, so the quick one had been compiled in full.
+REXCVAR_DEFINE_INT32(native_quick_pipelines, -1, "GPU/Native",
+                     "Create a pipeline a draw waits for without the driver's optimisations first "
+                     "and replace it by the optimised one made in the background: fewer objects "
+                     "are missing at a first start, which has no stored pipelines (-1 for auto: "
+                     "on AMD cards; 0 off, 1 on)")
+    .range(-1, 1)
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_INT32(pipeline_wait_budget_ms, 4, "GPU",
                      "With async shader compilation: how long per frame draws may wait for a "
@@ -393,6 +398,12 @@ bool NativeCommandProcessor::SetupContext() {
             : std::min(uint32_t(REXCVAR_GET(native_pipeline_creation_threads)),
                        logical_processors);
   }
+  const int32_t quick_setting = REXCVAR_GET(native_quick_pipelines);
+  const bool quick_first =
+      quick_setting < 0 ? vulkan_device_->properties().vendorID ==
+                              uint32_t(ui::GraphicsProvider::GpuVendorID::kAMD)
+                        : quick_setting != 0;
+  quick_pipelines_.log_slow.store(REXCVAR_GET(native_frame_stats), std::memory_order_relaxed);
   if (pipeline_creation_thread_count) {
     // The jobs use the device and the cache mutex, both of which outlive the queue: the queue is
     // reset in ShutdownContext before the device is cleared, and is declared after the mutex.
@@ -403,12 +414,13 @@ bool NativeCommandProcessor::SetupContext() {
         [device, cache_mutex, counters = &quick_pipelines_](PendingPipeline& job) {
           CreatePendingPipelineJob(*device, job, cache_mutex, counters);
         },
-        REXCVAR_GET(native_quick_pipelines));
+        quick_first);
     pipeline_creation_thread_count = uint32_t(queue->thread_count());
     if (pipeline_creation_thread_count) {
       pipeline_creation_ = std::move(queue);
-      REXGPU_INFO("Native Vulkan: {} graphics pipeline creation threads",
-                  pipeline_creation_thread_count);
+      REXGPU_INFO("Native Vulkan: {} graphics pipeline creation threads{}",
+                  pipeline_creation_thread_count,
+                  quick_first ? ", unoptimised pipelines first" : "");
     }
   }
   draw_uploads_ = std::make_unique<ui::vulkan::VulkanUploadBufferPool>(
