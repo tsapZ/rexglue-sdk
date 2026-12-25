@@ -38,6 +38,11 @@ REXCVAR_DEFINE_INT32(native_pipeline_creation_threads, -1, "GPU/Native",
                      "half the logical processors, at most 8; 0 creates them synchronously)")
     .range(-1, 32)
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_BOOL(native_quick_pipelines, false, "GPU/Native",
+                    "Create a pipeline a draw waits for without the driver's optimisations first "
+                    "and replace it by the optimised one made in the background: fewer objects "
+                    "are missing at a first start, which has no stored pipelines")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_INT32(pipeline_wait_budget_ms, 4, "GPU",
                      "With async shader compilation: how long per frame draws may wait for a "
                      "pipeline still being created before they are skipped (0 = skip at once)")
@@ -394,9 +399,11 @@ bool NativeCommandProcessor::SetupContext() {
     const auto* device = vulkan_device_;
     auto* cache_mutex = &pipeline_cache_mutex_;
     auto queue = std::make_unique<PipelineCreationQueue>(
-        pipeline_creation_thread_count, [device, cache_mutex](PendingPipeline& job) {
-          CreatePendingPipelineJob(*device, job, cache_mutex);
-        });
+        pipeline_creation_thread_count,
+        [device, cache_mutex, counters = &quick_pipelines_](PendingPipeline& job) {
+          CreatePendingPipelineJob(*device, job, cache_mutex, counters);
+        },
+        REXCVAR_GET(native_quick_pipelines));
     pipeline_creation_thread_count = uint32_t(queue->thread_count());
     if (pipeline_creation_thread_count) {
       pipeline_creation_ = std::move(queue);
@@ -530,11 +537,28 @@ void NativeCommandProcessor::TakePipelineStats() {
     stats_.pipeline_job_us += creation_ns / 1000;
     if (created) {
       ++stats_.pipelines_created;
-      last_pipeline_created_swap_ = guest_frame_count();
-      pipeline_count_.fetch_add(1, std::memory_order_release);
+      // A quick one is not in the cache that is saved, the good one after it counts below.
+      if (!pipeline->IsQuick()) {
+        last_pipeline_created_swap_ = guest_frame_count();
+        pipeline_count_.fetch_add(1, std::memory_order_release);
+      }
     }
     return true;
   });
+  const auto take = [](std::atomic<uint64_t>& counter) {
+    return counter.load(std::memory_order_relaxed)
+               ? counter.exchange(0, std::memory_order_relaxed)
+               : 0;
+  };
+  stats_.pipelines_cached += take(quick_pipelines_.cached);
+  stats_.pipelines_quick += take(quick_pipelines_.quick);
+  stats_.pipeline_quick_us += take(quick_pipelines_.quick_us);
+  stats_.pipeline_improved_us += take(quick_pipelines_.improved_us);
+  if (const uint64_t improved = take(quick_pipelines_.improved)) {
+    stats_.pipelines_improved += improved;
+    last_pipeline_created_swap_ = guest_frame_count();
+    pipeline_count_.fetch_add(size_t(improved), std::memory_order_release);
+  }
 }
 
 void NativeCommandProcessor::FrameStats::Add(const FrameStats& other) {
@@ -561,6 +585,11 @@ void NativeCommandProcessor::FrameStats::Add(const FrameStats& other) {
   watch_arms += other.watch_arms;
   watch_arm_pages += other.watch_arm_pages;
   pipelines_created += other.pipelines_created;
+  pipelines_cached += other.pipelines_cached;
+  pipelines_quick += other.pipelines_quick;
+  pipeline_quick_us += other.pipeline_quick_us;
+  pipelines_improved += other.pipelines_improved;
+  pipeline_improved_us += other.pipeline_improved_us;
   pipeline_us += other.pipeline_us;
   pipeline_max_us = std::max(pipeline_max_us, other.pipeline_max_us);
   pipeline_job_us += other.pipeline_job_us;
@@ -673,6 +702,23 @@ void NativeCommandProcessor::LogFrameStats(const FrameStats& stats, uint64_t fra
     return;
   }
   REXGPU_INFO("{}", text);
+  if (stats.pipelines_created || stats.pipelines_improved) {
+    // How many different shaders the pipelines have: what could be shared between them.
+    std::unordered_set<const void*> vertex_shaders, pixel_shaders;
+    for (const auto& entry : pipelines_) {
+      vertex_shaders.insert(entry.first.vertex);
+      pixel_shaders.insert(entry.first.pixel);
+    }
+    REXGPU_INFO(
+        "Native Vulkan pipelines (frame {}): {} so far with {} vertex and {} pixel shaders; {} new, "
+        "{} ms in all; quick first: {} in {} ms, {} not needed (in the cache), {} improved in {} "
+        "ms, {} to improve",
+        frame, pipelines_.size(), vertex_shaders.size(), pixel_shaders.size(),
+        stats.pipelines_created, stats.pipeline_job_us / 1000, stats.pipelines_quick,
+        stats.pipeline_quick_us / 1000, stats.pipelines_cached, stats.pipelines_improved,
+        stats.pipeline_improved_us / 1000,
+        pipeline_creation_ ? pipeline_creation_->ImprovementsLeft() : 0);
+  }
   LogDrawCost(stats, frame);
 }
 
@@ -799,9 +845,11 @@ void NativeCommandProcessor::DestroyCachedPipelines() {
     const auto& vk = vulkan_device_->functions();
     const VkDevice device = vulkan_device_->device();
     for (const auto& entry : pipelines_) {
-      const VkPipeline pipeline = entry.second->pipeline_handle();
-      if (pipeline != VK_NULL_HANDLE) {
-        vk.vkDestroyPipeline(device, pipeline, nullptr);
+      for (const VkPipeline pipeline :
+           {entry.second->pipeline_handle(), entry.second->improved_handle()}) {
+        if (pipeline != VK_NULL_HANDLE) {
+          vk.vkDestroyPipeline(device, pipeline, nullptr);
+        }
       }
     }
   }

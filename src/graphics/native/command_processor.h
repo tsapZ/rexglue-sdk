@@ -387,6 +387,8 @@ class NativeCommandProcessor : public CommandProcessor {
   // pipeline cache data and merges are externally synchronized against creation; creations do
   // not wait for each other.
   std::shared_timed_mutex pipeline_cache_mutex_;
+  // Written by the creation threads, so declared before their queue.
+  QuickPipelineCounters quick_pipelines_;
   // Graphics pipeline creation threads. Reset after the passes that point into the pipeline cache
   // are gone; its destructor drains the jobs it accepted before returning, and the cache and
   // bindings it reads are destroyed after this in ShutdownContext.
@@ -496,6 +498,12 @@ class NativeCommandProcessor : public CommandProcessor {
     // Pipelines created: how many, how long the command processor was blocked on them, the
     // longest single block, and the creation time summed over the creation threads.
     uint64_t pipelines_created = 0;
+    // native_quick_pipelines, see QuickPipelineCounters.
+    uint64_t pipelines_cached = 0;
+    uint64_t pipelines_quick = 0;
+    uint64_t pipeline_quick_us = 0;
+    uint64_t pipelines_improved = 0;
+    uint64_t pipeline_improved_us = 0;
     uint64_t pipeline_us = 0;
     uint64_t pipeline_max_us = 0;
     uint64_t pipeline_job_us = 0;

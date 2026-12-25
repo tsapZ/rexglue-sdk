@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <condition_variable>
@@ -76,6 +77,9 @@ struct PendingPipeline {
   uint64_t attempt_frame = 0;
   // Made from the stored list and not drawn with yet. Only the thread issuing draws uses it.
   bool preloaded = false;
+  // A draw waits for this one: an unoptimised pipeline may be made first (native_quick_pipelines).
+  // Set by the thread that took the job from the queue, before it creates anything.
+  bool quick_first = false;
 
   // Fills the create-info with the state the key describes. The shaders, the layout and the cache
   // are not part of it.
@@ -84,7 +88,16 @@ struct PendingPipeline {
   // Creation. Begin is called by the creation thread (or by the recording thread in synchronous
   // mode); Complete publishes the result and wakes every waiter.
   void Begin();
-  void Complete(VkPipeline pipeline, bool failed, uint64_t creation_ns);
+  // `quick`: the pipeline is the unoptimised one, and the shaders are kept for the good one.
+  void Complete(VkPipeline pipeline, bool failed, uint64_t creation_ns, bool quick = false);
+  // The good pipeline for a job completed with a quick one; draws recorded from now on use it. Null
+  // if there will be none, the quick one stays then. The quick one is kept in any case: command
+  // buffers in flight may refer to it.
+  void Improve(VkPipeline pipeline);
+  // Whether the job was completed with a quick pipeline. Doesn't change any more after Complete.
+  bool IsQuick() const {
+    return state_.load(std::memory_order_acquire) == State::kDone && quick_;
+  }
   // Blocks until Complete; false if the pipeline could not be created.
   bool Wait(VkPipeline& pipeline, uint64_t& wait_ns);
   // Blocks until Complete or max_wait_us elapses; false on timeout (the job stays pending for a
@@ -96,18 +109,28 @@ struct PendingPipeline {
   // Whether a failed job may be replaced by its next attempt at this frame: only on a frame after
   // the attempt was made in, and only below kMaxPipelineAttempts.
   bool CanRetryAtFrame(uint64_t frame_serial) const;
-  // The pipeline handle, valid after Wait or after the creation queue's WaitAll.
+  // The pipeline handles to destroy, valid after the creation queue's WaitAll: the first one made,
+  // and the good one if that was a quick one.
   VkPipeline pipeline_handle() const { return pipeline_handle_; }
+  VkPipeline improved_handle() const { return improved_.load(std::memory_order_acquire); }
   // Takes this job's creation time once, after it finished.
   bool TakeStats(uint64_t& creation_ns, bool& created);
 
  private:
+  // What a draw uses now. Only once the state is kDone.
+  VkPipeline Current() const {
+    const VkPipeline improved = improved_.load(std::memory_order_acquire);
+    return improved != VK_NULL_HANDLE ? improved : pipeline_handle_;
+  }
+
   enum class State : uint8_t { kQueued, kRunning, kDone, kFailed };
   mutable std::mutex mutex_;
   std::condition_variable done_cond_;
   // Read without the mutex once the result is published, so a warm cache hit does not lock.
   std::atomic<State> state_{State::kQueued};
   VkPipeline pipeline_handle_ = VK_NULL_HANDLE;
+  bool quick_ = false;
+  std::atomic<VkPipeline> improved_{VK_NULL_HANDLE};
   uint64_t creation_ns_ = 0;
   bool stats_taken_ = false;
   // Checked before the mutex by the statistics pass, which visits every cached pipeline.
@@ -221,11 +244,24 @@ struct DrawPipelines {
   auto end() const { return map.end(); }
 };
 
+// What native_quick_pipelines did, for the statistics. Written by the creation threads.
+struct QuickPipelineCounters {
+  // Good pipelines the cache had, so that no quick one was needed.
+  std::atomic<uint64_t> cached{0};
+  std::atomic<uint64_t> quick{0};
+  std::atomic<uint64_t> quick_us{0};
+  std::atomic<uint64_t> improved{0};
+  std::atomic<uint64_t> improved_us{0};
+};
+
 // Creates the job's shader modules and pipeline from its own state, taking the shared side of the
 // pipeline cache mutex for vkCreateGraphicsPipelines (or no lock if none is supplied). Called by
-// a creation thread, or by the recording thread when no creation threads exist.
+// a creation thread, or by the recording thread when no creation threads exist. For a job with
+// quick_first it makes the unoptimised pipeline unless the cache has the good one, and called again
+// for the same job the good one.
 void CreatePendingPipelineJob(const ui::vulkan::VulkanDevice& vulkan_device, PendingPipeline& job,
-                              std::shared_timed_mutex* pipeline_cache_mutex);
+                              std::shared_timed_mutex* pipeline_cache_mutex,
+                              QuickPipelineCounters* quick_counters = nullptr);
 
 // A small pool of threads creating graphics pipelines. Jobs are independent; a job is run by
 // exactly one thread, so creation calls never wait for each other. The pipelines of draws come
@@ -233,13 +269,17 @@ void CreatePendingPipelineJob(const ui::vulkan::VulkanDevice& vulkan_device, Pen
 // never takes one of the latter, so a draw does not wait for a long creation nobody needs yet.
 // WaitAll only waits for the jobs it has accepted, and the destructor drains the ones of draws
 // before returning.
+// With quick_first the jobs of draws may be completed with an unoptimised pipeline. Those come back
+// for the good one after everything else, on at most half of the threads: the picture is whole
+// already, and the game needs the processor too.
 class PipelineCreationQueue {
  public:
   // Called with a job taken from the queue. Jobs must call PendingPipeline::Complete exactly
-  // once; an exception is reported as a failed pipeline.
+  // once, and PendingPipeline::Improve when called again for one completed with a quick pipeline;
+  // an exception is reported as a failed pipeline.
   using Creator = std::function<void(PendingPipeline&)>;
 
-  PipelineCreationQueue(size_t thread_count, Creator creator);
+  PipelineCreationQueue(size_t thread_count, Creator creator, bool quick_first = false);
   ~PipelineCreationQueue();
   PipelineCreationQueue(const PipelineCreationQueue&) = delete;
   PipelineCreationQueue& operator=(const PipelineCreationQueue&) = delete;
@@ -257,27 +297,42 @@ class PipelineCreationQueue {
   void DropPreloads();
   // Whether no preload is queued or running.
   bool PreloadsDone();
-  // Blocks until no job is queued or running.
+  // Good pipelines still to be made for quick ones, the running ones included.
+  size_t ImprovementsLeft();
+  // Blocks until no job is queued or running. The good pipelines not started yet are given up, the
+  // quick ones stay: the callers are about to change what the jobs read, and all of them could take
+  // a minute.
   void WaitAll();
 
  private:
   void Run();
-  bool CanTakePreload() const {
-    return !preloads_.empty() &&
-           (threads_wanted_ < 2 || running_preloads_ < threads_wanted_ - 1);
+  // One thread is left for the draws.
+  bool HasThreadBesidesDraws() const {
+    return threads_wanted_ < 2 || running_preloads_ + running_improvements_ < threads_wanted_ - 1;
   }
+  bool CanTakePreload() const { return !preloads_.empty() && HasThreadBesidesDraws(); }
+  bool CanTakeImprovement() const {
+    return !improvements_.empty() && HasThreadBesidesDraws() &&
+           running_improvements_ < std::max(threads_wanted_ / 2, size_t(1));
+  }
+  void DropImprovementsLocked();
 
   Creator creator_;
   // Set before the threads start, unlike threads_.size().
   const size_t threads_wanted_;
+  const bool quick_first_;
   std::vector<std::unique_ptr<rex::thread::Thread>> threads_;
   std::mutex mutex_;
   std::condition_variable cond_;
   std::condition_variable idle_cond_;
   std::deque<std::shared_ptr<PendingPipeline>> jobs_;
   std::deque<std::shared_ptr<PendingPipeline>> preloads_;
+  std::deque<std::shared_ptr<PendingPipeline>> improvements_;
   size_t running_ = 0;
   size_t running_preloads_ = 0;
+  size_t running_improvements_ = 0;
+  // Callers in WaitAll: no improvement is accepted meanwhile.
+  size_t waiting_for_all_ = 0;
   bool stopping_ = false;
 };
 

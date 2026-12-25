@@ -122,7 +122,8 @@ void PendingPipeline::Begin() {
   }
 }
 
-void PendingPipeline::Complete(VkPipeline pipeline, bool failed, uint64_t creation_ns) {
+void PendingPipeline::Complete(VkPipeline pipeline, bool failed, uint64_t creation_ns,
+                               bool quick) {
   {
     std::lock_guard<std::mutex> lock(mutex_);
     const State current = state_.load(std::memory_order_relaxed);
@@ -132,15 +133,27 @@ void PendingPipeline::Complete(VkPipeline pipeline, bool failed, uint64_t creati
     }
     pipeline_handle_ = pipeline;
     creation_ns_ = creation_ns;
+    quick_ = quick;
     // The handle and time are written before the state that publishes them.
     state_.store(failed || pipeline == VK_NULL_HANDLE ? State::kFailed : State::kDone,
                  std::memory_order_release);
     // The SPIR-V is only needed for vkCreateShaderModule; the entry lives as long as the cache.
-    std::vector<uint8_t>().swap(vs_code);
-    std::vector<uint8_t>().swap(ps_code);
+    if (!quick) {
+      std::vector<uint8_t>().swap(vs_code);
+      std::vector<uint8_t>().swap(ps_code);
+    }
     stats_pending_.store(true, std::memory_order_release);
   }
   done_cond_.notify_all();
+}
+
+void PendingPipeline::Improve(VkPipeline pipeline) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (pipeline != VK_NULL_HANDLE) {
+    improved_.store(pipeline, std::memory_order_release);
+  }
+  std::vector<uint8_t>().swap(vs_code);
+  std::vector<uint8_t>().swap(ps_code);
 }
 
 bool PendingPipeline::Wait(VkPipeline& pipeline, uint64_t& wait_ns) {
@@ -148,7 +161,7 @@ bool PendingPipeline::Wait(VkPipeline& pipeline, uint64_t& wait_ns) {
   const State fast = state_.load(std::memory_order_acquire);
   if (fast == State::kDone || fast == State::kFailed) {
     wait_ns = 0;
-    pipeline = (fast == State::kDone) ? pipeline_handle_ : VK_NULL_HANDLE;
+    pipeline = (fast == State::kDone) ? Current() : VK_NULL_HANDLE;
     return fast == State::kDone;
   }
   const auto start = std::chrono::steady_clock::now();
@@ -161,7 +174,7 @@ bool PendingPipeline::Wait(VkPipeline& pipeline, uint64_t& wait_ns) {
       std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start)
           .count());
   const bool created = state_.load(std::memory_order_relaxed) == State::kDone;
-  pipeline = created ? pipeline_handle_ : VK_NULL_HANDLE;
+  pipeline = created ? Current() : VK_NULL_HANDLE;
   return created;
 }
 
@@ -170,7 +183,7 @@ bool PendingPipeline::WaitFor(VkPipeline& pipeline, uint64_t& wait_ns, uint64_t 
   const State fast = state_.load(std::memory_order_acquire);
   if (fast == State::kDone || fast == State::kFailed) {
     wait_ns = 0;
-    pipeline = (fast == State::kDone) ? pipeline_handle_ : VK_NULL_HANDLE;
+    pipeline = (fast == State::kDone) ? Current() : VK_NULL_HANDLE;
     return fast == State::kDone;
   }
   // The budget is already spent: report not ready without locking or reading the clock, so the
@@ -191,7 +204,7 @@ bool PendingPipeline::WaitFor(VkPipeline& pipeline, uint64_t& wait_ns, uint64_t 
       std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start)
           .count());
   const bool created = state_.load(std::memory_order_relaxed) == State::kDone;
-  pipeline = created ? pipeline_handle_ : VK_NULL_HANDLE;
+  pipeline = created ? Current() : VK_NULL_HANDLE;
   return created;
 }
 
@@ -220,7 +233,11 @@ bool PendingPipeline::TakeStats(uint64_t& creation_ns, bool& created) {
 }
 
 void CreatePendingPipelineJob(const ui::vulkan::VulkanDevice& vulkan_device, PendingPipeline& job,
-                              std::shared_timed_mutex* pipeline_cache_mutex) {
+                              std::shared_timed_mutex* pipeline_cache_mutex,
+                              QuickPipelineCounters* quick_counters) {
+  // The second call for a job completed with a quick pipeline.
+  const bool improving = job.IsQuick();
+  bool quick = false;
   job.Begin();
   const uint64_t start = SteadyNowNs();
   const auto& vk = vulkan_device.functions();
@@ -246,11 +263,35 @@ void CreatePendingPipelineJob(const ui::vulkan::VulkanDevice& vulkan_device, Pen
     if (pipeline_cache_mutex) {
       cache_lock = std::shared_lock<std::shared_timed_mutex>(*pipeline_cache_mutex);
     }
-    failed = vk.vkCreateGraphicsPipelines(job.device, job.pipeline_cache, 1, &job.pipeline, nullptr,
-                                          &pipeline) != VK_SUCCESS;
-    if (failed) {
-      pipeline = VK_NULL_HANDLE;
+    const auto create = [&](VkPipelineCreateFlags flags, VkPipelineCache cache) {
+      VkGraphicsPipelineCreateInfo info = job.pipeline;
+      info.flags |= flags;
+      // VK_PIPELINE_COMPILE_REQUIRED is a success code without a pipeline.
+      if (vk.vkCreateGraphicsPipelines(job.device, cache, 1, &info, nullptr, &pipeline) !=
+          VK_SUCCESS) {
+        pipeline = VK_NULL_HANDLE;
+      }
+      return pipeline != VK_NULL_HANDLE;
+    };
+    bool created = false;
+    if (job.quick_first && !improving) {
+      // At a warm start the good one is only looked up: ask for it without compiling.
+      if (vulkan_device.properties().pipelineCreationCacheControl) {
+        created = create(VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT,
+                         job.pipeline_cache);
+        if (created && quick_counters) {
+          quick_counters->cached.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+      if (!created) {
+        // Not into the cache that is saved: the next start makes the good one ahead of the draws.
+        quick = created = create(VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT, VK_NULL_HANDLE);
+      }
     }
+    if (!created) {
+      created = create(0, job.pipeline_cache);
+    }
+    failed = !created;
   }
   if (vs) {
     vk.vkDestroyShaderModule(job.device, vs, nullptr);
@@ -258,11 +299,22 @@ void CreatePendingPipelineJob(const ui::vulkan::VulkanDevice& vulkan_device, Pen
   if (ps) {
     vk.vkDestroyShaderModule(job.device, ps, nullptr);
   }
-  job.Complete(pipeline, failed, SteadyNowNs() - start);
+  const uint64_t creation_ns = SteadyNowNs() - start;
+  if (quick_counters && !failed && (improving || quick)) {
+    (improving ? quick_counters->improved : quick_counters->quick)
+        .fetch_add(1, std::memory_order_relaxed);
+    (improving ? quick_counters->improved_us : quick_counters->quick_us)
+        .fetch_add(creation_ns / 1000, std::memory_order_relaxed);
+  }
+  if (improving) {
+    job.Improve(pipeline);
+  } else {
+    job.Complete(pipeline, failed, creation_ns, quick);
+  }
 }
 
-PipelineCreationQueue::PipelineCreationQueue(size_t thread_count, Creator creator)
-    : creator_(std::move(creator)), threads_wanted_(thread_count) {
+PipelineCreationQueue::PipelineCreationQueue(size_t thread_count, Creator creator, bool quick_first)
+    : creator_(std::move(creator)), threads_wanted_(thread_count), quick_first_(quick_first) {
   threads_.reserve(thread_count);
   for (size_t i = 0; i < thread_count; ++i) {
     auto thread = rex::thread::Thread::Create({}, [this]() { Run(); });
@@ -279,6 +331,7 @@ PipelineCreationQueue::~PipelineCreationQueue() {
   {
     std::lock_guard<std::mutex> lock(mutex_);
     stopping_ = true;
+    DropImprovementsLocked();
   }
   cond_.notify_all();
   for (const auto& thread : threads_) {
@@ -338,35 +391,74 @@ bool PipelineCreationQueue::PreloadsDone() {
   return preloads_.empty() && running_preloads_ == 0;
 }
 
+size_t PipelineCreationQueue::ImprovementsLeft() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return improvements_.size() + running_improvements_;
+}
+
+void PipelineCreationQueue::DropImprovementsLocked() {
+  for (const auto& job : improvements_) {
+    // Frees the shaders.
+    job->Improve(VK_NULL_HANDLE);
+  }
+  improvements_.clear();
+}
+
 void PipelineCreationQueue::WaitAll() {
   std::unique_lock<std::mutex> lock(mutex_);
+  ++waiting_for_all_;
+  DropImprovementsLocked();
   idle_cond_.wait(lock,
                   [this]() { return jobs_.empty() && preloads_.empty() && running_ == 0; });
+  --waiting_for_all_;
 }
 
 void PipelineCreationQueue::Run() {
   std::unique_lock<std::mutex> lock(mutex_);
   for (;;) {
-    cond_.wait(lock, [this]() { return stopping_ || !jobs_.empty() || CanTakePreload(); });
-    const bool preload = jobs_.empty();
-    if (preload && !CanTakePreload()) {
-      // The destructor set stopping_, dropped the preloads and every queued job has been drained.
+    cond_.wait(lock, [this]() {
+      return stopping_ || !jobs_.empty() || CanTakePreload() || CanTakeImprovement();
+    });
+    const bool draw = !jobs_.empty();
+    const bool preload = !draw && CanTakePreload();
+    const bool improvement = !draw && !preload && CanTakeImprovement();
+    if (!draw && !preload && !improvement) {
+      // The destructor set stopping_, dropped the preloads and the improvements, and every queued
+      // job has been drained.
       return;
     }
-    auto& queue = preload ? preloads_ : jobs_;
+    auto& queue = draw ? jobs_ : preload ? preloads_ : improvements_;
     std::shared_ptr<PendingPipeline> job = std::move(queue.front());
     queue.pop_front();
     ++running_;
     running_preloads_ += preload;
+    running_improvements_ += improvement;
     lock.unlock();
+    if (!improvement) {
+      // Nobody waits for a preload yet, so that one is made well at once.
+      job->quick_first = draw && quick_first_;
+    }
     try {
       creator_(*job);
     } catch (...) {
-      job->Complete(VK_NULL_HANDLE, true, 0);
+      if (improvement) {
+        job->Improve(VK_NULL_HANDLE);
+      } else {
+        job->Complete(VK_NULL_HANDLE, true, 0);
+      }
     }
     lock.lock();
     --running_;
     running_preloads_ -= preload;
+    running_improvements_ -= improvement;
+    if (!improvement && job->IsQuick()) {
+      if (stopping_ || waiting_for_all_) {
+        job->Improve(VK_NULL_HANDLE);
+      } else {
+        improvements_.push_back(std::move(job));
+        cond_.notify_one();
+      }
+    }
     idle_cond_.notify_all();
   }
 }
