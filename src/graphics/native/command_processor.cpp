@@ -8,6 +8,7 @@
 #include <exception>
 #include <numeric>
 #include <optional>
+#include <thread>
 
 #include <xxhash.h>
 
@@ -6060,6 +6061,31 @@ void NativeCommandProcessor::LogGpuWait() {
   gpu_wait_frames_ = 0;
 }
 
+void NativeCommandProcessor::RunFailTest() {
+  const uint32_t frame = fail_test_frames_++;
+  const auto now = [frame](std::string_view kind) {
+    return system::GpuFailTestFrame(kind) == std::optional<uint32_t>(frame);
+  };
+  if (now("lost")) {
+    REXGPU_WARN("native_fail_test: the graphics device counts as lost from here");
+    graphics_system_->OnHostGpuLossFromAnyThread(true);
+  } else if (now("crash")) {
+    REXGPU_WARN("native_fail_test: the renderer crashes here");
+    // Nothing is ever mapped at the first page. Volatile: the compiler must not leave it out.
+    volatile uintptr_t nowhere = 16;
+    *reinterpret_cast<volatile uint32_t*>(nowhere) = 0;
+  } else if (now("hang") || now("slow")) {
+    // As a wait for the graphics card in RetireFrame, without giving it anything to do.
+    const bool forever = now("hang");
+    REXGPU_WARN("native_fail_test: the renderer stops here");
+    system::NoteGpuAnswering(false);
+    do {
+      std::this_thread::sleep_for(std::chrono::seconds(15));
+    } while (forever);
+    system::NoteGpuAnswering(true);
+  }
+}
+
 bool NativeCommandProcessor::RetireFrame(FrameSlot& frame) {
   if (!frame.submitted) {
     return true;
@@ -6068,7 +6094,18 @@ bool NativeCommandProcessor::RetireFrame(FrameSlot& frame) {
   VkResult result = vk.vkGetFenceStatus(vulkan_device_->device(), frame.fence);
   if (result == VK_NOT_READY) {
     const auto wait_start = std::chrono::steady_clock::now();
-    result = vk.vkWaitForFences(vulkan_device_->device(), 1, &frame.fence, VK_TRUE, UINT64_MAX);
+    // A frame takes milliseconds, and a driver that resets the card reports the lost device by
+    // itself. Longer than this, the start guard knows it, should the game be ended meanwhile.
+    constexpr uint64_t kPatienceNs = 8'000'000'000;
+    result = vk.vkWaitForFences(vulkan_device_->device(), 1, &frame.fence, VK_TRUE, kPatienceNs);
+    if (result == VK_TIMEOUT) {
+      REXGPU_ERROR("Native Vulkan: the graphics card has not finished a frame for {} s, waiting on",
+                   kPatienceNs / 1'000'000'000);
+      system::NoteGpuAnswering(false);
+      result = vk.vkWaitForFences(vulkan_device_->device(), 1, &frame.fence, VK_TRUE, UINT64_MAX);
+      system::NoteGpuAnswering(true);
+      REXGPU_WARN("Native Vulkan: the graphics card answers again ({})", int(result));
+    }
     const uint64_t waited_us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
                                             std::chrono::steady_clock::now() - wait_start)
                                             .count());
@@ -6211,6 +6248,9 @@ void NativeCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t width,
   const bool fresh = ready && presented_ && presented_->TakeResolvedOutput();
   if (ready && presented_ && started_frames_ < kStartedFrames && ++started_frames_ == kStartedFrames) {
     system::NoteGpuRunning();
+  }
+  if (fail_test_) {
+    RunFailTest();
   }
   // Creation threads compile while the next frame is queued: count what finished, without
   // waiting for the jobs the frame that is starting will need.

@@ -140,7 +140,7 @@ X_STATUS GraphicsSystem::SetupGuestGpu(runtime::FunctionDispatcher* function_dis
   command_processor_ = CreateCommandProcessor();
   if (!command_processor_->Initialize()) {
     REXGPU_ERROR("Unable to initialize command processor");
-    system::NoteGpuFailed("its command processor could not be started");
+    system::NoteGpuFailed(system::GpuFailure::kStart, "its command processor could not be started");
     return X_STATUS_UNSUCCESSFUL;
   }
   command_processor_->SetDesiredSwapPostEffect(ParseSwapPostEffect(REXCVAR_GET(swap_post_effect)));
@@ -265,7 +265,7 @@ void GraphicsSystem::OnHostGpuLossFromAnyThread([[maybe_unused]] bool is_respons
   // In the log too (FatalError writes to stderr only): the driver was updated, restarted itself or gave up on a command.
   // The launcher looks for this line.
   REXLOG_ERROR("Graphics device lost");
-  system::NoteGpuFailed("the graphics device was lost");
+  system::NoteGpuFailed(system::GpuFailure::kDeviceLost, "the graphics device was lost");
   rex::FatalError("Graphics device lost (probably due to an internal error)");
 }
 

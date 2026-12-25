@@ -40,6 +40,9 @@ class VulkanProvider : public GraphicsProvider {
  private:
   explicit VulkanProvider() = default;
 
+  friend bool CreateProviderAhead();
+  static std::unique_ptr<VulkanProvider> CreateNew(bool with_gpu_emulation, bool with_presentation);
+
   std::unique_ptr<VulkanInstance> vulkan_instance_;
 
   // Depends on the instance.

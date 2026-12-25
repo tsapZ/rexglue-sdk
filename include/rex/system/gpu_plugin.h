@@ -58,8 +58,8 @@ using GpuCreateFn = IGraphicsSystem* (*)(uint32_t abi_version, const GpuCreateIn
 // graphics system. Returns nullptr after logging a detailed error (missing
 // file, missing exports, ABI mismatch, or factory failure). The library
 // handle is retained for process lifetime; plugins are never unloaded.
-// Also nullptr for "native" when it failed in the last start or the PC has no
-// Vulkan (gpu_start_guard.h): the host then loads "xenos".
+// Also nullptr for "native" when it failed before or the PC can't make a Vulkan
+// device for it (gpu_start_guard.h): the host then loads "xenos".
 std::unique_ptr<IGraphicsSystem> LoadGpuPlugin(std::string_view name,
                                                std::string_view backend = "any");
 

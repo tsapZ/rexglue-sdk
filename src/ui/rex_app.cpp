@@ -40,6 +40,10 @@
 #include <rex/ui/keybinds.h>
 #include <rex/version.h>
 
+#if REX_HAS_VULKAN
+#include <rex/ui/vulkan/provider_ahead.h>
+#endif
+
 #include <fmt/format.h>
 #include <imgui.h>
 
@@ -331,6 +335,9 @@ bool ReXApp::SetupPresentation() {
     rex::system::SetGpuStartGuardFile(resolved_defaults_.user_data_root / "native_renderer.txt",
                                       REXGLUE_BUILD_STAMP);
   }
+#if REX_HAS_VULKAN
+  rex::system::SetGpuDeviceCheck(rex::ui::vulkan::CreateProviderAhead);
+#endif
   OnPreSetup(config_);
 
   if (!config_.graphics && !config_.gpu_plugin.empty()) {
@@ -348,14 +355,16 @@ bool ReXApp::SetupPresentation() {
   if (config_.graphics) {
     // Not earlier: a start that only writes the settings for a launcher ends in OnPreSetup.
     rex::system::NoteGpuStarting();
-    X_STATUS status = config_.graphics->SetupPresentation(&app_context());
+    X_STATUS status = rex::system::GpuFailTestFrame("presenter")
+                          ? X_STATUS_UNSUCCESSFUL
+                          : config_.graphics->SetupPresentation(&app_context());
     if (XFAILED(status)) {
       REXLOG_ERROR("Graphics presentation setup failed: {:08X}", status);
-      if (rex::system::NoteGpuFailed("its Vulkan device or presenter could not be made")) {
+      if (rex::system::NoteGpuFailed(rex::system::GpuFailure::kStart,
+                                     "its Vulkan device or presenter could not be made")) {
         // Without a word the game would just not start.
         rex::ShowSimpleMessageBox(rex::SimpleMessageBoxType::Error,
-                                  "The Native renderer (Vulkan) could not start on this PC. Start the "
-                                  "game again: it uses the standard renderer then.");
+                                  rex::system::GetGpuStartFailedText());
       }
       return false;
     }

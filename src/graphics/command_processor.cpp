@@ -618,7 +618,7 @@ class GuestWaitTimer {
 
 void CommandProcessor::WorkerThreadMain() {
   if (!SetupContext()) {
-    system::NoteGpuFailed("its command processor could not be set up");
+    system::NoteGpuFailed(system::GpuFailure::kStart, "its command processor could not be set up");
     rex::FatalError("Unable to setup command processor internal state");
     return;
   }
