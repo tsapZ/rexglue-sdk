@@ -21,6 +21,7 @@
 #include <rex/logging.h>
 #include <rex/platform.h>
 #include <rex/platform/dynlib.h>
+#include <rex/system/gpu_start_guard.h>
 
 namespace rex::system {
 
@@ -55,6 +56,9 @@ std::vector<platform::DynamicLibrary>& LoadedPlugins() {
 }  // namespace
 
 std::unique_ptr<IGraphicsSystem> LoadGpuPlugin(std::string_view name, std::string_view backend) {
+  if (!MayLoadGpuPlugin(name)) {
+    return nullptr;
+  }
   auto path = rex::filesystem::GetExecutableFolder() / PluginFileName(name);
   if (!std::filesystem::exists(path)) {
     REXSYS_ERROR(
@@ -98,6 +102,7 @@ std::unique_ptr<IGraphicsSystem> LoadGpuPlugin(std::string_view name, std::strin
   }
 
   LoadedPlugins().push_back(std::move(library));
+  NoteGpuPluginLoaded(name);
   REXSYS_DEBUG("GPU plugin '{}' loaded ({})", name, path.filename().string());
   return std::unique_ptr<IGraphicsSystem>(graphics_system);
 }

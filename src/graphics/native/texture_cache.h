@@ -2,6 +2,8 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -18,6 +20,7 @@
 
 #include "color_image.h"
 #include "draw_pass.h"
+#include "texture_patches.h"
 
 namespace rex::graphics::native {
 
@@ -107,6 +110,12 @@ class NativeTextureCache {
   // Drops every texture and resolve, keeping samplers. The caller has waited for the submissions
   // that may still read them.
   void InvalidateAll();
+  // Once a second at a guest swap: frees the textures that weren't used for longest while the
+  // cache takes more memory than its limits.
+  void LimitMemory();
+  // Once a frame: puts the textures finished patches made in the place of the guest's, and reads
+  // the patched ones again after a RefreshTexturePatches.
+  void UpdatePatchedTextures();
   void ClearSamplers();
   void PruneResolvedDependents();
   // An image for a resolve's destination, with undefined contents: one that an earlier resolve left
@@ -131,7 +140,21 @@ class NativeTextureCache {
                : 0;
   }
 
-  std::unordered_map<uint32_t, CachedResolve>& resolved_images() { return resolved_images_; }
+  std::unordered_map<uint32_t, CachedResolve>& resolved_images() {
+    // The caller may add, replace or drop a resolve.
+    ++binding_version_;
+    return resolved_images_;
+  }
+  // Changes whenever the same shaders and fetch constants may be given other textures, views or
+  // samplers than before. What ReadTextures returned stays right as long as this, the submission
+  // (textures are kept alive per submission) and the sampler settings are the same.
+  uint64_t binding_version() const { return binding_version_; }
+  // Guest textures decoded since the previous call, for the statistics.
+  struct DecodeStats {
+    uint64_t count = 0;
+    uint64_t ns = 0;
+  };
+  DecodeStats TakeDecodeStats() { return std::exchange(decode_stats_, {}); }
   // Physical front buffer address of the last presented resolve. Kept across
   // submissions so eviction cannot drop the image the presenter is showing.
   std::optional<uint32_t>& presented_resolve_address() { return presented_resolve_address_; }
@@ -216,6 +239,10 @@ class NativeTextureCache {
                            uint32_t mip_page, bool signed_variant, DrawTexture& texture,
                            ui::vulkan::VulkanUploadBufferPool* uploads = nullptr,
                            uint64_t submission = 0);
+  // Logs, once for each reason, a texture whose memory a resolve wrote on the GPU only and that
+  // can't use the resolved image: it is read from guest memory, which may not hold the picture.
+  void NoteResolveNotSampled(const SlotSubresourceCache& slot_info, const DrawTexture& texture,
+                             const CachedResolve& resolve);
   // Turns a copy of an unsigned texture into its view for signed components.
   bool MakeSignedView(DrawTexture& texture, VkFormat signed_format);
   // `format` is the host format of the guest format's unsigned or signed view (`is_signed`); the
@@ -231,6 +258,14 @@ class NativeTextureCache {
                                                           OnCreated&& on_created, bool& failed,
                                                           CachedTextureEntry** entry_out = nullptr);
 
+  // An image for a cached texture, without texels; null if it can't be made.
+  std::shared_ptr<CachedTexture> CreateCachedTexture(const VkImageCreateInfo& image_info);
+  // Called with a texture whose guest data was just read into `entry`. If a patch is registered for
+  // it, true with `entry` holding the texture the patch made for the same data a moment ago, else
+  // the patch is queued.
+  bool ApplyKnownPatch(const xenos::xe_gpu_texture_fetch_t& fetch, const GuestTextureKey& key,
+                       const texture_util::TextureGuestLayout& layout, CachedTextureEntry& entry);
+
   static constexpr uint32_t kBucketShift = 18;  // 256 KiB = 64 pages = 1 bitmap word
   static constexpr size_t kBucketCount = kPhysicalMemorySize >> kBucketShift;
 
@@ -242,6 +277,9 @@ class NativeTextureCache {
   void SelectTextureEvictions();
   // Erases up to `count` entries the scan selected, skipping the ones used since.
   void EvictTextures(size_t count);
+  // Erases these entries of the map (`entries` are theirs) and everything that points to them.
+  void EraseTextures(std::span<const GuestTextureKey> victims,
+                     std::span<const CachedTextureEntry* const> entries);
   void RecomputeTexturePageWord(uint32_t block);
   void RecomputeResolvedPages();
 
@@ -270,6 +308,8 @@ class NativeTextureCache {
     return a;
   }();
   uint32_t custom_border_color_samplers_ = 0;
+  // The reasons NoteResolveNotSampled has logged.
+  uint32_t resolve_not_sampled_noted_ = 0;
   std::unordered_map<uint32_t, CachedResolve> resolved_images_;
   // Every image made for a resolve. Games put several targets of a frame into the same guest memory
   // one after the other, so each drops the one before it, and the next frame needs the same images
@@ -286,17 +326,38 @@ class NativeTextureCache {
   std::vector<GuestTextureKey> texture_evictions_;
   // clock_.retired when texture_evictions_ was filled: its victims were last used at or before it.
   uint64_t texture_evictions_retired_ = 0;
+  // The submission that was the next one at each of LimitMemory's checks within the lifetime of an
+  // unused texture.
+  struct MemoryCheck {
+    std::chrono::steady_clock::time_point time;
+    uint64_t next_submission = 0;
+  };
+  std::deque<MemoryCheck> memory_checks_;
+  std::chrono::steady_clock::time_point memory_logged_at_{};
+  uint64_t memory_logged_ = 0;
+  uint64_t memory_freed_ = 0;
+  size_t memory_freed_textures_ = 0;
   std::optional<uint32_t> presented_resolve_address_;
   std::unordered_map<DrawSampler, CachedSampler, DrawSamplerHash> samplers_;
   std::unordered_map<GuestTextureKey, CachedTextureEntry, GuestTextureKeyHash> cached_textures_;
   std::unordered_map<ResolvedCubeKey, CachedTextureEntry, ResolvedCubeKeyHash> resolved_cubes_;
   std::unordered_map<ResolvedCropKey, CachedTextureEntry, ResolvedCropKeyHash> resolved_crops_;
   std::array<std::vector<const GuestTextureKey*>, kBucketCount> texture_buckets_;
+  // The textures made by patches. They outlive their entries in cached_textures_ for a moment: a
+  // guest write beside a texture drops its entry, and the same data read again needs no new patch.
+  std::unordered_map<GuestTextureKey, std::shared_ptr<CachedTexture>, GuestTextureKeyHash>
+      patched_textures_;
+  static constexpr uint64_t kPatchedTextureKeepSubmissions = 300;
+  uint32_t patch_generation_ = 0;
+  uint32_t patches_applied_ = 0;
+  // Last, so its threads end before anything else here goes.
+  TexturePatchWorkers patch_workers_;
   // Fixed-size bitsets; resolved_pages_ is read atomically from guest threads (ResolvedPagesWord).
   std::vector<uint64_t> cached_only_pages_;
   std::vector<uint64_t> resolved_pages_;
   std::vector<uint64_t> scratch_resolved_pages_;
   std::vector<uint8_t> decode_row_scratch_;
+  DecodeStats decode_stats_;
   static constexpr size_t kSamplerFastCacheSize = 32;
   struct SamplerFastSlot {
     uint64_t epoch = 0;
@@ -345,6 +406,7 @@ class NativeTextureCache {
   };
   uint64_t cache_epoch_ = 1;
   uint64_t sampler_epoch_ = 1;
+  uint64_t binding_version_ = 1;
   std::array<SamplerFastSlot, kSamplerFastCacheSize> sampler_fast_cache_{};
   std::array<RawSamplerCacheEntry, kRawSamplerCacheSize> raw_sampler_cache_{};
   std::array<RawFetchCacheEntry, kRawFetchCacheSize> raw_fetch_cache_{};

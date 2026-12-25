@@ -20,11 +20,13 @@
 
 #include "color_image.h"
 #include "draw_input.h"
+#include "draw_profile.h"
 #include "pipeline_creation.h"
 
 namespace rex::graphics::native {
 
 class DepthResolve;
+struct PatchedLevels;
 
 // Decoded guest texture uploaded to a device-local image that survives across
 // draws and frames. Owned through shared_ptr so draws keep it alive while their
@@ -36,6 +38,8 @@ struct CachedTexture {
   VkImage image = VK_NULL_HANDLE;
   VkDeviceMemory memory = VK_NULL_HANDLE;
   VmaAllocation allocation = VK_NULL_HANDLE;
+  // What the image takes of the device's memory.
+  uint64_t memory_size = 0;
   // Guest physical byte ranges covered by the decoded texels.
   uint32_t base_start = 0;
   uint32_t base_length = 0;
@@ -54,6 +58,11 @@ struct CachedTexture {
   std::array<uint64_t, kTextureCubeArrayLayers> resolved_face_versions{};
   // Resolve version last copied into a cached cropped 2D GPU resolve.
   uint64_t resolved_crop_version = 0;
+  // Texture patches: the hash of the guest's top level (0 when it wasn't looked at), and for an
+  // image made from a patch its texels until they are uploaded.
+  uint64_t patch_hash = 0;
+  bool patched = false;
+  std::shared_ptr<const PatchedLevels> patched_levels;
   uint64_t last_use_submission = 0;
   uint64_t last_keepalive_submission = 0;
   // Keyed by format (UNORM and SNORM views share MUTABLE_FORMAT images),
@@ -316,6 +325,8 @@ struct DrawBindings {
   void RemoveTextureSetFromViewIndex(size_t stage, const TextureSetKey* key_ptr,
                                      VkImageView skip_view = VK_NULL_HANDLE);
   static constexpr size_t kFastTextureSetCacheSize = 64;
+  // For the statistics: texture sets that had to be looked up in the map.
+  uint64_t texture_set_map_lookups = 0;
   struct FastTextureSetSlot {
     uint64_t epoch = 0;
     size_t hash = 0;
@@ -334,6 +345,58 @@ struct DrawBindings {
   std::array<std::vector<std::pair<size_t, uint64_t>>, 2> retired_texture_sets_;
   std::array<std::array<std::vector<size_t>, 2>, kPendingTextureSetSlot + 1> ephemeral_texture_sets_;
 };
+
+// Everything that makes a distinct pipeline. PendingPipeline::SetStateFromKey reads the state back,
+// and PipelineStorage keeps the state words on disk (change its kVersion with the bits here).
+inline DrawPipelineKey MakeDrawPipelineKey(const DrawInput& input,
+                                           const Shader::Translation& vertex,
+                                           const Shader::Translation* pixel,
+                                           uint32_t shared_buffer_count,
+                                           EdramClearColorUintShader edram_clear_uint_shader) {
+  const auto& depth = input.depth_stencil;
+  const auto& front = depth.front;
+  const auto& back = depth.back;
+  DrawPipelineKey key{};
+  key.vertex = &vertex;
+  key.pixel = pixel;
+  key.state0 = (uint64_t(input.topology) & 0xFu) |
+               (uint64_t(input.primitive_restart != 0) << 4) |
+               ((uint64_t(input.cull) & 0x3u) << 5) |
+               ((uint64_t(input.front_face) & 0x1u) << 7) |
+               ((uint64_t(input.color_count) & 0x7u) << 8) |
+               ((uint64_t(input.samples) & 0xFu) << 11) |
+               (uint64_t(depth.depthTestEnable != 0) << 15) |
+               (uint64_t(depth.depthWriteEnable != 0) << 16) |
+               ((uint64_t(depth.depthCompareOp) & 0x7u) << 17) |
+               (uint64_t(depth.stencilTestEnable != 0) << 20) |
+               ((uint64_t(front.failOp) & 0x7u) << 21) |
+               ((uint64_t(front.passOp) & 0x7u) << 24) |
+               ((uint64_t(front.depthFailOp) & 0x7u) << 27) |
+               ((uint64_t(front.compareOp) & 0x7u) << 30) |
+               ((uint64_t(back.failOp) & 0x7u) << 33) |
+               ((uint64_t(back.passOp) & 0x7u) << 36) |
+               ((uint64_t(back.depthFailOp) & 0x7u) << 39) |
+               ((uint64_t(back.compareOp) & 0x7u) << 42) |
+               ((uint64_t(shared_buffer_count) & 0x3Fu) << 45) |
+               (uint64_t(input.edram_depth_clear_color != 0) << 51) |
+               (uint64_t(input.depth_clamp_enable != 0) << 52) |
+               (uint64_t(input.rasterizer_discard != 0) << 53) |
+               (uint64_t(edram_clear_uint_shader != EdramClearColorUintShader::kNone) << 54);
+  key.state1 = uint64_t(uint32_t(input.depth_format));
+  for (uint32_t i = 0; i < input.color_count; ++i) {
+    const auto& color = input.blend[i];
+    key.colors[i] = (uint64_t(uint32_t(input.color_formats[i])) & 0xFFFFu) |
+                    (uint64_t(color.blendEnable != 0) << 16) |
+                    ((uint64_t(color.srcColorBlendFactor) & 0x1Fu) << 17) |
+                    ((uint64_t(color.dstColorBlendFactor) & 0x1Fu) << 22) |
+                    ((uint64_t(color.colorBlendOp) & 0x7u) << 27) |
+                    ((uint64_t(color.srcAlphaBlendFactor) & 0x1Fu) << 30) |
+                    ((uint64_t(color.dstAlphaBlendFactor) & 0x1Fu) << 35) |
+                    ((uint64_t(color.alphaBlendOp) & 0x7u) << 40) |
+                    ((uint64_t(color.colorWriteMask) & 0xFu) << 43);
+  }
+  return key;
+}
 
 // Copies SPIR-V for a pipeline creation job, which must not read the translator's storage; false
 // if it is not a whole number of instructions (no shader module can be made from it).
@@ -468,6 +531,45 @@ struct DrawTextureOp {
   std::vector<VkBufferImageCopy> uploads;
 };
 
+// Everything a draw takes from its texture and sampler fetch constants, kept for the other draws of
+// the submission with the same shaders and the same constants (native_keep_draw_textures): most
+// draws of a frame repeat a material another one had.
+struct KeptDrawTextures {
+  static constexpr uint32_t kMaxFetchConstants = 16;
+
+  // What it was made from. A zero version is an empty entry.
+  uint64_t binding_version = 0;
+  uint64_t submission = 0;
+  const Shader* vertex = nullptr;
+  const Shader* pixel = nullptr;
+  uint32_t sampler_settings = 0;
+  // The fetch constants the shaders use, one bit each, and their contents in that order.
+  uint32_t fetch_mask = 0;
+  std::array<uint32_t, kMaxFetchConstants * 6> fetch{};
+
+  // What it gives: the counts of the vertex and pixel shader's textures and samplers, the texture
+  // fields of the system constants, descriptor sets 2 and 3...
+  std::array<uint32_t, 4> binding_counts{};
+  uint32_t textures_resolution_scaled = 0;
+  std::array<uint32_t, 8> texture_swizzled_signs{};
+  std::array<uint32_t, 16> texture_swizzles{};
+  std::array<VkDescriptorSet, 2> sets{};
+  // ...and the images of resolves it samples, which each render pass moves to the layout for that.
+  std::vector<DrawTextureOp> ops;
+};
+
+// Whether an operation only names an image to sample: nothing to upload, and nothing it owns.
+inline bool IsSampledResolveOp(const DrawTextureOp& op) {
+  return op.resolved && !op.crop_source && !op.depth_pack_source && !op.has_resolved_faces &&
+         !op.cached && op.image == VK_NULL_HANDLE && op.view == VK_NULL_HANDLE &&
+         op.depth_pack_descriptor == SIZE_MAX && op.uploads.empty();
+}
+
+// The bindings with the key's counts, made if there are none yet; null if that fails.
+DrawBindings* GetOrCreateDrawBindings(const ui::vulkan::VulkanDevice& device,
+                                      DrawBindingCache& cache,
+                                      const std::array<uint32_t, 5>& key);
+
 void ReleaseDrawTextureOp(const ui::vulkan::VulkanDevice& device, VmaAllocator allocator,
                           DepthResolve* depth_resolve, DrawTextureOp& op);
 void RecordDrawTextureOp(const ui::vulkan::VulkanDevice& device, DepthResolve* depth_resolve,
@@ -496,7 +598,12 @@ class DrawPass {
                   std::shared_timed_mutex* pipeline_cache_mutex = nullptr,
                   const PreuploadedConstants* preuploaded_constants = nullptr,
                   DepthResolve* depth_resolve = nullptr,
-                  std::vector<DrawTextureOp>* texture_ops = nullptr);
+                  std::vector<DrawTextureOp>* texture_ops = nullptr,
+                  // Instead of input.textures. input's binding lists only need their sizes then.
+                  const KeptDrawTextures* kept_textures = nullptr,
+                  // Told when the texture sets and the pipeline are looked up.
+                  DrawSectionTimer* section = nullptr);
+  VkDescriptorSet descriptor_set(size_t index) const { return sets_[index]; }
   // Records only the binds and dynamic state that differ from `state`. Waits for the pipeline if
   // a creation thread is still making it. kDropped if it could not be created, kDeferred if it is
   // still being created at the `max_wait_us` deadline; no command is added for either.
@@ -506,11 +613,15 @@ class DrawPass {
   // The time this pass blocked on its pipeline since the previous call; the command processor
   // adds it to the pipeline statistics.
   uint64_t TakePipelineWaitNs() { return std::exchange(pipeline_wait_ns_, 0); }
+  // The cached entry of the pass's pipeline.
+  const PendingPipeline* pending_pipeline() const { return pending_pipeline_; }
   const draw_util::ViewportInfo& viewport() const { return viewport_; }
   const draw_util::Scissor& scissor() const { return scissor_; }
   bool clip_disable() const { return clip_disable_; }
   bool is_point() const { return is_point_; }
   bool rasterizer_discard() const { return rasterizer_discard_; }
+  // Holds a descriptor set or a buffer of its own, which has to outlive the commands using it.
+  bool has_owned_resources() const { return has_owned_resources_; }
   uint32_t first_texture_op() const { return first_texture_op_; }
   uint32_t texture_op_count() const { return texture_op_count_; }
   bool has_texture_work() const { return texture_op_count_ != 0; }

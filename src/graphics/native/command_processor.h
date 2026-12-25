@@ -2,6 +2,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <future>
 #include <fstream>
@@ -10,6 +11,7 @@
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <string_view>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -26,11 +28,17 @@
 #include "depth_resolve.h"
 #include "draw_input.h"
 #include "draw_pass.h"
+#include "draw_profile.h"
+#include "draw_recorder.h"
+#include "gpu_pass_timer.h"
 #include "image_readback.h"
 #include "index_cache.h"
 #include "memexport_tracker.h"
+#include "output_fxaa.h"
 #include "output_gamma.h"
 #include "pipeline_creation.h"
+#include "pipeline_storage.h"
+#include "resolve_converter.h"
 #include "shared_vertex_memory.h"
 #include "target_cache.h"
 #include "texture_cache.h"
@@ -155,6 +163,11 @@ class NativeCommandProcessor : public CommandProcessor {
     uint32_t scale_y = 1;
     bool depth = false;
     bool float_depth = false;
+    // With native_threaded_resolve_store: the slot's copy being made ready for guest memory. Reads
+    // the buffers above, so they must not change before it is done.
+    std::shared_ptr<ResolveConversion> conversion;
+    // The copy it was started for, or that cannot be converted ahead.
+    uint64_t conversion_submission = 0;
   };
   struct QueuedResolveReadback {
     std::shared_ptr<ResolveReadbackSlot> slot;
@@ -284,6 +297,8 @@ class NativeCommandProcessor : public CommandProcessor {
     uint64_t submission = 0;
     std::vector<FrameCommand> commands;
     std::vector<DrawPass> passes;
+    // The command buffers the recording thread filled for the submission.
+    DrawRecorder::Commands recorded;
     std::vector<DrawTextureOp> texture_ops;
     std::vector<std::shared_ptr<CachedTexture>> kept_textures;
     std::vector<std::shared_ptr<ColorImage>> kept_images;
@@ -301,7 +316,39 @@ class NativeCommandProcessor : public CommandProcessor {
                         std::span<const uint32_t> inline_indices,
                         const Shader::Translation& vertex, const Shader::Translation* pixel,
                         VkBuffer shared_vertex_buffer = VK_NULL_HANDLE,
-                        const PreuploadedConstants* preuploaded_constants = nullptr);
+                        const PreuploadedConstants* preuploaded_constants = nullptr,
+                        const KeptDrawTextures* kept_textures = nullptr,
+                        DrawSectionTimer* section = nullptr);
+  // The entry for a draw's shaders and fetch constants, or null if they use too many. `hit` tells
+  // whether it can be used; otherwise its key is filled in and the results are to be stored.
+  KeptDrawTextures* FindKeptTextures(const SpirvShader& vs, const SpirvShader* ps, bool& hit);
+  // Takes over the results of a draw that went the long way, unless it had something to upload.
+  void KeepDrawTextures(KeptDrawTextures& kept, const DrawInput& input, const DrawPass& pass);
+  // With native_check_kept_state: compares an entry with a draw that did not use it.
+  void CheckKeptTextures(const KeptDrawTextures& kept, const DrawInput& input,
+                         const DrawPass& pass);
+  // Hands the draws queued so far to the recording thread in chunks; called after each draw is
+  // added to pending_. Does nothing without native_threaded_recording.
+  void ChunkQueuedDraw();
+  // Ends the run of draws being chunked, before anything records or drops pending_.
+  void CloseDrawChunk();
+  // The chunks that hold exactly the draws of `commands`, all recorded, for a render pass with
+  // the attachments of `draw`, the first one; an empty range if they have to be recorded here.
+  std::pair<size_t, size_t> FindRecordedChunks(std::span<const FrameCommand> commands,
+                                               const QueuedDraw& draw);
+  // Drops what the recording thread did since the last submission, before its passes go.
+  void DiscardRecordedChunks();
+  // Uses the title's VkPipelineCache file from now on and merges what it holds.
+  void LoadPipelineCache(const std::filesystem::path& cache_root, uint32_t title_id);
+  // Opens the title's pipeline storage and has the creation threads make the pipelines in it,
+  // before draws need them.
+  void PreloadStoredPipelines(const std::filesystem::path& cache_root, uint32_t title_id);
+  // Remembers the pipeline of a draw for the next start.
+  void StorePipeline(const DrawPipelineKey& key, const DrawInput& input,
+                     const Shader::Translation& vertex, const Shader::Translation* pixel);
+  // The shader with this microcode (in guest byte order), made if it is new.
+  SpirvShader* FindOrCreateShader(xenos::ShaderType type, uint64_t hash,
+                                  const uint32_t* ucode, uint32_t dword_count);
   // Writes the pipeline cache file while cache_lock is held, releasing it before the disk write.
   // With check_saved, skips the read when no pipelines were created since the last saved write.
   void WritePipelineCacheLocked(std::unique_lock<std::shared_timed_mutex>& cache_lock,
@@ -321,8 +368,11 @@ class NativeCommandProcessor : public CommandProcessor {
   void TakePipelineStats();
   // Folds the current window counters into total_stats_; called before each statistics report.
   void AddWindowStatsToTotal();
-  // Writes one REXGPU_DEBUG statistics line for a window or for the lifetime totals.
+  // Writes the statistics lines for a window or for the lifetime totals, at the info level with
+  // native_frame_stats and at the debug level otherwise.
   void LogFrameStats(const FrameStats& stats, uint64_t frame) const;
+  // The second of those lines: where the command processor thread's time went, per frame and draw.
+  void LogDrawCost(const FrameStats& stats, uint64_t frame) const;
 
   ui::vulkan::VulkanDevice* vulkan_device_ = nullptr;
   VmaAllocator vma_allocator_ = VK_NULL_HANDLE;
@@ -337,10 +387,16 @@ class NativeCommandProcessor : public CommandProcessor {
   // pipeline cache data and merges are externally synchronized against creation; creations do
   // not wait for each other.
   std::shared_timed_mutex pipeline_cache_mutex_;
+  // Written by the creation threads, so declared before their queue.
+  QuickPipelineCounters quick_pipelines_;
   // Graphics pipeline creation threads. Reset after the passes that point into the pipeline cache
   // are gone; its destructor drains the jobs it accepted before returning, and the cache and
   // bindings it reads are destroyed after this in ShutdownContext.
   std::unique_ptr<PipelineCreationQueue> pipeline_creation_;
+  // Written by the pipeline cache's background writer, which is declared below it.
+  PipelineStorage pipeline_storage_;
+  // When the stored pipelines were queued; empty once they are all created.
+  std::optional<std::chrono::steady_clock::time_point> preload_start_;
   // Pipeline wait time this frame's draws have used, bounded by pipeline_wait_budget_ms and reset
   // after the frame is recorded. The budget is per guest frame, so a frame that never reaches
   // IssueSwap still starts fresh on the next one.
@@ -368,6 +424,7 @@ class NativeCommandProcessor : public CommandProcessor {
   std::optional<uint64_t> last_pipeline_save_attempt_swap_;
   PFN_vkCmdResolveImage cmd_resolve_image_ = nullptr;
   PFN_vkCmdBlitImage cmd_blit_image_ = nullptr;
+  PFN_vkCmdExecuteCommands cmd_execute_commands_ = nullptr;
   bool r8_resolve_blit_ = false;
   bool rg8_resolve_blit_ = false;
   // Guest 2x MSAA needs 2x color and depth attachments that can also be sampled; Vulkan only
@@ -427,8 +484,9 @@ class NativeCommandProcessor : public CommandProcessor {
     uint64_t fence_wait_us = 0;
     uint64_t resolve_captures = 0;
     // Command processor thread wall time in IssueDraw, RecordPending and the presenter's guest
-    // output refresh.
-    uint64_t draw_us = 0;
+    // output refresh. The draws are summed in nanoseconds: thousands of them per frame take a
+    // microsecond or a few each, so rounding every one down would lose most of their time.
+    uint64_t draw_ns = 0;
     uint64_t record_us = 0;
     uint64_t swap_us = 0;
     // Write watches: guest writes that hit a watched page (each one a fault on a guest thread
@@ -440,6 +498,12 @@ class NativeCommandProcessor : public CommandProcessor {
     // Pipelines created: how many, how long the command processor was blocked on them, the
     // longest single block, and the creation time summed over the creation threads.
     uint64_t pipelines_created = 0;
+    // native_quick_pipelines, see QuickPipelineCounters.
+    uint64_t pipelines_cached = 0;
+    uint64_t pipelines_quick = 0;
+    uint64_t pipeline_quick_us = 0;
+    uint64_t pipelines_improved = 0;
+    uint64_t pipeline_improved_us = 0;
     uint64_t pipeline_us = 0;
     uint64_t pipeline_max_us = 0;
     uint64_t pipeline_job_us = 0;
@@ -447,6 +511,69 @@ class NativeCommandProcessor : public CommandProcessor {
     // was still being created at the wait deadline.
     uint64_t draws_dropped = 0;
     uint64_t draws_deferred = 0;
+    // Guest swaps and their wall time, the draws issued (not copies) with the split of their time,
+    // and the time of the copies, which draw_ns includes.
+    uint64_t frames = 0;
+    uint64_t frame_ns = 0;
+    uint64_t issued_draws = 0;
+    DrawSectionTicks section_ticks{};
+    uint64_t copy_ticks = 0;
+    // Draws the recording thread recorded (they count in recorded_draws too), in how many chunks,
+    // how long that took it and how long this thread waited for it, and the runs that had chunks
+    // but were recorded here (a pipeline was not ready).
+    uint64_t threaded_draws = 0;
+    uint64_t threaded_chunks = 0;
+    uint64_t threaded_ns = 0;
+    uint64_t threaded_wait_ns = 0;
+    uint64_t threaded_fallbacks = 0;
+    // Work a draw does only when something it uses is not in a cache: textures decoded, index
+    // buffers decoded for the index cache and for one draw only, vertex data copied. Every one of
+    // them runs on this thread.
+    uint64_t texture_decodes = 0;
+    uint64_t texture_decode_ns = 0;
+    // Draws that took their textures and descriptor sets from an earlier one.
+    uint64_t kept_textures = 0;
+    uint64_t index_cached = 0;
+    uint64_t index_streamed = 0;
+    uint64_t index_streamed_count = 0;
+    uint64_t vertex_uploads = 0;
+    uint64_t vertex_upload_bytes = 0;
+    // Draws that uploaded each constant buffer, and the bytes of all of them.
+    std::array<uint64_t, SpirvShaderTranslator::kConstantBufferCount> constant_uploads{};
+    uint64_t constant_bytes = 0;
+    // One draw in kConstantSampleDraws is compared with the draw before it. Of its uploads of
+    // vertex shader constants: how many there were, how many had the same values for another
+    // selection of registers (only the shader changed) and how many had nothing new at all; the
+    // registers they held and how many of them had changed. Of its uploads of fetch constants: how
+    // many there were, and how many changed one that the shaders read.
+    uint64_t sampled_vertex = 0;
+    uint64_t sampled_vertex_shader_only = 0;
+    uint64_t sampled_vertex_same = 0;
+    uint64_t sampled_vertex_registers = 0;
+    uint64_t sampled_vertex_registers_changed = 0;
+    uint64_t sampled_fetch = 0;
+    uint64_t sampled_fetch_changed = 0;
+    // Register blocks and single registers the guest's packets wrote, and all their registers.
+    uint64_t register_writes = 0;
+    uint64_t registers_written = 0;
+    // The copies among the draws. In their time: writing a resolve the guest reads into its memory.
+    uint64_t copies = 0;
+    uint64_t resolve_store_ticks = 0;
+    // The ones converted on the other thread.
+    uint64_t resolves_converted = 0;
+    // Setting write watches, which is a protection change each. For copies, textures and vertices.
+    uint64_t watch_arm_ticks = 0;
+    // Ending and submitting the command buffer.
+    uint64_t submit_ns = 0;
+    // Waiting for the guest.
+    GuestWaits guest_waits;
+    // Pipelines that were the same as the draw before's, and lookups the small tables in front of
+    // the maps missed.
+    uint64_t pipelines_repeated = 0;
+    uint64_t pipeline_map_lookups = 0;
+    uint64_t texture_set_map_lookups = 0;
+    // GPU time of the submissions that were retired in this window.
+    GpuPassTimes gpu;
 
     void Add(const FrameStats& other);
   };
@@ -455,6 +582,13 @@ class NativeCommandProcessor : public CommandProcessor {
   FrameStats total_stats_;
   bool debug_stats_enabled_ = false;
   void RefreshDebugStatsEnabled();
+  // Start of the statistics on both clocks, to turn profile ticks into time; and the last swap.
+  uint64_t profile_start_ticks_ = 0;
+  std::chrono::steady_clock::time_point profile_start_{};
+  std::optional<std::chrono::steady_clock::time_point> last_swap_time_;
+  // Records nothing while debug_stats_enabled_ is false.
+  GpuPassTimer gpu_pass_timer_;
+  static_assert(GpuPassTimer::kSlotCount == kMaxFramesInFlight);
   // Vertex/pixel shader hash pairs whose memexport draws were logged once.
   std::unordered_set<uint64_t> logged_memexport_shaders_;
   // Written by the physical memory invalidation callbacks on guest threads.
@@ -510,6 +644,12 @@ class NativeCommandProcessor : public CommandProcessor {
   };
   static constexpr size_t kMaxResolveReadbackSlots = 4;
   std::unordered_map<uint32_t, ResolveReadbackEntry> resolve_readbacks_;
+  std::unique_ptr<ResolveConverter> resolve_converter_;
+  bool resolve_converter_failed_ = false;
+  // Hands the copies the GPU has finished since the last call to the converter.
+  void StartResolveConversions();
+  // Copies the slot's converted bytes to guest memory; false if there are none for its copy.
+  bool StoreConvertedResolve(uint32_t address, const ResolveReadbackSlot& slot);
   // Guest bytes whose newest memexport output is still only on the GPU.
   MemexportTracker memexport_gpu_newer_;
   // Guest ranges each texture fetch constant covers, for SyncMemexportForDraw. Keyed by the six
@@ -553,12 +693,35 @@ class NativeCommandProcessor : public CommandProcessor {
   SpirvShaderTranslator::SystemConstants last_system_constants_{};
   bool has_last_system_constants_ = false;
   bool has_last_float_bitmaps_ = false;
+  // The fetch constants that are in the buffer bound last. A write to any other changes nothing
+  // there, and a draw that reads another uploads them again.
+  FetchPairs uploaded_fetch_pairs_ = kAllFetchPairs;
   void InvalidateConstantState() {
     dirty_constants_ = kAllConstantBuffersMask;
     last_constant_buffer_ = VK_NULL_HANDLE;
     has_last_system_constants_ = false;
     has_last_float_bitmaps_ = false;
   }
+  // With native_check_kept_state: the contents each constant buffer was uploaded with last, to
+  // compare with what a draw that keeps the buffer would upload now.
+  std::array<std::vector<uint8_t>, SpirvShaderTranslator::kConstantBufferCount> kept_constants_;
+  std::vector<uint8_t> kept_constants_scratch_;
+  // Differences native_check_kept_state found, for the statistics; the first few are logged.
+  uint64_t kept_state_checks_ = 0;
+  uint64_t kept_state_errors_ = 0;
+  // The registers of the draw before a sampled one, for the statistics.
+  static constexpr uint32_t kConstantSampleDraws = 16;
+  struct ConstantSample {
+    bool valid = false;
+    std::array<uint64_t, 4> vertex_bitmap{};
+    std::array<uint32_t, 256 * 4> vertex{};
+    std::array<uint32_t, 192> fetch{};
+  };
+  ConstantSample constant_sample_;
+  uint32_t constant_sample_draw_ = 0;
+  void SampleConstants(const SpirvShader& vs, const SpirvShader* ps, uint32_t upload_mask);
+  // Counts a comparison; logs `what` if it failed. Returns `same`.
+  bool CheckKeptState(bool same, std::string_view what);
   bool PreparePreuploadedConstants(const DrawInput& input, const SpirvShader& vs,
                                    const SpirvShader* ps, bool use_shared_vertices,
                                    PreuploadedConstants& out);
@@ -639,7 +802,43 @@ class NativeCommandProcessor : public CommandProcessor {
 
   std::vector<FrameCommand> pending_;
   std::vector<DrawPass> pending_passes_;
+  // Any of them has to live until the GPU is done with it.
+  bool pending_passes_own_resources_ = false;
+  // Records runs of pending_passes_ while the frame is still being issued. Made by the first draw
+  // with native_threaded_recording; the attachments and the index in pending_ are those of the
+  // last draw the chunker got.
+  std::unique_ptr<DrawRecorder> draw_recorder_;
+  bool draw_recorder_failed_ = false;
+  DrawChunker draw_chunker_;
+  DrawRecorder::Target chunk_target_;
+  size_t chunk_last_command_ = 0;
+  // The first chunk RecordDraws has not looked at yet.
+  size_t recorded_chunk_cursor_ = 0;
+  std::vector<VkCommandBuffer> execute_commands_scratch_;
   std::vector<DrawTextureOp> pending_texture_ops_;
+  // Everything the last draw's host viewport was computed from, and the result.
+  struct ViewportKey {
+    uint32_t clip_cntl;
+    uint32_t vte_cntl;
+    uint32_t mode_cntl;
+    uint32_t vtx_cntl;
+    uint32_t window_offset;
+    uint32_t depth_control;
+    // Scale and offset of X, Y and Z.
+    std::array<uint32_t, 6> viewport;
+    // The resolution scale, the depth format, whether the pixel shader writes depth, and the
+    // half_pixel_offset setting.
+    uint32_t flags;
+    bool operator==(const ViewportKey&) const = default;
+  };
+  // Computes the host viewport of a draw, or takes the last draw's with native_keep_viewport.
+  void GetViewport(uint32_t scale_x, uint32_t scale_y, reg::RB_DEPTHCONTROL depth_control,
+                   bool float_depth, bool writes_depth, draw_util::ViewportInfo& out);
+  std::optional<ViewportKey> last_viewport_key_;
+  draw_util::ViewportInfo last_viewport_{};
+  // Direct-mapped by the hash of what an entry was made from.
+  static constexpr size_t kKeptTextureEntries = 512;
+  std::vector<KeptDrawTextures> kept_textures_;
   std::vector<std::shared_ptr<CachedTexture>> pending_kept_textures_;
   std::vector<std::shared_ptr<ColorImage>> pending_kept_images_;
   // Reused by RecordDraws (called sequentially from RecordPending) so each run keeps their
@@ -655,7 +854,18 @@ class NativeCommandProcessor : public CommandProcessor {
   std::vector<uint32_t> scratch_indices_;
   DrawInput scratch_input_;
   std::shared_ptr<ColorImage> presented_;
+  // The line about blending in a k_8_8_8_8_GAMMA target was logged.
+  bool gamma_blend_noted_ = false;
+  // Frames presented, up to the one that tells the start guard this renderer works.
+  static constexpr uint32_t kStartedFrames = 120;
+  uint32_t started_frames_ = 0;
   std::unique_ptr<OutputGamma> output_gamma_;
+  // swap_post_effect: made at the first frame with one. The FXAA pass reads fxaa_source_, where the
+  // gamma pass puts the frame. Null when the effect is off or could not be made.
+  ColorImage* PrepareFxaaSource(VkExtent2D extent);
+  std::unique_ptr<OutputFxaa> output_fxaa_;
+  std::shared_ptr<ColorImage> fxaa_source_;
+  bool fxaa_failed_ = false;
   std::unique_ptr<DepthResolve> depth_resolve_;
   std::unique_ptr<ColorResolve> color_resolve_;
   std::ofstream frame_timing_;

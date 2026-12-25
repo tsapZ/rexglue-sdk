@@ -103,7 +103,15 @@ SHADERS = (
         "glslangValidator",
         "comp",
         ("-g0",),
-        (Variant("kOutputGamma"),),
+        (Variant("kOutputGamma"), Variant("kOutputGammaFxaaLuma", ("FXAA_LUMA",))),
+    ),
+    Shader(
+        "output_fxaa.comp",
+        "output_fxaa_spirv.h",
+        "glslangValidator",
+        "comp",
+        ("-g0",),
+        (Variant("kOutputFxaa"),),
     ),
 )
 

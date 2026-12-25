@@ -29,6 +29,8 @@
 
 // dxbc_translator.cpp: the pixel position at resolution scale as each host pixel's centre.
 
+REXCVAR_DECLARE(int32_t, shader_cache_salt);  // flags.cpp
+
 namespace rex::graphics {
 
 SpirvShaderTranslator::Features::Features(bool all)
@@ -625,6 +627,10 @@ void SpirvShaderTranslator::StartTranslation() {
     main_loop_pc_current = builder_->createOp(spv::OpPhi, type_int_, id_vector_temp_);
   }
   uint_vector_temp_.clear();
+  if (const int32_t salt = REXCVAR_GET(shader_cache_salt)) {
+    // An unused constant is enough for another module.
+    builder_->makeUintConstant(0x5A170000u + uint32_t(salt));
+  }
   builder_->createLoopMerge(main_loop_exit_, main_loop_continue_, spv::LoopControlDontUnrollMask,
                             uint_vector_temp_);
   builder_->createBranch(&main_loop_body);

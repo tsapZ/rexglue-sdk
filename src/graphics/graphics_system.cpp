@@ -27,6 +27,7 @@
 #include <rex/kernel/xboxkrnl/video.h>
 #include <rex/logging.h>
 #include <rex/stream.h>
+#include <rex/system/gpu_start_guard.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/xthread.h>
 #include <rex/ui/graphics_provider.h>
@@ -139,6 +140,7 @@ X_STATUS GraphicsSystem::SetupGuestGpu(runtime::FunctionDispatcher* function_dis
   command_processor_ = CreateCommandProcessor();
   if (!command_processor_->Initialize()) {
     REXGPU_ERROR("Unable to initialize command processor");
+    system::NoteGpuFailed("its command processor could not be started");
     return X_STATUS_UNSUCCESSFUL;
   }
   command_processor_->SetDesiredSwapPostEffect(ParseSwapPostEffect(REXCVAR_GET(swap_post_effect)));
@@ -263,6 +265,7 @@ void GraphicsSystem::OnHostGpuLossFromAnyThread([[maybe_unused]] bool is_respons
   // In the log too (FatalError writes to stderr only): the driver was updated, restarted itself or gave up on a command.
   // The launcher looks for this line.
   REXLOG_ERROR("Graphics device lost");
+  system::NoteGpuFailed("the graphics device was lost");
   rex::FatalError("Graphics device lost (probably due to an internal error)");
 }
 

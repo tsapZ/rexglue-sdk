@@ -101,6 +101,20 @@ constexpr void ForEachBitmapRangeWord(const std::array<uint64_t, WordCount>& wor
 
 // Whether any of the vec4 constants [first_vec4, end_vec4_exclusive) is set in a 256-entry float
 // constant bitmap (the constants a shader reads).
+// Stores `count` big-endian words into registers; returns whether any of them changed. About as
+// fast as storing them blindly, which is why it does not stop at the first difference.
+inline bool CopyAndSwap32Changed(uint32_t* dst, const uint32_t* src, uint32_t count) {
+  uint32_t changed = 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    uint32_t value;
+    std::memcpy(&value, src + i, sizeof(value));
+    value = rex::byte_swap(value);
+    changed |= dst[i] ^ value;
+    dst[i] = value;
+  }
+  return changed != 0;
+}
+
 inline bool BitmapOverlapsVec4Range(const std::array<uint64_t, 4>& bitmap, uint32_t first_vec4,
                                     uint32_t end_vec4_exclusive) {
   if (end_vec4_exclusive <= first_vec4) {
@@ -116,6 +130,47 @@ inline bool BitmapOverlapsVec4Range(const std::array<uint64_t, 4>& bitmap, uint3
                            return true;
                          });
   return overlap;
+}
+
+// Pairs of fetch constant dwords, by their index: one per vertex fetch constant, three per texture
+// fetch constant.
+using FetchPairs = std::array<uint32_t, 96 / 32>;
+constexpr FetchPairs kAllFetchPairs{UINT32_MAX, UINT32_MAX, UINT32_MAX};
+
+constexpr bool CoversFetchPairs(const FetchPairs& present, const FetchPairs& needed) {
+  return !((needed[0] & ~present[0]) | (needed[1] & ~present[1]) | (needed[2] & ~present[2]));
+}
+
+// Whether `pairs` has any of the pairs from `first` to `last`.
+constexpr bool OverlapsFetchPairs(const FetchPairs& pairs, uint32_t first, uint32_t last) {
+  for (uint32_t word = first >> 5; word <= last >> 5; ++word) {
+    uint32_t mask = UINT32_MAX;
+    if (word == first >> 5) {
+      mask &= UINT32_MAX << (first & 31);
+    }
+    if (word == last >> 5) {
+      mask &= UINT32_MAX >> (31 - (last & 31));
+    }
+    if (pairs[word] & mask) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Copies the pairs from `src` to the same place in `dst`, which holds all fetch constants, and
+// leaves the rest of it alone.
+inline void CopyFetchPairs(uint8_t* dst, const uint32_t* src, const FetchPairs& pairs) {
+  for (uint32_t word = 0; word < pairs.size(); ++word) {
+    uint64_t bits = pairs[word];
+    while (bits) {
+      const uint32_t start = uint32_t(std::countr_zero(bits));
+      const uint32_t run = uint32_t(std::countr_one(bits >> start));
+      const size_t pair = size_t(word) * 32 + start;
+      std::memcpy(dst + pair * 8, src + pair * 2, size_t(run) * 8);
+      bits &= ~(((UINT64_C(1) << run) - 1) << start);
+    }
+  }
 }
 
 // Whether entry `bit` of the bitmap word array `words` is set, for fixed-size bitmaps.

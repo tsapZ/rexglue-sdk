@@ -182,13 +182,19 @@ if(REXGLUE_BUILD_NATIVE_GPU)
         native/color_resolve.cpp
         native/depth_resolve.cpp
         native/draw_pass.cpp
+        native/draw_recorder.cpp
+        native/resolve_converter.cpp
+        native/gpu_pass_timer.cpp
         native/index_cache.cpp
+        native/output_fxaa.cpp
         native/output_gamma.cpp
         native/pipeline_creation.cpp
+        native/pipeline_storage.cpp
         native/image_readback.cpp
         native/shared_vertex_memory.cpp
         native/target_cache.cpp
         native/texture_cache.cpp
+        native/texture_patches.cpp
         ${REXGPU_NATIVE_BASE_SOURCES}
         ${REXGPU_XENOS_SPIRV_SOURCES}
     )

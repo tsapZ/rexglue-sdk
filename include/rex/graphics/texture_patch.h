@@ -8,7 +8,8 @@
  *              See LICENSE file in the project root for full license text.
  */
 
-// Lets game code redraw a texture when the GPU first loads it (Direct3D 12). A texture is named by
+// Lets game code redraw a texture when the GPU first loads it (Direct3D 12 and the Native renderer, which
+// always runs patches on workers and has no dump or replacement files). A texture is named by
 // the hash texture_dump_dir gives its file (its top level's content, format and size). The
 // callback gets that top level as such a dump has it (untiled, little-endian: DXT1/3/5 blocks, or
 // 8888 texels as B, G, R, A bytes) and may give back a whole DDS file in memory of the same

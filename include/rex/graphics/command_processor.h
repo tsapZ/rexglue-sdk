@@ -192,6 +192,18 @@ class CommandProcessor {
   virtual void PrepareForWait();
   virtual void ReturnFromWait();
 
+  // How long the command processor thread waited for the guest: for new commands in the ring, and
+  // in WAIT_REG_MEM packets. For the statistics of the backends; measured only while
+  // measure_guest_waits_ is set, and used by this thread only.
+  struct GuestWaits {
+    uint64_t ring_ns = 0;
+    uint64_t ring_count = 0;
+    uint64_t packet_ns = 0;
+    uint64_t packet_count = 0;
+  };
+  bool measure_guest_waits_ = false;
+  GuestWaits guest_waits_;
+
   uint32_t ExecutePrimaryBuffer(uint32_t start_index, uint32_t end_index);
   virtual void OnPrimaryBufferEnd() {}
   // False only when a wait packet in the buffer was stopped because the worker is shutting down,
@@ -376,6 +388,9 @@ class CommandProcessor {
   reg::DC_LUT_30_COLOR gamma_ramp_256_entry_table_[256] = {};
   reg::DC_LUT_PWL_DATA gamma_ramp_pwl_rgb_[128][3] = {};
   uint32_t gamma_ramp_rw_component_ = 0;
+  // Occlusion query commands so far, logged at 1, 100, 10000, ...
+  uint64_t occlusion_query_events_ = 0;
+  uint64_t occlusion_query_events_log_at_ = 1;
   // Whether the gpu log takes debug lines (for writes to unknown registers), asked once per
   // primary buffer: asked on every register write, the logger calls were ~3 % of the command
   // thread's time in Spyro's Adventure.

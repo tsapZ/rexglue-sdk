@@ -11,11 +11,13 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cinttypes>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -40,6 +42,7 @@
 #include <rex/memory/ring_buffer.h>
 #include <rex/memory/utils.h>
 #include <rex/stream.h>
+#include <rex/system/gpu_start_guard.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/user_module.h>
 
@@ -581,8 +584,41 @@ void CommandProcessor::SetDesiredSwapPostEffect(SwapPostEffect swap_post_effect)
   CallInThread([this, swap_post_effect]() { swap_post_effect_actual_ = swap_post_effect; });
 }
 
+namespace {
+
+// Adds the time from Start to its destruction to `ns`, and one to `count`.
+class GuestWaitTimer {
+ public:
+  GuestWaitTimer(uint64_t& ns, uint64_t& count) : ns_(ns), count_(count) {}
+  ~GuestWaitTimer() {
+    if (start_) {
+      ns_ += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          std::chrono::steady_clock::now() - *start_)
+                          .count());
+      ++count_;
+    }
+  }
+  GuestWaitTimer(const GuestWaitTimer&) = delete;
+  GuestWaitTimer& operator=(const GuestWaitTimer&) = delete;
+
+  // Does nothing if it is running already.
+  void Start() {
+    if (!start_) {
+      start_ = std::chrono::steady_clock::now();
+    }
+  }
+
+ private:
+  uint64_t& ns_;
+  uint64_t& count_;
+  std::optional<std::chrono::steady_clock::time_point> start_;
+};
+
+}  // namespace
+
 void CommandProcessor::WorkerThreadMain() {
   if (!SetupContext()) {
+    system::NoteGpuFailed("its command processor could not be set up");
     rex::FatalError("Unable to setup command processor internal state");
     return;
   }
@@ -605,6 +641,10 @@ void CommandProcessor::WorkerThreadMain() {
     uint32_t write_ptr_index = write_ptr_index_.load();
     if (write_ptr_index == 0xBAADF00D || read_ptr_index_ == write_ptr_index) {
       SCOPE_profile_cpu_i("gpu", "rex::graphics::CommandProcessor::Stall");
+      GuestWaitTimer wait_timer(guest_waits_.ring_ns, guest_waits_.ring_count);
+      if (measure_guest_waits_) {
+        wait_timer.Start();
+      }
       PrepareForWait();
       // Commands, host callbacks, readback and shutdown each signal the event.
       // Keep the Windows alertable wait. This host worker can use a plain
@@ -1228,6 +1268,13 @@ bool CommandProcessor::ExecutePacketType3(memory::RingBuffer* reader, uint32_t p
       result = ExecutePacketType3_EVENT_WRITE_EXT(reader, packet, count);
       break;
     case PM4_EVENT_WRITE_ZPD:
+      // Whether a game uses occlusion queries at all: Native answers them with a fixed count.
+      ++occlusion_query_events_;
+      if (occlusion_query_events_ == occlusion_query_events_log_at_) {
+        REXGPU_INFO("Occlusion queries: {} begin and end commands from the game so far",
+                    occlusion_query_events_);
+        occlusion_query_events_log_at_ *= 100;
+      }
       result = ExecutePacketType3_EVENT_WRITE_ZPD(reader, packet, count);
       break;
     case PM4_DRAW_INDX:
@@ -1429,6 +1476,7 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
   bool is_memory = (wait_info & 0x10) != 0;
 
   bool matched = false;
+  GuestWaitTimer wait_timer(guest_waits_.packet_ns, guest_waits_.packet_count);
   do {
     uint32_t value = 0;
     if (is_memory) {
@@ -1469,6 +1517,9 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
         break;
     }
     if (!matched) {
+      if (measure_guest_waits_) {
+        wait_timer.Start();
+      }
       // The value may be the CPU's to write after a read back it is waiting for.
       if (HasReadBackRequest()) {
         ServeReadBackRequest();

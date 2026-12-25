@@ -1,0 +1,127 @@
+#version 450
+
+// swap_post_effect: smooths the edges of the picture output_gamma.comp made (built with FXAA_LUMA,
+// which leaves the luma in alpha). The algorithm is FXAA 3.11 (quality) by Timothy Lottes, NVIDIA,
+// as in the D3D12 backend: written from the listing in
+// ../shaders/bytecode/d3d12_5_1/fxaa_cs.h and fxaa_extreme_cs.h, so both renderers give the same
+// picture.
+layout(local_size_x = 16, local_size_y = 8) in;
+layout(rgb10_a2, set = 0, binding = 0) writeonly uniform image2D output_image;
+layout(set = 0, binding = 1) uniform sampler2DArray source_image;
+layout(push_constant) uniform Fxaa {
+    ivec2 size;
+    // Edges with less contrast than this part of the brightest neighbor, or than the minimum, stay.
+    float edge_threshold;
+    float edge_threshold_min;
+    // How much single pixels and thin lines are smoothed, 0 to 1.
+    float subpixel;
+    // The steps of the search along an edge: 0 is quality preset 12, 1 is preset 39.
+    uint preset;
+};
+
+const int kMaxSteps = 12;
+const int kStepCounts[2] = int[2](5, 12);
+const float kSteps[2 * kMaxSteps] = float[2 * kMaxSteps](
+    1.0, 1.5, 2.0, 4.0, 12.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    1.0, 1.0, 1.0, 1.0, 1.0, 1.5, 2.0, 2.0, 2.0, 2.0, 4.0, 8.0);
+
+float luma_at(vec2 uv) {
+    return textureLod(source_image, vec3(uv, 0.0), 0.0).a;
+}
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(pixel, size))) {
+        return;
+    }
+    vec2 texel = 1.0 / vec2(size);
+    vec2 uv = (vec2(pixel) + 0.5) * texel;
+    vec4 center = textureLod(source_image, vec3(uv, 0.0), 0.0);
+    float luma_m = center.a;
+    float luma_n = luma_at(uv + vec2(0.0, -texel.y));
+    float luma_s = luma_at(uv + vec2(0.0, texel.y));
+    float luma_w = luma_at(uv + vec2(-texel.x, 0.0));
+    float luma_e = luma_at(uv + vec2(texel.x, 0.0));
+    float range_max = max(luma_m, max(max(luma_n, luma_s), max(luma_w, luma_e)));
+    float range_min = min(luma_m, min(min(luma_n, luma_s), min(luma_w, luma_e)));
+    float range = range_max - range_min;
+    if (range < max(edge_threshold_min, range_max * edge_threshold)) {
+        imageStore(output_image, pixel, vec4(center.rgb, 1.0));
+        return;
+    }
+
+    float luma_nw = luma_at(uv + vec2(-texel.x, -texel.y));
+    float luma_ne = luma_at(uv + vec2(texel.x, -texel.y));
+    float luma_sw = luma_at(uv + vec2(-texel.x, texel.y));
+    float luma_se = luma_at(uv + vec2(texel.x, texel.y));
+
+    // Which way the edge runs. Summed in the order of the D3D12 shader, so a tie falls the same.
+    float edge_horizontal = (2.0 * abs(luma_n + luma_s - 2.0 * luma_m) +
+                             abs(luma_ne + luma_se - 2.0 * luma_e)) +
+                            abs(luma_nw + luma_sw - 2.0 * luma_w);
+    float edge_vertical = (2.0 * abs(luma_w + luma_e - 2.0 * luma_m) +
+                           abs(luma_nw + luma_ne - 2.0 * luma_n)) +
+                          abs(luma_sw + luma_se - 2.0 * luma_s);
+    bool horizontal = edge_horizontal >= edge_vertical;
+
+    // The amount for single pixels, from the center against the average around it.
+    float average = (2.0 * (luma_n + luma_s + luma_w + luma_e) +
+                     (luma_nw + luma_ne + luma_sw + luma_se)) / 12.0;
+    float contrast = clamp(abs(average - luma_m) / range, 0.0, 1.0);
+    float smoothed = (3.0 - 2.0 * contrast) * contrast * contrast;
+    float subpixel_offset = smoothed * smoothed * subpixel;
+
+    // The side of the pixel the edge is on: the neighbor with the greater difference.
+    float luma_negative = horizontal ? luma_n : luma_w;
+    float luma_positive = horizontal ? luma_s : luma_e;
+    float gradient_negative = abs(luma_negative - luma_m);
+    float gradient_positive = abs(luma_positive - luma_m);
+    bool on_negative_side = gradient_negative >= gradient_positive;
+    float side = horizontal ? texel.y : texel.x;
+    side = on_negative_side ? -side : side;
+    float luma_edge = 0.5 * (luma_m + (on_negative_side ? luma_negative : luma_positive));
+    float gradient_scaled = 0.25 * max(gradient_negative, gradient_positive);
+
+    // Along the edge in both directions, between the two rows, until the luma leaves its average.
+    vec2 step_uv = horizontal ? vec2(texel.x, 0.0) : vec2(0.0, texel.y);
+    vec2 edge_uv = uv + (horizontal ? vec2(0.0, side * 0.5) : vec2(side * 0.5, 0.0));
+    int first = int(preset) * kMaxSteps;
+    int count = kStepCounts[preset];
+    vec2 uv_negative = edge_uv - step_uv * kSteps[first];
+    vec2 uv_positive = edge_uv + step_uv * kSteps[first];
+    float end_negative = luma_at(uv_negative) - luma_edge;
+    float end_positive = luma_at(uv_positive) - luma_edge;
+    for (int i = 1; i < count; ++i) {
+        bool go_negative = abs(end_negative) < gradient_scaled;
+        bool go_positive = abs(end_positive) < gradient_scaled;
+        if (!go_negative && !go_positive) {
+            break;
+        }
+        // The last step is a jump: nothing is read there.
+        bool last = i + 1 == count;
+        if (go_negative) {
+            uv_negative -= step_uv * kSteps[first + i];
+            if (!last) {
+                end_negative = luma_at(uv_negative) - luma_edge;
+            }
+        }
+        if (go_positive) {
+            uv_positive += step_uv * kSteps[first + i];
+            if (!last) {
+                end_positive = luma_at(uv_positive) - luma_edge;
+            }
+        }
+    }
+
+    // The nearer end says how far this pixel is moved across the edge.
+    float distance_negative = horizontal ? uv.x - uv_negative.x : uv.y - uv_negative.y;
+    float distance_positive = horizontal ? uv_positive.x - uv.x : uv_positive.y - uv.y;
+    bool nearer_negative = distance_negative < distance_positive;
+    bool center_below = luma_m - luma_edge < 0.0;
+    bool good_span = ((nearer_negative ? end_negative : end_positive) < 0.0) != center_below;
+    float edge_offset = 0.5 - min(distance_negative, distance_positive) /
+                                  (distance_negative + distance_positive);
+    float offset = max(good_span ? edge_offset : 0.0, subpixel_offset);
+    uv += horizontal ? vec2(0.0, offset * side) : vec2(offset * side, 0.0);
+    imageStore(output_image, pixel, vec4(textureLod(source_image, vec3(uv, 0.0), 0.0).rgb, 1.0));
+}

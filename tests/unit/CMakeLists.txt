@@ -25,6 +25,7 @@ add_executable(unit_tests
     system/guest_path_test.cpp
     system/achievement_manager_test.cpp
     system/function_dispatcher_test.cpp
+    system/gpu_start_guard_test.cpp
     input/input_assignment_test.cpp
     input/steam_pairs_test.cpp
     graphics/shader_constant_overrides_test.cpp
@@ -46,9 +47,15 @@ if(REXGLUE_USE_VULKAN)
     target_sources(unit_tests PRIVATE
         graphics/native_draw_test.cpp
         graphics/native_pipeline_creation_test.cpp
+        graphics/native_pipeline_storage_test.cpp
+        graphics/native_texture_patches_test.cpp
         # The pipeline creation queue and job state are pure thread code. The Vulkan call itself
         # only runs through the queue's creator callback.
         ${PROJECT_SOURCE_DIR}/src/graphics/native/pipeline_creation.cpp
+        # File handling only.
+        ${PROJECT_SOURCE_DIR}/src/graphics/native/pipeline_storage.cpp
+        # The CPU side of texture patches.
+        ${PROJECT_SOURCE_DIR}/src/graphics/native/texture_patches.cpp
     )
     # renderdoc_app.h, through the Vulkan device header pipeline_creation.cpp includes; not
     # installed on Windows.
@@ -131,6 +138,7 @@ if(REXGLUE_BUILD_NATIVE_GPU)
     add_executable(native_vulkan_tests
         graphics/native_vulkan_test.cpp
         ${PROJECT_SOURCE_DIR}/src/graphics/native/color_image.cpp
+        ${PROJECT_SOURCE_DIR}/src/graphics/native/pipeline_creation.cpp
         ${PROJECT_SOURCE_DIR}/src/graphics/native/target_cache.cpp
         ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/shader.cpp
     )

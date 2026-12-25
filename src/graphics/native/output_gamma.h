@@ -19,10 +19,13 @@ class OutputGamma {
   static constexpr uint32_t kSlotCount = 3;
 
   bool Initialize();
+  // The pipeline for Record with fxaa_luma. Only once, after Initialize.
+  bool InitializeFxaaLuma();
   // extent is the output extent; source_extent bounds the pixels sampled from source.
+  // fxaa_luma: output is OutputFxaa's source (a 2D array view), which gets the luma in alpha.
   bool Record(VkCommandBuffer commands, uint32_t slot, VkImageView source, VkImageView output,
               VkExtent2D extent, VkExtent2D source_extent,
-              std::span<const std::byte> register_values, bool pwl);
+              std::span<const std::byte> register_values, bool pwl, bool fxaa_luma = false);
 
  private:
   const ui::vulkan::VulkanDevice& device_;
@@ -31,6 +34,7 @@ class OutputGamma {
   std::array<VkDescriptorSet, kSlotCount> sets_{};
   VkPipelineLayout pipeline_layout_ = VK_NULL_HANDLE;
   VkPipeline pipeline_ = VK_NULL_HANDLE;
+  VkPipeline fxaa_luma_pipeline_ = VK_NULL_HANDLE;
   VkSampler sampler_ = VK_NULL_HANDLE;
   VkBuffer lookup_ = VK_NULL_HANDLE;
   VkDeviceMemory lookup_memory_ = VK_NULL_HANDLE;

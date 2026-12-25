@@ -3,6 +3,7 @@
 // creation queue. The Vulkan calls themselves need a device, so these tests use a creator that
 // completes the job directly.
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -130,6 +131,40 @@ TEST_CASE("Native pipeline cache replaces a failed entry and keeps the old job a
   CHECK(second->attempt + 1 < native::kMaxPipelineAttempts);
   pipelines.clear();
   CHECK(pipelines.retired.empty());
+  CHECK(pipelines.FindOrNull(key) == nullptr);
+}
+
+TEST_CASE("Native pipeline lookup finds the same entries through the large table",
+          "[gpu][native]") {
+  native::DrawPipelines pipelines;
+  // More keys than either table has slots, so slots are shared.
+  constexpr uintptr_t kKeys = 3000;
+  std::vector<native::PendingPipeline*> entries;
+  pipelines.SetWide(true);
+  for (uintptr_t i = 0; i < kKeys; ++i) {
+    entries.push_back(FindOrInsert(pipelines, MakeKey(0x1000 + i * 0x40, 0, i % 7, 2)));
+  }
+  bool right = pipelines.size() == kKeys;
+  for (const bool wide : {true, false, true}) {
+    pipelines.SetWide(wide);
+    for (uintptr_t i = 0; i < kKeys; ++i) {
+      const auto key = MakeKey(0x1000 + i * 0x40, 0, i % 7, 2);
+      right &= pipelines.FindOrNull(key) == entries[i];
+      right &= pipelines.FindOrNull(key) == entries[i];
+    }
+  }
+  CHECK(right);
+  // Neither a replaced entry nor one from before a clear is found again, though it was looked up
+  // last.
+  const auto key = MakeKey(0x1000, 0, 0, 2);
+  CHECK(pipelines.FindOrNull(key) == entries[0]);
+  entries[0]->Complete(VK_NULL_HANDLE, true, 1);
+  native::PendingPipeline* const retry =
+      pipelines.Replace(key, std::make_shared<native::PendingPipeline>(key));
+  CHECK(retry != entries[0]);
+  CHECK(pipelines.FindOrNull(key) == retry);
+  CHECK(pipelines.FindOrNull(key) == retry);
+  pipelines.clear();
   CHECK(pipelines.FindOrNull(key) == nullptr);
 }
 
@@ -335,6 +370,112 @@ TEST_CASE("Native pipeline queue drains on shutdown", "[gpu][native]") {
   CHECK(created.load() == kJobCount);
 }
 
+TEST_CASE("Native pipeline queue creates the pipelines of draws before the stored ones",
+          "[gpu][native]") {
+  std::atomic<bool> started{false};
+  std::atomic<bool> release{false};
+  std::vector<uint64_t> order;  // Written by the one thread, read after WaitAll.
+  native::PipelineCreationQueue queue(1, [&](native::PendingPipeline& job) {
+    started.store(true);
+    while (!release.load()) {
+      std::this_thread::yield();
+    }
+    order.push_back(job.key.state0);
+    job.Complete(FakePipeline(0x300), false, 1);
+  });
+  REQUIRE(queue.thread_count() == 1);
+  const auto make = [](uint64_t id) {
+    return std::make_shared<native::PendingPipeline>(MakeKey(0xF000, 0, id));
+  };
+  // Holds the thread while the others are queued.
+  queue.Push(make(1));
+  while (!started.load()) {
+    std::this_thread::yield();
+  }
+  const auto wanted = make(12);
+  queue.PushPreload(make(10));
+  queue.PushPreload(make(11));
+  queue.PushPreload(wanted);
+  queue.Push(make(2));
+  // A draw asks for a stored one, twice; it goes behind the draw before it, once.
+  queue.Promote(*wanted);
+  queue.Promote(*wanted);
+  CHECK_FALSE(queue.PreloadsDone());
+  release.store(true);
+  queue.WaitAll();
+  CHECK(queue.PreloadsDone());
+  CHECK(order == std::vector<uint64_t>{1, 2, 12, 10, 11});
+}
+
+TEST_CASE("Native pipeline queue keeps a thread for the pipelines of draws", "[gpu][native]") {
+  std::atomic<uint32_t> preloads_running{0};
+  std::atomic<uint32_t> most_preloads{0};
+  std::atomic<bool> release{false};
+  native::PipelineCreationQueue queue(3, [&](native::PendingPipeline& job) {
+    if (job.key.state0 >= 10) {
+      most_preloads.store(std::max(most_preloads.load(), ++preloads_running));
+      while (!release.load()) {
+        std::this_thread::yield();
+      }
+      --preloads_running;
+    }
+    job.Complete(FakePipeline(0x400), false, 1);
+  });
+  REQUIRE(queue.thread_count() == 3);
+  for (uint64_t i = 0; i < 6; ++i) {
+    queue.PushPreload(std::make_shared<native::PendingPipeline>(MakeKey(0xF100, 0, 10 + i)));
+  }
+  while (preloads_running.load() < 2) {
+    std::this_thread::yield();
+  }
+  // Every stored pipeline is stuck, and the draw's is still created.
+  const auto draw = std::make_shared<native::PendingPipeline>(MakeKey(0xF100, 0, 1));
+  queue.Push(draw);
+  VkPipeline pipeline = VK_NULL_HANDLE;
+  uint64_t wait_ns = 0;
+  CHECK(draw->Wait(pipeline, wait_ns));
+  CHECK(preloads_running.load() == 2);
+  release.store(true);
+  queue.WaitAll();
+  CHECK(most_preloads.load() == 2);
+}
+
+TEST_CASE("Native pipeline queue drops the stored pipelines on shutdown", "[gpu][native]") {
+  std::atomic<bool> started{false};
+  std::atomic<bool> release{false};
+  std::atomic<uint32_t> created{0};
+  std::vector<std::shared_ptr<native::PendingPipeline>> preloads;
+  {
+    native::PipelineCreationQueue queue(1, [&](native::PendingPipeline& job) {
+      started.store(true);
+      while (!release.load()) {
+        std::this_thread::yield();
+      }
+      ++created;
+      job.Complete(FakePipeline(0x500), false, 1);
+    });
+    REQUIRE(queue.thread_count() == 1);
+    queue.Push(std::make_shared<native::PendingPipeline>(MakeKey(0xF200)));
+    while (!started.load()) {
+      std::this_thread::yield();
+    }
+    queue.Push(std::make_shared<native::PendingPipeline>(MakeKey(0xF201)));
+    for (uint32_t i = 0; i < 4; ++i) {
+      preloads.push_back(std::make_shared<native::PendingPipeline>(MakeKey(0xF210 + i)));
+      queue.PushPreload(preloads.back());
+    }
+    queue.DropPreloads();
+    CHECK(queue.PreloadsDone());
+    release.store(true);
+  }
+  CHECK(created.load() == 2);
+  for (const auto& preload : preloads) {
+    // Failed rather than queued forever, so a draw can ask for it anew.
+    CHECK(preload->Failed());
+    CHECK(preload->CanRetryAtFrame(1));
+  }
+}
+
 TEST_CASE("Native pipeline queue fails a job whose creator throws", "[gpu][native]") {
   native::PipelineCreationQueue queue(1, [](native::PendingPipeline& job) {
     job.Begin();
@@ -398,4 +539,122 @@ TEST_CASE("Native pipeline queue keeps a job result completed before the creator
   REQUIRE(job->TakeStats(creation_ns, created));
   CHECK(created);
   CHECK(creation_ns == 7);
+}
+
+TEST_CASE("Native pipeline job goes from the quick pipeline to the good one", "[gpu][native]") {
+  native::PendingPipeline job(MakeKey(0xB000));
+  job.vs_code.assign(8, 1);
+  job.Complete(FakePipeline(0x10), false, 1, true);
+  CHECK(job.IsQuick());
+  // Kept for the good one.
+  CHECK(job.vs_code.size() == 8);
+  VkPipeline pipeline = VK_NULL_HANDLE;
+  uint64_t wait_ns = 0;
+  CHECK(job.WaitFor(pipeline, wait_ns, 0));
+  CHECK(pipeline == FakePipeline(0x10));
+  job.Improve(FakePipeline(0x20));
+  CHECK(job.WaitFor(pipeline, wait_ns, 0));
+  CHECK(pipeline == FakePipeline(0x20));
+  CHECK(job.Wait(pipeline, wait_ns));
+  CHECK(pipeline == FakePipeline(0x20));
+  CHECK(job.vs_code.empty());
+  // Both are there to be destroyed.
+  CHECK(job.pipeline_handle() == FakePipeline(0x10));
+  CHECK(job.improved_handle() == FakePipeline(0x20));
+}
+
+TEST_CASE("Native pipeline job keeps the quick pipeline without a good one", "[gpu][native]") {
+  native::PendingPipeline job(MakeKey(0xB001));
+  job.vs_code.assign(8, 1);
+  job.Complete(FakePipeline(0x10), false, 1, true);
+  job.Improve(VK_NULL_HANDLE);
+  VkPipeline pipeline = VK_NULL_HANDLE;
+  uint64_t wait_ns = 0;
+  CHECK(job.Wait(pipeline, wait_ns));
+  CHECK(pipeline == FakePipeline(0x10));
+  CHECK_FALSE(job.Failed());
+  CHECK(job.vs_code.empty());
+}
+
+TEST_CASE("Native pipeline queue improves the quick pipelines after the draws", "[gpu][native]") {
+  std::atomic<uint32_t> quick{0}, improved{0}, preloaded{0}, early{0};
+  constexpr uint32_t kJobCount = 12;
+  std::vector<std::shared_ptr<native::PendingPipeline>> jobs;
+  std::atomic<bool> go{false};
+  native::PipelineCreationQueue queue(
+      1,
+      [&](native::PendingPipeline& job) {
+        while (!go.load()) {
+          std::this_thread::yield();
+        }
+        if (job.IsQuick()) {
+          early += quick.load() != kJobCount || preloaded.load() != 1;
+          job.Improve(FakePipeline(0x20));
+          ++improved;
+          return;
+        }
+        job.Begin();
+        ++(job.quick_first ? quick : preloaded);
+        job.Complete(FakePipeline(0x10), false, 1, job.quick_first);
+      },
+      true);
+  for (uint32_t i = 0; i < kJobCount; ++i) {
+    jobs.push_back(std::make_shared<native::PendingPipeline>(MakeKey(0xC000 + i)));
+    queue.Push(jobs.back());
+  }
+  // One nobody waits for is made well at once.
+  auto preload = std::make_shared<native::PendingPipeline>(MakeKey(0xD000));
+  queue.PushPreload(preload);
+  go = true;
+  for (int i = 0; i < 5000 && improved.load() != kJobCount; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  CHECK(quick.load() == kJobCount);
+  CHECK(improved.load() == kJobCount);
+  CHECK(preloaded.load() == 1);
+  CHECK(early.load() == 0);
+  CHECK_FALSE(preload->IsQuick());
+  queue.WaitAll();
+  CHECK(queue.ImprovementsLeft() == 0);
+}
+
+TEST_CASE("Native pipeline queue gives the good pipelines up when all is waited for",
+          "[gpu][native]") {
+  std::atomic<uint32_t> improved{0};
+  constexpr uint32_t kJobCount = 8;
+  std::vector<std::shared_ptr<native::PendingPipeline>> jobs;
+  native::PipelineCreationQueue queue(
+      2,
+      [&](native::PendingPipeline& job) {
+        if (job.IsQuick()) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(20));
+          job.Improve(FakePipeline(0x20));
+          ++improved;
+          return;
+        }
+        job.Complete(FakePipeline(0x10), false, 1, job.quick_first);
+      },
+      true);
+  for (uint32_t i = 0; i < kJobCount; ++i) {
+    jobs.push_back(std::make_shared<native::PendingPipeline>(MakeKey(0xE000 + i)));
+    jobs.back()->vs_code.assign(8, 1);
+    queue.Push(jobs.back());
+  }
+  queue.WaitAll();
+  CHECK(queue.ImprovementsLeft() == 0);
+  CHECK(improved.load() < kJobCount);
+  for (const auto& job : jobs) {
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    uint64_t wait_ns = 0;
+    CHECK(job->WaitFor(pipeline, wait_ns, 0));
+    // Given up or improved, nothing is left to be read.
+    CHECK(job->vs_code.empty());
+  }
+  // Work after the wait is improved again.
+  const uint32_t before = improved.load();
+  queue.Push(std::make_shared<native::PendingPipeline>(MakeKey(0xF000)));
+  for (int i = 0; i < 5000 && improved.load() == before; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  CHECK(improved.load() == before + 1);
 }

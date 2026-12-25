@@ -156,6 +156,10 @@ class VulkanDevice {
 
     bool dynamicRendering = false;
 
+    // VK_EXT_pipeline_creation_cache_control (#298, promoted to 1.3; only looked at there)
+
+    bool pipelineCreationCacheControl = false;
+
     // VK_EXT_non_seamless_cube_map (#423)
 
     bool nonSeamlessCubeMap = false;
