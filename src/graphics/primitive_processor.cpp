@@ -1372,10 +1372,13 @@ PrimitiveProcessor::CacheTransaction::~CacheTransaction() {
 
   std::lock_guard<std::mutex> cache_lock(processor_.cache_mutex_);
 
+  // 0 when the callback invalidated the range while the indices were being converted: the result may be made of old and new
+  // ones, so this draw uses it, but no later one finds it.
+  bool still_valid = processor_.cache_currently_processing_size_bytes_ != 0;
   processor_.cache_currently_processing_base_ = 0;
   processor_.cache_currently_processing_size_bytes_ = 0;
 
-  if (result_type_ == ResultType::kNewSet) {
+  if (result_type_ == ResultType::kNewSet && still_valid) {
     size_t new_entry_index;
     if (processor_.cache_bucket_free_first_entry_ != SIZE_MAX) {
       new_entry_index = processor_.cache_bucket_free_first_entry_;
@@ -1444,6 +1447,11 @@ std::pair<uint32_t, uint32_t> PrimitiveProcessor::MemoryInvalidationCallback(
   uint32_t bucket_l2_bits_index_first = bucket_index_first >> 12;
   uint32_t bucket_l2_bits_index_last = bucket_index_last >> 12;
   std::lock_guard<std::mutex> cache_lock(cache_mutex_);
+  if (RangeTouches(cache_currently_processing_base_, cache_currently_processing_size_bytes_,
+                   physical_address_start, physical_address_end)) {
+    cache_currently_processing_size_bytes_ = 0;
+    any_invalidated = true;
+  }
   for (uint32_t bucket_l2_bits_index = bucket_l2_bits_index_first;
        bucket_l2_bits_index <= bucket_l2_bits_index_last; ++bucket_l2_bits_index) {
     uint64_t bucket_l2_bits_mask = UINT64_MAX;
@@ -1501,7 +1509,10 @@ std::pair<uint32_t, uint32_t> PrimitiveProcessor::MemoryInvalidationCallback(
           // the specified range.
           if (entry_key.base < physical_address_end) {
             uint32_t entry_end = entry_key.base + entry_key.GetSizeBytes();
-            if (entry_end > physical_address_end) {
+            // Compared with the range's end before, so only entries reaching past it were dropped: the ones inside the range
+            // stayed, and a second draw of the frame from rewritten memory got the first one's indices.
+            if (RangeTouches(entry_key.base, entry_key.GetSizeBytes(), physical_address_start,
+                             physical_address_end)) {
               // Invalidate the entry.
               any_invalidated = true;
               // Remove the entry from the cache map.
