@@ -85,6 +85,9 @@ REXCVAR_DEFINE_BOOL(d3d12_register_ranges_bulk, true, "GPU/D3D12",
                     "on a write)")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
+REXCVAR_DEFINE_BOOL(d3d12_pipeline_stats, false, "GPU/D3D12",
+                    "Log every 300 frames how many pipelines were created, how long the driver "
+                    "took for them and how many draws were skipped because of them");
 REXCVAR_DEFINE_INT32(pipeline_wait_budget_ms, 4, "GPU",
                      "With async shader compilation: how long per frame draws may wait for a "
                      "pipeline still being created before they are skipped (0 = skip at once)")
@@ -2016,6 +2019,15 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
   InvalidateAllVertexBufferResidency();
   // A new frame gets the whole pipeline_wait_budget_ms again.
   pipeline_wait_used_us_ = 0;
+  if (REXCVAR_GET(d3d12_pipeline_stats) && ++pipeline_stats_frames_ % 300 == 0) {
+    const PipelineCache::CreationStats stats = pipeline_cache_->TakeCreationStats();
+    REXGPU_INFO(
+        "D3D12 pipelines (frame {}): {} new, {} ms in the driver (longest {} ms), {} ms "
+        "translating shaders, {} draws skipped",
+        pipeline_stats_frames_, stats.pipelines, stats.creation_us / 1000,
+        stats.creation_max_us / 1000, stats.translation_us / 1000,
+        std::exchange(pipeline_skipped_draws_, 0));
+  }
 
   if (!graphics_system_)
     return;
@@ -2569,6 +2581,7 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
                                     .count();
     }
     if (!waited) {
+      ++pipeline_skipped_draws_;
       return true;
     }
   }

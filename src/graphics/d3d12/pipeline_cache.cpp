@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cinttypes>
 #include <cmath>
 #include <cstring>
@@ -799,6 +800,11 @@ void PipelineCache::EndSubmission() {
       rex::thread::Wait(creation_completion_event_.get(), false);
     }
   }
+}
+
+PipelineCache::CreationStats PipelineCache::TakeCreationStats() {
+  std::lock_guard<std::mutex> lock(creation_request_lock_);
+  return std::exchange(creation_stats_, CreationStats());
 }
 
 bool PipelineCache::IsCreatingPipelines() {
@@ -3253,14 +3259,22 @@ void PipelineCache::CreationThread(size_t thread_index) {
       ++creation_threads_busy_;
     }
 
+    const auto translation_start = std::chrono::steady_clock::now();
+    auto creation_start = translation_start;
     PipelineRuntimeDescription runtime_description;
     if (!PrepareRuntimeDescriptionForQueuedCreation(pipeline_to_create, runtime_description)) {
       pipeline_to_create->state.store(nullptr, std::memory_order_release);
     } else {
+      creation_start = std::chrono::steady_clock::now();
       pipeline_to_create->state.store(CreateD3D12Pipeline(runtime_description),
                                       std::memory_order_release);
     }
     pipeline_to_create->done.store(true, std::memory_order_release);
+    const auto to_us = [](std::chrono::steady_clock::duration time) {
+      return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(time).count());
+    };
+    const uint64_t translation_us = to_us(creation_start - translation_start);
+    const uint64_t creation_us = to_us(std::chrono::steady_clock::now() - creation_start);
 
     // Pipeline created - the thread is not busy anymore, safe to set the
     // completion event if needed (at the next iteration, or in some other
@@ -3268,6 +3282,10 @@ void PipelineCache::CreationThread(size_t thread_index) {
     {
       std::lock_guard<std::mutex> lock(creation_request_lock_);
       --creation_threads_busy_;
+      ++creation_stats_.pipelines;
+      creation_stats_.translation_us += translation_us;
+      creation_stats_.creation_us += creation_us;
+      creation_stats_.creation_max_us = std::max(creation_stats_.creation_max_us, creation_us);
     }
   }
 }

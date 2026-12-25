@@ -67,6 +67,15 @@ class PipelineCache {
   void EndSubmission();
   bool IsCreatingPipelines();
 
+  // For d3d12_pipeline_stats: the pipelines the creation threads finished since the last call.
+  struct CreationStats {
+    uint64_t pipelines = 0;
+    uint64_t translation_us = 0;
+    uint64_t creation_us = 0;
+    uint64_t creation_max_us = 0;
+  };
+  CreationStats TakeCreationStats();
+
   D3D12Shader* LoadShader(xenos::ShaderType shader_type, const uint32_t* host_address,
                           uint32_t dword_count);
   // Analyze shader microcode on the translator thread.
@@ -427,6 +436,8 @@ class PipelineCache {
   // a pipeline is dequeued (the completion event can't be triggered before this
   // is zero). Protected with creation_request_lock_.
   size_t creation_threads_busy_ = 0;
+  // Protected with creation_request_lock_.
+  CreationStats creation_stats_;
   // Manual-reset event set when the last queued pipeline is created and there
   // are no more pipelines to create. This is triggered by the thread creating
   // the last pipeline.
