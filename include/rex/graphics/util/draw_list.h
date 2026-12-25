@@ -6,12 +6,17 @@
  */
 
 #include <cstdint>
+#include <filesystem>
 #include <string>
 
 namespace rex::graphics {
 
 class RegisterFile;
 class Shader;
+
+// Writes the next whole frame's list to `file`, once and shortly after; a second call before that replaces the first.
+// Any thread. The settings gpu_draw_list and gpu_draw_list_file do the same from a script.
+void RequestDrawList(std::filesystem::path file);
 
 // GPU command thread only.
 class DrawList {
@@ -28,6 +33,7 @@ class DrawList {
 
   bool running_ = false;
   uint32_t asked_ = 0;    // the last value of gpu_draw_list that was dealt with
+  std::filesystem::path file_;  // where the running one goes
   uint32_t draws_ = 0;
   std::string text_;
   uint32_t registers_[64] = {};
