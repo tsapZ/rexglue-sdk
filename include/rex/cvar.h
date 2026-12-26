@@ -213,6 +213,11 @@ bool SetFlagFromCommandLine(std::string_view name, std::string_view value);
 
 std::string GetFlagByName(std::string_view name);
 
+// The value the command line or the settings file holds for a flag that isn't registered yet, such
+// as one of a plugin: a program can look at it before it decides which plugin to load. Nothing once
+// the flag is registered, or when nobody set it.
+std::optional<std::string> GetWaitingValue(std::string_view name);
+
 // Which source last wrote this flag. Returns Source::kDefault for unknown names.
 Source GetFlagSource(std::string_view name);
 
