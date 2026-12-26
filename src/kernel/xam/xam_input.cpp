@@ -21,6 +21,7 @@
 #include <rex/types.h>
 #include <rex/runtime.h>
 #include <rex/system/kernel_state.h>
+#include <rex/system/xam/profile_users.h>
 #include <rex/system/xtypes.h>
 
 #pragma GCC diagnostic ignored "-Wunused-parameter"
@@ -375,6 +376,7 @@ u32 XamInputGetState_entry(u32 user_index, u32 flags, ppc_ptr_t<X_INPUT_STATE> i
   const X_RESULT result = is->GetState(actual_user_index, input_state);
   if (result == X_ERROR_SUCCESS && input_state) {
     HideInputDuringDialog(actual_user_index, *input_state);
+    rex::system::xam::profile_users().Buttons(actual_user_index, input_state->gamepad.buttons);
   }
   return result;
 }
