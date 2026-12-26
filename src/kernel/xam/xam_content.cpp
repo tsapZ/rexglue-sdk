@@ -150,6 +150,8 @@ u32 xeXamContentCreate(u32 user_index, mapped_string root_name, mapped_void cont
     kDispositionState disposition = kDispositionState::Unknown;
     // An older save was put aside for this one (ReplaceContent): then the Create below is no first save.
     bool replaced = false;
+    // The save folder could not be looked at (a drive or cloud folder that fails for a moment): not the same as no save.
+    bool unreadable = false;
     switch (flags & 0xF) {
       case 1:  // CREATE_NEW
                // Fail if exists.
@@ -178,8 +180,8 @@ u32 xeXamContentCreate(u32 user_index, mapped_string root_name, mapped_void cont
         break;
       case 3:  // OPEN_EXISTING
                // Open only if exists.
-        if (!content_manager->ContentExists(xuid, content_data)) {
-          result = X_ERROR_PATH_NOT_FOUND;
+        if (!content_manager->ContentExists(xuid, content_data, &unreadable)) {
+          result = unreadable ? X_ERROR_ACCESS_DENIED : X_ERROR_PATH_NOT_FOUND;
         } else {
           disposition = kDispositionState::Open;
         }
@@ -194,8 +196,8 @@ u32 xeXamContentCreate(u32 user_index, mapped_string root_name, mapped_void cont
         break;
       case 5:  // TRUNCATE_EXISTING
                // Fail if doesn't exist, if does exist delete and recreate.
-        if (!content_manager->ContentExists(xuid, content_data)) {
-          result = X_ERROR_PATH_NOT_FOUND;
+        if (!content_manager->ContentExists(xuid, content_data, &unreadable)) {
+          result = unreadable ? X_ERROR_ACCESS_DENIED : X_ERROR_PATH_NOT_FOUND;
         } else {
           content_manager->CloseContent(root_name);
           replaced = content_manager->ReplaceContent(root_name, xuid, content_data) == X_ERROR_SUCCESS;
@@ -220,18 +222,22 @@ u32 xeXamContentCreate(u32 user_index, mapped_string root_name, mapped_void cont
         // put aside first), this one logged nothing, so a player's log couldn't tell a first save from none (Core of
         // Light #262, 2026-12-18). Once per new save, not per replaced one.
         if (!replaced) REXSYS_INFO("Content: {} made new", content_data.file_name());
+      } else if (replaced) {
+        // The old save was already put aside: back with it, the player goes on with that one.
+        content_manager->RestoreReplaced(root_name);
       }
     } else if (disposition == kDispositionState::Open) {
       result = content_manager->OpenContent(root_name, xuid, content_data, content_license);
     }
     // A create or open that was tried and failed was silent too (#262). Not the answers games ask for on purpose
     // (CREATE_NEW on a save that exists, OPEN_EXISTING on none): those never get a disposition.
-    if (result != X_ERROR_SUCCESS && disposition != kDispositionState::Unknown) {
+    if (result != X_ERROR_SUCCESS && (disposition != kDispositionState::Unknown || unreadable)) {
       REXSYS_WARN("Content: {} could not be {} ({:08X})", content_data.file_name(),
                   disposition == kDispositionState::Create ? "made" : "opened", result);
     }
 
-    if (disposition != kDispositionState::Unknown && content_data.content_type == XContentType::kSavedGame) {
+    if ((disposition != kDispositionState::Unknown || unreadable) &&
+        content_data.content_type == XContentType::kSavedGame) {
       CountSave(result);
     }
 

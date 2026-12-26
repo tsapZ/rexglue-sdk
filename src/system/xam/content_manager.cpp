@@ -248,10 +248,15 @@ std::unique_ptr<ContentPackage> ContentManager::ResolvePackage(
   return package;
 }
 
-bool ContentManager::ContentExists(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data) {
+bool ContentManager::ContentExists(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data,
+                                   bool* unreadable) {
   auto path = ResolvePackagePath(xuid, data);
   std::error_code ec;
-  return std::filesystem::exists(path, ec);
+  const bool exists = std::filesystem::exists(path, ec);
+  if (unreadable) {
+    *unreadable = bool(ec);
+  }
+  return exists;
 }
 
 X_RESULT ContentManager::WriteContentHeaderFile(uint64_t xuid, XCONTENT_AGGREGATE_DATA data,
@@ -344,12 +349,25 @@ X_RESULT ContentManager::CreateContent(const std::string_view root_name, uint64_
   auto package = ResolvePackage(root_name, xuid, data);
   assert_not_null(package);
 
+  // An older version of this save may still lie in pending/ when neither its replacement nor the way back worked. This
+  // package takes its place, so closing it has to settle that too: else the next start puts the older one over it.
+  std::string left_over;
+  if (data.content_type == XContentType::kSavedGame) {
+    std::string id = PackageId(package_path.lexically_relative(root_path_));
+    if (std::filesystem::exists(SaveBackupPath("pending", id) / "package", ec)) {
+      left_over = std::move(id);
+    }
+  }
+
   {
     auto global_lock = global_critical_region_.Acquire();
     if (open_packages_.count(string::string_key_case(root_name))) {
       return X_ERROR_ALREADY_EXISTS;
     }
     open_packages_.insert({string::string_key_case::create(root_name), package.release()});
+    if (!left_over.empty()) {
+      pending_replacements_.insert_or_assign(string::string_key_case::create(root_name), left_over);
+    }
   }
   return X_ERROR_SUCCESS;
 }
@@ -489,6 +507,51 @@ void ContentManager::CommitReplacement(const std::string& id) {
               rex::path_to_utf8(previous.lexically_relative(root_path_)));
 }
 
+void ContentManager::RestoreReplaced(const std::string_view root_name) {
+  std::string id;
+  {
+    auto global_lock = global_critical_region_.Acquire();
+    auto it = pending_replacements_.find(string::string_key_case(root_name));
+    if (it == pending_replacements_.end()) {
+      return;
+    }
+    id = it->second;
+    pending_replacements_.erase(it);
+  }
+  PutBack(SaveBackupPath("pending", id), "the new version could not be made");
+}
+
+bool ContentManager::PutBack(const std::filesystem::path& dir, const char* why) {
+  std::error_code ec;
+  std::string package_line, header_line;
+  {
+    std::ifstream manifest(dir / kSaveBackupManifestName);
+    std::getline(manifest, package_line);
+    std::getline(manifest, header_line);
+  }
+  if (!package_line.empty() && std::filesystem::exists(dir / "package", ec)) {
+    const auto package_path = root_path_ / rex::to_path(package_line);
+    std::filesystem::remove_all(package_path, ec);
+    std::filesystem::create_directories(package_path.parent_path(), ec);
+    if (!MovePath(dir / "package", package_path)) {
+      REXSYS_ERROR("Content: could not put the old {} back; it is still in {}", package_line,
+                   rex::path_to_utf8(dir));
+      return false;
+    }
+    if (!header_line.empty()) {
+      const auto header_path = root_path_ / rex::to_path(header_line);
+      std::filesystem::remove(header_path, ec);
+      if (std::filesystem::exists(dir / "header", ec)) {
+        std::filesystem::create_directories(header_path.parent_path(), ec);
+        MovePath(dir / "header", header_path);
+      }
+    }
+    REXSYS_WARN("Content: {}: {}; the version before it is back", package_line, why);
+  }
+  std::filesystem::remove_all(dir, ec);
+  return true;
+}
+
 void ContentManager::RecoverInterruptedReplacements() {
   const auto pending_root = root_path_ / kSaveBackupDirName / "pending";
   std::error_code ec;
@@ -500,37 +563,9 @@ void ContentManager::RecoverInterruptedReplacements() {
     dirs.push_back(entry.path());
   }
   for (const auto& dir : dirs) {
-    std::string package_line, header_line;
-    {
-      std::ifstream manifest(dir / kSaveBackupManifestName);
-      std::getline(manifest, package_line);
-      std::getline(manifest, header_line);
-    }
-    if (!package_line.empty() && std::filesystem::exists(dir / "package", ec)) {
-      // The game stopped between taking the old package away and closing the new one, as when
-      // it crashes while saving: what is in the package's place now is unfinished.
-      const auto package_path = root_path_ / rex::to_path(package_line);
-      std::filesystem::remove_all(package_path, ec);
-      std::filesystem::create_directories(package_path.parent_path(), ec);
-      if (MovePath(dir / "package", package_path)) {
-        if (!header_line.empty()) {
-          const auto header_path = root_path_ / rex::to_path(header_line);
-          std::filesystem::remove(header_path, ec);
-          if (std::filesystem::exists(dir / "header", ec)) {
-            std::filesystem::create_directories(header_path.parent_path(), ec);
-            MovePath(dir / "header", header_path);
-          }
-        }
-        REXSYS_WARN("Content: saving {} was not finished when the game stopped; the version "
-                    "before it is back",
-                    package_line);
-      } else {
-        REXSYS_ERROR("Content: could not put the old {} back; it is still in {}", package_line,
-                     rex::path_to_utf8(dir));
-        continue;
-      }
-    }
-    std::filesystem::remove_all(dir, ec);
+    // The game stopped between taking the old package away and closing the new one, as when it crashes while saving: what
+    // is in the package's place now is unfinished.
+    PutBack(dir, "saving was not finished when the game stopped");
   }
 }
 

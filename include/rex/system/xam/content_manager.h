@@ -151,7 +151,9 @@ class ContentManager {
   std::unique_ptr<ContentPackage> ResolvePackage(const std::string_view root_name, uint64_t xuid,
                                                  const XCONTENT_AGGREGATE_DATA& data);
 
-  bool ContentExists(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data);
+  // `unreadable`: set when the answer is only "no" because the folder could not be looked at.
+  bool ContentExists(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data,
+                     bool* unreadable = nullptr);
   X_RESULT CreateContent(const std::string_view root_name, uint64_t xuid,
                          const XCONTENT_AGGREGATE_DATA& data);
   X_RESULT OpenContent(const std::string_view root_name, uint64_t xuid,
@@ -169,6 +171,9 @@ class ContentManager {
   // back. Other content types are deleted as before.
   X_RESULT ReplaceContent(const std::string_view root_name, uint64_t xuid,
                           const XCONTENT_AGGREGATE_DATA& data);
+  // The new package of the last ReplaceContent on `root_name` could not be made: the old one goes back to its place now,
+  // not only at the next start. Nothing happens when none was put aside.
+  void RestoreReplaced(const std::string_view root_name);
   X_RESULT UnmountContent(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data);
   X_RESULT UnmountAndDeleteContent(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data);
 
@@ -207,6 +212,9 @@ class ContentManager {
   // package (package/, header) until the new one is closed, previous/<id>/ the last replaced one.
   std::filesystem::path SaveBackupPath(const char* kind, const std::string& id) const;
   void CommitReplacement(const std::string& id);
+  // The package kept in `dir` (a folder in pending/) back to its place, over what is there. False: it could not be moved
+  // and is still in `dir`.
+  bool PutBack(const std::filesystem::path& dir, const char* why);
   void RecoverInterruptedReplacements();
 
   KernelState* kernel_state_;
