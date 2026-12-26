@@ -1144,11 +1144,9 @@ void BesideBegin(uint32_t kind) {
     ++b.beside;
     if (b.times) me->left = Real::now();
     // In line again at once; a turn given from now on is taken up in Return.
-    if (kind == kBesideJobs) {
-      b.order.Offer(*me, Reason::kOutside);
-    } else {
-      b.order.Pass(*me, Reason::kOutside);
-    }
+    // Behind everybody who has work: the thread that filled the queue helps with its packets and has the highest priority. Behind
+    // threads of its own priority only, it got every turn back at once, and the queue's workers never took a packet (measured).
+    b.order.Pass(*me, Reason::kOutside);
     b.Settle();
   }
   if (b.beside_jitter > 0) {

@@ -125,8 +125,8 @@ class Hold {
 // kind: one bit of the setting guest_turns_beside; a bit that is off does nothing. The GPU's effects and interrupts wait until nobody is
 // beside.
 enum : uint32_t {
-  kBesideJobs = 1,   // packets of the game's job queue: back in line behind threads of the same priority
-  kBesideSound = 2,  // mixing: back in line behind everybody who has work
+  kBesideJobs = 1,   // packets of the game's job queue
+  kBesideSound = 2,  // mixing
 };
 void BesideBegin(uint32_t kind);
 void BesideEnd();
