@@ -67,13 +67,32 @@ endif()
 include(FetchContent)
 FetchContent_Declare(
     fidelityfx
-    GIT_REPOSITORY https://github.com/rexglue/FidelityFX-SDK.git
-    GIT_TAG        eee08db1688ac3d1275a70b728f4a8ba22914213
+    # AMD's own repository, v1.1.4. The fork used before (rexglue/FidelityFX-SDK) is no longer on GitHub; its one
+    # commit on top ("Linux fix") is cmake/patches/fidelityfx-1.1.4-rexglue.patch, applied below.
+    GIT_REPOSITORY https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK.git
+    GIT_TAG        c6efa6bf7f2027b3ec94f28578bb5965eabb9e55
     GIT_SHALLOW    OFF
+    GIT_CONFIG     core.autocrlf=false
 )
 FetchContent_GetProperties(fidelityfx)
 if(NOT fidelityfx_POPULATED)
     FetchContent_Populate(fidelityfx)
+endif()
+
+# Once per download: the marker lies beside the files it changed and goes with them when they are fetched again.
+set(_rexglue_ffx_patch "${CMAKE_CURRENT_LIST_DIR}/patches/fidelityfx-1.1.4-rexglue.patch")
+set(_rexglue_ffx_patched "${fidelityfx_SOURCE_DIR}/rexglue_patched.txt")
+if(NOT EXISTS "${_rexglue_ffx_patched}")
+    find_package(Git REQUIRED)
+    execute_process(
+        COMMAND "${GIT_EXECUTABLE}" apply --whitespace=nowarn "${_rexglue_ffx_patch}"
+        WORKING_DIRECTORY "${fidelityfx_SOURCE_DIR}"
+        RESULT_VARIABLE _rexglue_ffx_patch_result
+        ERROR_VARIABLE _rexglue_ffx_patch_error)
+    if(NOT _rexglue_ffx_patch_result EQUAL 0)
+        message(FATAL_ERROR "FidelityFX: the patch does not apply: ${_rexglue_ffx_patch_error}")
+    endif()
+    file(WRITE "${_rexglue_ffx_patched}" "fidelityfx-1.1.4-rexglue.patch\n")
 endif()
 
 # Ninja runs custom commands through /bin/sh (often bash on Linux), and bash brace-expands

@@ -15,3 +15,5 @@
 *.obj binary
 *.o binary
 *.pdb binary
+# Patches keep the line ends of the files they change
+*.patch -text
