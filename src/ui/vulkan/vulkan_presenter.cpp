@@ -24,6 +24,7 @@
 #include <rex/logging.h>
 #include <rex/math.h>
 #include <rex/platform.h>
+#include <rex/system/gpu_start_guard.h>
 #include <rex/ui/vulkan/presenter.h>
 #include <rex/ui/vulkan/util.h>
 
@@ -1185,7 +1186,12 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
   }
   if (queue_family_index_present == UINT32_MAX) {
     // Not unusable though - may become presentable if the window (with the same
-    // surface) moved to a different display, for instance.
+    // surface) moved to a different display, for instance. Until then the window stays black while
+    // the renderer draws on: the start guard has to know, or every start would be like that.
+    REXLOG_ERROR("VulkanPresenter: '{}' can't show its picture in this window",
+                 vulkan_device->properties().deviceName);
+    system::NoteGpuFailed(system::GpuFailure::kStart,
+                          "the graphics card can't show its picture on this monitor");
     return VK_NULL_HANDLE;
   }
 

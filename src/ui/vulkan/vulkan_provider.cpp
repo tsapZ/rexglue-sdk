@@ -10,13 +10,17 @@
  */
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <optional>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include <rex/cvar.h>
 #include <rex/logging.h>
+#include <rex/ui/graphics_adapters.h>
 #include <rex/ui/vulkan/immediate_drawer.h>
 #include <rex/ui/vulkan/presenter.h>
 #include <rex/ui/vulkan/provider.h>
@@ -92,8 +96,9 @@ std::unique_ptr<VulkanProvider> VulkanProvider::CreateNew(const bool with_gpu_em
   REXLOG_WARN(
       "Available Vulkan physical devices (use the 'vulkan_device' "
       "configuration variable to force a specific device):");
-  // By kind for the automatic pick below: a discrete card, then the processor's own graphics, a
-  // virtual one, anything else, and a software rasterizer (llvmpipe, lavapipe) last.
+  // For the automatic pick below, the numbers of ui/graphics_adapters.h: a discrete card, then the
+  // processor's own graphics, a virtual one, anything else, and a software rasterizer (llvmpipe,
+  // lavapipe) last.
   const auto kind_rank = [](VkPhysicalDeviceType type) {
     switch (type) {
       case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU:
@@ -103,7 +108,7 @@ std::unique_ptr<VulkanProvider> VulkanProvider::CreateNew(const bool with_gpu_em
       case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU:
         return 2;
       case VK_PHYSICAL_DEVICE_TYPE_CPU:
-        return 4;
+        return kSoftwareDeviceKind;
       default:
         return 3;
     }
@@ -115,15 +120,44 @@ std::unique_ptr<VulkanProvider> VulkanProvider::CreateNew(const bool with_gpu_em
 #else
   const bool user_picked = false;
 #endif
-  std::unordered_map<VkPhysicalDevice, int> device_rank;
+  // The card the program chose the renderer for: no other one below.
+  const std::optional<RequiredCard> required = GetRequiredVulkanCard();
+  std::vector<VkPhysicalDevice> right_devices;
+  std::vector<VulkanDeviceInfo> device_infos;
   for (size_t physical_device_index = 0; physical_device_index < physical_devices.size();
        ++physical_device_index) {
     VkPhysicalDeviceProperties physical_device_properties;
     ifn.vkGetPhysicalDeviceProperties(physical_devices[physical_device_index],
                                       &physical_device_properties);
-    REXLOG_WARN("* {}: {}", physical_device_index, physical_device_properties.deviceName);
-    device_rank[physical_devices[physical_device_index]] =
-        user_picked ? 0 : kind_rank(physical_device_properties.deviceType);
+    REXLOG_WARN("* {}: {} ({:04X}:{:04X})", physical_device_index,
+                physical_device_properties.deviceName, physical_device_properties.vendorID,
+                physical_device_properties.deviceID);
+    if (!required || (required->vendor == physical_device_properties.vendorID &&
+                      required->device == physical_device_properties.deviceID)) {
+      right_devices.push_back(physical_devices[physical_device_index]);
+    }
+    VulkanDeviceInfo& info = device_infos.emplace_back();
+    info.kind = user_picked ? 0 : kind_rank(physical_device_properties.deviceType);
+    if (provider->vulkan_instance_->extensions().ext_1_1_KHR_get_physical_device_properties2 &&
+        physical_device_properties.apiVersion >= VK_MAKE_API_VERSION(0, 1, 1, 0)) {
+      VkPhysicalDeviceIDProperties id = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+      VkPhysicalDeviceProperties2 properties_2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+                                                  &id};
+      ifn.vkGetPhysicalDeviceProperties2(physical_devices[physical_device_index], &properties_2);
+      if (id.deviceLUIDValid) {
+        // Windows' LUID as it lies in memory.
+        static_assert(VK_LUID_SIZE == sizeof(uint64_t));
+        std::memcpy(&info.luid.emplace(), id.deviceLUID, VK_LUID_SIZE);
+      }
+    }
+  }
+  // In the order the Direct3D 12 renderer goes through the cards, so that both take the same one.
+  const std::vector<int> ranks =
+      RankVulkanDevices(device_infos, physical_devices.size() > 1 ? ListGraphicsAdapters()
+                                                                  : std::vector<GraphicsAdapter>());
+  std::unordered_map<VkPhysicalDevice, int> device_rank;
+  for (size_t i = 0; i < physical_devices.size(); ++i) {
+    device_rank[physical_devices[i]] = ranks[i];
   }
 
   if (REXCVAR_GET(vulkan_device) >= 0 &&
@@ -134,12 +168,16 @@ std::unique_ptr<VulkanProvider> VulkanProvider::CreateNew(const bool with_gpu_em
   }
 
   if (!provider->vulkan_device_) {
-    // By kind first (device_rank above), in the loader's order among equals. On a laptop
-    // the integrated graphics can come first, and D3D12 took exactly those (Core of Light
-    // #164: an Intel UHD 630 next to a GTX 1060). The feature score below only orders cards
-    // of one kind: a discrete card without one preferred feature is still far faster than
-    // integrated graphics with it.
-    std::vector<VkPhysicalDevice> physical_devices_ordered = physical_devices;
+    // By device_rank above, in the loader's order among equals. The loader begins with the card
+    // the monitor hangs on: on a laptop the integrated graphics, and D3D12 took exactly those once
+    // (Core of Light #164: an Intel UHD 630 next to a GTX 1060). The feature score below only
+    // orders devices of one rank: a discrete card without one preferred feature is still far
+    // faster than integrated graphics with it.
+    std::vector<VkPhysicalDevice> physical_devices_ordered = right_devices;
+    if (required && right_devices.empty()) {
+      REXLOG_WARN("The graphics card {:04X}:{:04X} is not among the Vulkan devices",
+                  required->vendor, required->device);
+    }
     std::stable_sort(physical_devices_ordered.begin(), physical_devices_ordered.end(),
                      [&device_rank](VkPhysicalDevice a, VkPhysicalDevice b) {
                        return device_rank.at(a) < device_rank.at(b);
@@ -183,9 +221,9 @@ std::unique_ptr<VulkanProvider> VulkanProvider::CreateNew(const bool with_gpu_em
                          return rank_a != rank_b ? rank_a < rank_b : a.score > b.score;
                        });
 
-      // Taken as it is: with every score equal it is the kind order above (both sorts are
+      // Taken as it is: with every score equal it is the rank order above (both sorts are
       // stable), and comparing only the first and last score would miss a difference between
-      // two cards of one kind in the middle.
+      // two devices of one rank in the middle.
       physical_devices_ordered.clear();
       for (const PhysicalDeviceScore& scored_device : scored_devices) {
         physical_devices_ordered.push_back(scored_device.physical_device);
