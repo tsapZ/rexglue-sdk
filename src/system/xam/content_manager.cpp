@@ -10,6 +10,7 @@
  */
 
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <fstream>
 #include <queue>
@@ -25,6 +26,7 @@
 #include <rex/system/kernel_state.h>
 #include <rex/system/xam/content_device.h>
 #include <rex/system/xam/content_manager.h>
+#include <rex/system/xam/save_counts.h>
 #include <rex/system/xfile.h>
 #include <rex/system/xobject.h>
 
@@ -78,7 +80,26 @@ std::string PackageId(const std::filesystem::path& relative_package_path) {
   return id;
 }
 
+std::atomic<uint32_t> saves_kept{0};
+std::atomic<uint32_t> saves_failed_in_row{0};
+std::atomic<uint32_t> saves_last_error{0};
+
 }  // namespace
+
+SaveCounts save_counts() {
+  return {saves_kept.load(std::memory_order_relaxed), saves_failed_in_row.load(std::memory_order_relaxed),
+          saves_last_error.load(std::memory_order_relaxed)};
+}
+
+void CountSave(uint32_t error) {
+  if (error == X_ERROR_SUCCESS) {
+    saves_failed_in_row.store(0, std::memory_order_relaxed);
+    saves_kept.fetch_add(1, std::memory_order_relaxed);
+  } else {
+    saves_last_error.store(error, std::memory_order_relaxed);
+    saves_failed_in_row.fetch_add(1, std::memory_order_relaxed);
+  }
+}
 
 ContentPackage::ContentPackage(KernelState* kernel_state, const std::string_view root_name,
                                const XCONTENT_AGGREGATE_DATA& data,

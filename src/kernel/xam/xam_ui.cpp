@@ -523,6 +523,9 @@ u32 XamShowDeviceSelectorUI_entry(u32 user_index, u32 content_type, u32 content_
                 uint32_t(user_index), uint32_t(content_type), uint32_t(content_flags),
                 uint64_t(total_requested), device_id_ptr.guest_address(),
                 overlapped.guest_address());
+  // A game asks this before its first save: in a log without a save it tells "never got that far" from "the save
+  // failed" (tsapZ/SkylandersCoreOfLight#262).
+  REXKRNL_INFO("Storage: the game asks where to save, for controller {}", uint32_t(user_index) + 1);
   return xeXamDispatchHeadless(
       [device_id_ptr]() -> X_RESULT {
         // NOTE: 0x00000001 is our dummy device ID from xam_content.cc

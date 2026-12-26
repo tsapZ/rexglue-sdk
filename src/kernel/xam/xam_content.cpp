@@ -19,6 +19,7 @@
 #include <rex/system/kernel_state.h>
 #include <rex/system/system_link.h>
 #include <rex/system/xam/content_device.h>
+#include <rex/system/xam/save_counts.h>
 #include <rex/system/xenumerator.h>
 #include <rex/system/xtypes.h>
 
@@ -228,6 +229,10 @@ u32 xeXamContentCreate(u32 user_index, mapped_string root_name, mapped_void cont
     if (result != X_ERROR_SUCCESS && disposition != kDispositionState::Unknown) {
       REXSYS_WARN("Content: {} could not be {} ({:08X})", content_data.file_name(),
                   disposition == kDispositionState::Create ? "made" : "opened", result);
+    }
+
+    if (disposition != kDispositionState::Unknown && content_data.content_type == XContentType::kSavedGame) {
+      CountSave(result);
     }
 
     if (license_mask_ptr && result == X_ERROR_SUCCESS) {
