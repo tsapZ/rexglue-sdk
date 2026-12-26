@@ -15,6 +15,7 @@
 
 using Catch::Approx;
 using rex::graphics::FramePacing;
+using rex::graphics::SlowDips;
 using rex::graphics::SlowMinutes;
 
 namespace {
@@ -55,6 +56,66 @@ TEST_CASE("A sudden drop is said once, then every 5th minute, and when it is ove
   run(1, 20000, 1000);
   CHECK(said == 1);
   CHECK(!m.slow);
+}
+
+namespace {
+// `seconds` of frames of `us` each, a third of every one waiting for the GPU; how many drops were told, the last one in `dip`.
+int Dips(SlowDips& dips, int64_t& now, uint64_t& wait, double seconds, int64_t us, SlowDips::Dip& dip) {
+  int told = 0;
+  for (int64_t n = int64_t(seconds * 1000000) / us; n > 0; --n) {
+    now += us;
+    wait += uint64_t(us) / 3;
+    told += dips.Frame(now, wait, dip);
+  }
+  return told;
+}
+}  // namespace
+
+TEST_CASE("A drop of a few seconds is told once, when it is over", "[graphics][pacing]") {
+  SlowDips dips;
+  SlowDips::Dip dip;
+  int64_t now = 1000;
+  uint64_t wait = 0;
+  dips.Frame(now, wait, dip);
+  CHECK(Dips(dips, now, wait, 30, 33333, dip) == 0);
+  CHECK(Dips(dips, now, wait, 10, 62500, dip) == 0);
+  CHECK(Dips(dips, now, wait, 10, 33333, dip) == 1);
+  CHECK(dip.usual_fps == Approx(30).margin(0.5));
+  CHECK(dip.fps == Approx(17).margin(2));
+  CHECK(dip.seconds == Approx(9).margin(3.2));
+  CHECK(dip.wait_percent == Approx(33).margin(1));
+}
+
+TEST_CASE("A menu that holds the game is no drop, nor is 90 instead of 200 FPS", "[graphics][pacing]") {
+  SlowDips dips;
+  SlowDips::Dip dip;
+  int64_t now = 1000;
+  uint64_t wait = 0;
+  dips.Frame(now, wait, dip);
+  CHECK(Dips(dips, now, wait, 20, 33333, dip) == 0);
+  now += 26000000;
+  CHECK(!dips.Frame(now, wait, dip));
+  CHECK(Dips(dips, now, wait, 20, 33333, dip) == 0);
+  SlowDips fast;
+  fast.Frame(now, wait, dip);
+  CHECK(Dips(fast, now, wait, 20, 5000, dip) == 0);
+  CHECK(Dips(fast, now, wait, 20, 11111, dip) == 0);
+}
+
+TEST_CASE("A drop that stays is told after 30 s and is the usual speed from then on", "[graphics][pacing]") {
+  SlowDips dips;
+  SlowDips::Dip dip;
+  int64_t now = 1000;
+  uint64_t wait = 0;
+  dips.Frame(now, wait, dip);
+  CHECK(Dips(dips, now, wait, 30, 16667, dip) == 0);
+  CHECK(Dips(dips, now, wait, 120, 50000, dip) == 1);
+  CHECK(dip.seconds >= 30);
+  CHECK(dip.usual_fps == Approx(60).margin(1));
+}
+
+TEST_CASE("The core's speed is a number", "[graphics][pacing]") {
+  CHECK(rex::graphics::CoreSpeed() > 10);
 }
 
 TEST_CASE("No frames: nothing to divide by", "[graphics][pacing]") {

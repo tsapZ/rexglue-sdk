@@ -5992,6 +5992,10 @@ void NativeCommandProcessor::LogGpuWait() {
     REXGPU_INFO("Native Vulkan: {} {:.1f} FPS in the last minute (best so far {:.1f}), {:.0f} % of it waiting for the GPU",
                 minute.slow ? "slow," : "back to speed,", minute.fps, minute.best_fps, minute.wait_percent);
   }
+  if (SlowDips::Dip dip; slow_dips_.Frame(now_us, uint64_t(gpu_wait_us_), dip)) {
+    REXGPU_INFO("Native Vulkan: a drop of {:.0f} s to {:.1f} FPS (usual {:.1f}), {:.0f} % of it waiting for the GPU, core speed {:.0f}",
+                dip.seconds, dip.fps, dip.usual_fps, dip.wait_percent, CoreSpeed());
+  }
   if (gpu_wait_since_us_ == 0) {
     gpu_wait_since_us_ = now_us;
     gpu_wait_us_ = 0;
@@ -6012,6 +6016,7 @@ void NativeCommandProcessor::LogGpuWait() {
   const FramePacing::Summary pacing = frame_pacing_.Summarize();
   REXGPU_INFO("Native Vulkan: 1 % low {:.1f} FPS, 0.1 % low {:.1f} FPS, worst frame {:.0f} ms, {} of {} frames over twice the median of {:.1f} ms",
               pacing.low_1_fps, pacing.low_01_fps, pacing.worst_ms, pacing.stutters, pacing.frames, pacing.median_ms);
+  REXGPU_INFO("Native Vulkan: core speed {:.0f}", CoreSpeed());
   frame_pacing_.Reset();
   // Which threads spent that window in the guest's wait loops, and how (Core of Light #136).
   rex::thread::LogWaitStats(span_us / 1000000.0);

@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 
 namespace rex::graphics {
@@ -151,5 +152,112 @@ class SlowMinutes {
   uint32_t slow_minutes_ = 0;
   uint32_t lines_ = 0;
 };
+
+// Drops of a few seconds, which neither the minute above nor the 10 minutes show (Spyro's Adventure #78: "it slows down for a few
+// seconds", and the report's averages said 30.0). Three seconds at a time are compared with the fastest three of the last minute;
+// only below 55 FPS, where a player sees it. A frame of over a second is a menu that holds the game or a loading screen, no drop:
+// the three seconds begin again behind it. One entry per drop, when it is over or after 30 s, 40 times a run at most.
+class SlowDips {
+ public:
+  struct Dip {
+    double seconds = 0;
+    double fps = 0;
+    double usual_fps = 0;     // the fastest three seconds of the minute before
+    double wait_percent = 0;  // of the drop, spent waiting for the GPU
+  };
+
+  // As SlowMinutes::Frame.
+  bool Frame(int64_t now_us, uint64_t wait_us, Dip& out) {
+    wait_us_ += wait_us >= last_wait_us_ ? wait_us - last_wait_us_ : wait_us;
+    last_wait_us_ = wait_us;
+    const int64_t frame_us = last_us_ ? now_us - last_us_ : kHoldUs;
+    last_us_ = now_us;
+    if (frame_us >= kHoldUs) {
+      Next(now_us);
+      return End(out);
+    }
+    ++frames_;
+    const int64_t span_us = now_us - since_us_;
+    if (span_us < kPartUs) return false;
+    const double part_us = double(span_us) / double(frames_);
+    const double usual_us = Usual();
+    const bool slow = usual_us > 0 && part_us > usual_us / 0.75 && part_us > 1000000.0 / 55.0;
+    if (slow) {
+      dip_us_ += span_us;
+      dip_frames_ += frames_;
+      dip_wait_us_ += wait_us_;
+      Next(now_us);
+      if (dip_us_ < kLongestUs) return false;
+      const bool told = End(out);
+      parts_.fill(0);  // from here on this is what the run does
+      return told;
+    }
+    const bool told = End(out);
+    parts_[next_part_++ % parts_.size()] = part_us;
+    Next(now_us);
+    return told;
+  }
+
+ private:
+  static constexpr int64_t kPartUs = 3000000;
+  static constexpr int64_t kHoldUs = 1000000;
+  static constexpr int64_t kLongestUs = 30000000;
+
+  double Usual() const {
+    double best = 0;
+    for (const double part : parts_) {
+      if (part > 0 && (best == 0 || part < best)) best = part;
+    }
+    return best;
+  }
+
+  void Next(int64_t now_us) {
+    since_us_ = now_us;
+    frames_ = 0;
+    wait_us_ = 0;
+  }
+
+  bool End(Dip& out) {
+    if (!dip_frames_) return false;
+    out.seconds = double(dip_us_) / 1000000.0;
+    out.fps = double(dip_frames_) * 1000000.0 / double(dip_us_);
+    out.usual_fps = Usual() > 0 ? 1000000.0 / Usual() : 0;
+    out.wait_percent = 100.0 * double(dip_wait_us_) / double(dip_us_);
+    dip_us_ = 0;
+    dip_frames_ = 0;
+    dip_wait_us_ = 0;
+    return ++lines_ <= 40;
+  }
+
+  std::array<double, 20> parts_ = {};  // microseconds per frame of the last three seconds each that were no drop
+  size_t next_part_ = 0;
+  int64_t last_us_ = 0;
+  int64_t since_us_ = 0;
+  uint64_t frames_ = 0;
+  uint64_t wait_us_ = 0;
+  uint64_t last_wait_us_ = 0;
+  int64_t dip_us_ = 0;
+  uint64_t dip_frames_ = 0;
+  uint64_t dip_wait_us_ = 0;
+  uint32_t lines_ = 0;
+};
+
+// How fast the core this runs on is right now, in million steps a second of a chain in which every step waits for the one before:
+// a laptop that has become hot runs at a fraction of its speed, and no counter of Windows says so reliably. Only worth comparing
+// with the same run's other values. Takes well under a millisecond: the best of four rounds, as one can be interrupted.
+inline double CoreSpeed() {
+  constexpr uint32_t kSteps = 50000;
+  double best = 0;
+  for (int round = 0; round < 4; ++round) {
+    const auto start = std::chrono::steady_clock::now();
+    volatile uint64_t seed = uint64_t(start.time_since_epoch().count()) | 1;  // not known to the compiler, nor is the end unused
+    uint64_t value = seed;
+    for (uint32_t i = 0; i < kSteps; ++i) value = (value ^ (value >> 7)) * 0x9E3779B97F4A7C15ull;
+    seed = value;
+    const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
+    if (us > 0) best = std::max(best, kSteps / us);
+  }
+  return best;
+}
 
 }  // namespace rex::graphics
