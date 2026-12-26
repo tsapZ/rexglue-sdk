@@ -13,6 +13,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <filesystem>
+#include <chrono>
 #include <functional>
 #include <list>
 #include <memory>
@@ -292,6 +293,10 @@ class KernelState {
   void RegisterNotifyListener(XNotifyListener* listener);
   void UnregisterNotifyListener(XNotifyListener* listener);
   void BroadcastNotification(XNotificationID id, uint32_t data);
+  // The same from the dispatch thread after `delay`, for a notification that must not share a frame with the one
+  // sent before it.
+  void BroadcastNotificationLater(XNotificationID id, uint32_t data,
+                                  std::chrono::milliseconds delay);
 
   util::NativeList* dpc_list() { return &dpc_list_; }
 

@@ -1135,6 +1135,16 @@ void KernelState::BroadcastNotification(XNotificationID id, uint32_t data) {
   }
 }
 
+void KernelState::BroadcastNotificationLater(XNotificationID id, uint32_t data,
+                                             std::chrono::milliseconds delay) {
+  auto global_lock = global_critical_region_.Acquire();
+  dispatch_queue_.push_back([this, id, data, delay]() {
+    rex::thread::Sleep(delay);
+    BroadcastNotification(id, data);
+  });
+  dispatch_cond_.notify_all();
+}
+
 void KernelState::CompleteOverlapped(uint32_t overlapped_ptr, X_RESULT result) {
   CompleteOverlappedEx(overlapped_ptr, result, result, 0);
 }

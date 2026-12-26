@@ -499,8 +499,11 @@ u32 XamShowSigninUI_entry(u32 unk, u32 unk_mask) {
   // XN_SYS_SIGNINCHANGED
   REX_KERNEL_STATE()->BroadcastNotification(0x0000000A, profile_users().mask());
   // Games seem to sit and loop until we trigger this notification:
-  // XN_SYS_UI (off)
-  REX_KERNEL_STATE()->BroadcastNotification(0x00000009, 0);
+  // XN_SYS_UI (off). Not in the same moment as the one above: on the console the player closes the screen later, and
+  // Spyro's Adventure throws away what else is in its queue when somebody signed in. With both in one frame (30 FPS, a
+  // stutter) the "off" was lost and the title waited for it for ever. The order stays: Giants looks who is signed in
+  // when the "off" comes.
+  REX_KERNEL_STATE()->BroadcastNotificationLater(0x00000009, 0, std::chrono::milliseconds(300));
   return X_ERROR_SUCCESS;
 }
 
