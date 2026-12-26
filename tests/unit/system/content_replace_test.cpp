@@ -13,6 +13,7 @@
 
 #include <rex/system/xam/content_manager.h>
 
+using rex::X_RESULT;  // the error macros name it without rex::
 using namespace rex::system;
 using namespace rex::system::xam;
 
