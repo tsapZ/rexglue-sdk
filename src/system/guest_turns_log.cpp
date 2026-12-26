@@ -84,7 +84,10 @@ class Log {
     const int32_t every = REXCVAR_GET(guest_turns_log_every);
     const bool memory = every > 0 && g_frame % uint64_t(every) == 0;
     // What the GPU still has to write belongs to this frame. Before the stats: it is a hand-over.
-    if (memory) turns::DrainGpu();
+    if (memory) {
+      turns::DrainGpu();
+      turns::AllInOrder();
+    }
     std::string out;
     if (level >= 2) {
       for (const turns::Handover& h : turns::TakeHandovers()) {

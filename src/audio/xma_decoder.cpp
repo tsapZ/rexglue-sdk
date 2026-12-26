@@ -276,6 +276,7 @@ uint32_t XmaDecoder::ReadRegister(uint32_t addr) {
 }
 
 void XmaDecoder::WriteRegister(uint32_t addr, uint32_t value) {
+  if (rex::thread::turns::On()) rex::thread::turns::InOrder();
   SCOPE_profile_cpu_f("apu");
 
   uint32_t r = (addr & 0xFFFF) / 4;

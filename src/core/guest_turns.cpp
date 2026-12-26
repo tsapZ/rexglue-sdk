@@ -47,6 +47,17 @@ REXCVAR_DEFINE_INT32(guest_turns_stuck_ms, 250, "Kernel",
                      "giving up its turn loses it, so the game goes on but is no longer exact (0 = "
                      "never)")
     .range(0, 60000);
+REXCVAR_DEFINE_INT32(guest_turns_beside, 1, "Kernel",
+                     "guest_threads_in_turn: work of the game's threads that may overlap, because it shares nothing "
+                     "until it is done; the order stays fixed. A sum of 1 = the job queue's packets, 2 = mixing the "
+                     "sound; 0 = never two threads at once. Two linked copies need the same value")
+    .range(0, 3)
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_INT32(guest_turns_beside_jitter, 0, "Kernel",
+                     "guest_turns_beside: a test. Every such piece of work is held up by chance for up to this many "
+                     "microseconds; two runs with the same input must still be the same")
+    .range(0, 100000)
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_BOOL(guest_turns_times, false, "Kernel",
                     "guest_threads_in_turn: every 10 s the log says where a frame's time goes: each "
                     "thread's own work, the hand-overs, the waits for the GPU and for the clock")
@@ -90,6 +101,11 @@ struct Record : Thread {
   Real::time_point resumed{};
   Real::duration worked{};
   uint32_t turns = 0;
+  bool beside = false;      // its own: from BesideBegin to its next place in the order
+  uint32_t jitter = 0;      // its own: the last random number
+  Real::time_point left{};  // its own: when it went beside
+  Real::duration beside_time{};
+  uint32_t besides = 0;
 #if defined(_WIN32)
   HANDLE handle = nullptr;
 #endif
@@ -134,13 +150,19 @@ struct Baton {
 
   uint64_t serial = 0;  // of the turns given
 
+  uint32_t beside_kinds = 0;
+  int32_t beside_jitter = 0;
+  int beside = 0;  // threads running without the turn now
+  std::condition_variable all_in;
+
   // guest_turns_times: since the last report.
   bool times = false;
   Record* holder = nullptr;  // whose turn is being timed
   Real::time_point granted{};
   Real::time_point closed{};  // the end of the last turn
   bool gap_drained = false;   // the GPU was waited for since then
-  Real::duration waking{}, gpu_wait{}, clock_wait{};
+  Real::duration waking{}, gpu_wait{}, clock_wait{}, beside_wait{};
+  bool late = false;  // the one timed was still beside when its turn came
   uint64_t times_frames = 0, times_drains = 0;
   Real::time_point times_since{};
 
@@ -149,7 +171,7 @@ struct Baton {
     const auto time = Real::now();
     // Not resumed yet although it ends: taken away, or ended from outside.
     const auto start = std::max(granted, holder->resumed);
-    waking += start - granted;
+    (late ? beside_wait : waking) += start - granted;
     holder->worked += time - start;
     ++holder->turns;
     holder = nullptr;
@@ -161,6 +183,7 @@ struct Baton {
     granted = Real::now();
     if (closed != Real::time_point{}) (gap_drained ? gpu_wait : clock_wait) += granted - closed;
     holder = &r;
+    late = false;
   }
 
   // At the end of a frame, on the thread that has the turn. Empty: not yet.
@@ -186,20 +209,25 @@ struct Baton {
     std::sort(busy.begin(), busy.end(), [](const Record* a, const Record* b) { return a->worked > b->worked; });
     std::string text = fmt::format(
         "guest_threads_in_turn: {} frames, {:.2f} ms each: guest work {:.2f}, waking the next thread {:.2f} ({:.1f} turns), "
-        "waiting for the GPU {:.2f} ({:.1f} times), for the clock {:.2f}",
+        "waiting for the GPU {:.2f} ({:.1f} times), for the clock {:.2f}, for work beside {:.2f}",
         times_frames, ms(passed), ms(work), ms(waking), double(given) / double(times_frames), ms(gpu_wait),
-        double(stats.drains - times_drains) / double(times_frames), ms(clock_wait));
+        double(stats.drains - times_drains) / double(times_frames), ms(clock_wait), ms(beside_wait));
     for (Record* r : busy) {
-      if (ms(r->worked) >= 0.02) {
+      if (ms(r->worked) >= 0.02 || r->besides) {
         text += fmt::format("\n  {:6.2f} ms in {:5.1f} turns: {:X} {}", ms(r->worked), double(r->turns) / double(times_frames), r->id,
                             NameOf(*r));
+        if (r->besides) {
+          text += fmt::format(", {:.2f} ms beside in {:.1f} pieces", ms(r->beside_time), double(r->besides) / double(times_frames));
+        }
       }
+      r->beside_time = {};
+      r->besides = 0;
       r->worked = {};
       r->turns = 0;
     }
     times_frames = 0;
     times_drains = stats.drains;
-    waking = gpu_wait = clock_wait = {};
+    waking = gpu_wait = clock_wait = beside_wait = {};
     times_since = time;
     return text;
   }
@@ -321,6 +349,8 @@ struct Baton {
     for (;;) {
       for (Thread* t : order.TakeWoken()) Wake(Of(*t));
       if (order.running() || free || arriving > 0) return;
+      // What the GPU did is handed out while nobody runs, not while somebody beside may look at it. Return comes by here again.
+      if (beside > 0 && (draining || drain_wanted)) return;
       if (draining && !StepDrain()) return;
       if (drain_wanted) {
         if (GpuBusy()) return StartDrain();
@@ -331,6 +361,7 @@ struct Baton {
         case Choice::What::kThread:
           return Grant(*next.thread);
         case Choice::What::kDrain:
+          if (beside > 0) return;
           return StartDrain();
         case Choice::What::kTime:
         case Choice::What::kPollTime:
@@ -358,9 +389,25 @@ struct Baton {
     me.go.store(0, std::memory_order_relaxed);
   }
 
+  // The end of a thread's work beside the others: it goes on with its turn.
+  void Return(Record& me, Lock& lock) {
+    me.beside = false;
+    --beside;
+    if (times) {
+      me.beside_time += Real::now() - me.left;
+      ++me.besides;
+      if (order.running() == &me) late = true;
+    }
+    if (!beside) all_in.notify_all();
+    Settle();
+    Sleep(me, lock);  // its turn has come already, or it comes
+    lock.lock();
+  }
+
   // The turn was lent while the thread went on: back into line. Every call from outside starts
   // with this.
   void Regain(Record& me, Lock& lock) {
+    if (me.beside) Return(me, lock);
     if (me.state != State::kAstray || free) return;
     me.astray.store(false, std::memory_order_relaxed);
     order.MakeReady(me);
@@ -598,6 +645,11 @@ Record& Me() {
 // The turn as the thread itself sees it, without the lock. Astray: takes it back first.
 bool HasTurnNow(Record* me) {
   if (!me) return false;
+  if (me->beside) {
+    Baton& b = B();
+    Lock lock(b.mutex);
+    b.Return(*me, lock);
+  }
   if (me->turn.load(std::memory_order_relaxed)) return true;
   if (!me->astray.load(std::memory_order_relaxed)) return false;
   Baton& b = B();
@@ -680,6 +732,8 @@ void Start() {
     b.pin_gpu = REXCVAR_GET(guest_turns_pin_gpu);
     b.gpu_beside = b.pin_gpu && REXCVAR_GET(guest_turns_gpu_beside);
     b.times = REXCVAR_GET(guest_turns_times);
+    b.beside_kinds = uint32_t(REXCVAR_GET(guest_turns_beside));
+    b.beside_jitter = REXCVAR_GET(guest_turns_beside_jitter);
   }
   g_on.store(true);
   std::thread([] { B().Keep(); }).detach();
@@ -700,6 +754,7 @@ void LetGo() {
   }
   b.gpu.notify_all();
   b.keeper.notify_all();
+  b.all_in.notify_all();
 }
 
 Thread* AddThread(uint32_t id, int32_t priority, Lane lane, bool suspended) {
@@ -736,6 +791,7 @@ void Enter(Thread* thread) {
 void End() {
   Record* me = t_me;
   if (!me) return;
+  InOrder();
   t_me = nullptr;
   Baton& b = B();
   Lock lock(b.mutex);
@@ -1072,6 +1128,52 @@ Hold::~Hold() {
   if (b.pin_gpu && &me == b.gpu_thread) {
     b.gpu.wait(lock, [&] { return b.gpu_open || b.free; });
   }
+}
+
+void BesideBegin(uint32_t kind) {
+  if (!On()) return;
+  Baton& b = B();
+  Record* me = t_me;
+  if (!(b.beside_kinds & kind) || !HasTurnNow(me)) return;
+  {
+    Lock lock(b.mutex);
+    if (b.free || b.order.running() != me) return;
+    b.Flush(*me);
+    me->turn.store(false, std::memory_order_relaxed);
+    me->beside = true;
+    ++b.beside;
+    if (b.times) me->left = Real::now();
+    // In line again at once; a turn given from now on is taken up in Return.
+    if (kind == kBesideJobs) {
+      b.order.Offer(*me, Reason::kOutside);
+    } else {
+      b.order.Pass(*me, Reason::kOutside);
+    }
+    b.Settle();
+  }
+  if (b.beside_jitter > 0) {
+    if (!me->jitter) me->jitter = uint32_t(Real::now().time_since_epoch().count()) | 1;
+    me->jitter = me->jitter * 1664525u + 1013904223u;
+    const auto until = Real::now() + std::chrono::microseconds((me->jitter >> 8) % uint32_t(b.beside_jitter));
+    while (Real::now() < until) CpuRelaxHint();
+  }
+}
+
+void BesideEnd() {
+  InOrder();
+}
+
+void InOrder() {
+  if (t_me && t_me->beside) HasTurnNow(t_me);
+}
+
+void AllInOrder() {
+  if (!On()) return;
+  Record* me = t_me;
+  if (!HasTurnNow(me)) return;
+  Baton& b = B();
+  Lock lock(b.mutex);
+  b.all_in.wait(lock, [&] { return !b.beside || b.free; });
 }
 
 KeepTurn::KeepTurn() {

@@ -842,6 +842,7 @@ void CommandProcessor::EnableReadPointerWriteBack(uint32_t ptr, uint32_t block_s
 }
 
 void CommandProcessor::UpdateWritePointer(uint32_t value) {
+  if (rex::thread::turns::On()) rex::thread::turns::InOrder();
   write_ptr_index_ = value;
   if (rex::thread::turns::On()) rex::thread::turns::GpuSubmitted();
   write_ptr_index_event_->Set();
