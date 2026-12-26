@@ -56,15 +56,15 @@ std::vector<platform::DynamicLibrary>& LoadedPlugins() {
 }  // namespace
 
 std::unique_ptr<IGraphicsSystem> LoadGpuPlugin(std::string_view name, std::string_view backend) {
-  if (!MayLoadGpuPlugin(name)) {
-    return nullptr;
-  }
   auto path = rex::filesystem::GetExecutableFolder() / PluginFileName(name);
   if (!std::filesystem::exists(path)) {
     REXSYS_ERROR(
         "GPU plugin '{}' not found at {}. Stage it next to the executable "
         "(GPU_PLUGINS {} in rexglue_configure_target).",
         name, path.string(), name);
+    return nullptr;
+  }
+  if (!MayLoadGpuPlugin(name)) {
     return nullptr;
   }
 

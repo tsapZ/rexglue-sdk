@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <rex/cvar.h>
@@ -19,6 +20,7 @@
 #include <rex/ui/vulkan/immediate_drawer.h>
 #include <rex/ui/vulkan/presenter.h>
 #include <rex/ui/vulkan/provider.h>
+#include <rex/ui/vulkan/provider_ahead.h>
 
 REXCVAR_DEFINE_BOOL(vulkan_validation_enabled, false, "UI/Vulkan",
                     "Enable Vulkan validation layers")
@@ -46,8 +48,29 @@ namespace rex {
 namespace ui {
 namespace vulkan {
 
+namespace {
+// CreateProviderAhead's, until Create takes it. A plain pointer: left over (the plugin's file is
+// broken), it must not be destroyed at exit, after the parts of the program it needs.
+VulkanProvider* g_ahead = nullptr;
+}  // namespace
+
+bool CreateProviderAhead() {
+  if (!g_ahead) {
+    g_ahead = VulkanProvider::CreateNew(true, true).release();
+  }
+  return g_ahead != nullptr;
+}
+
 std::unique_ptr<VulkanProvider> VulkanProvider::Create(const bool with_gpu_emulation,
                                                        const bool with_presentation) {
+  if (g_ahead && with_gpu_emulation && with_presentation) {
+    return std::unique_ptr<VulkanProvider>(std::exchange(g_ahead, nullptr));
+  }
+  return CreateNew(with_gpu_emulation, with_presentation);
+}
+
+std::unique_ptr<VulkanProvider> VulkanProvider::CreateNew(const bool with_gpu_emulation,
+                                                          const bool with_presentation) {
   std::unique_ptr<VulkanProvider> provider(new VulkanProvider());
 
   provider->vulkan_instance_ =

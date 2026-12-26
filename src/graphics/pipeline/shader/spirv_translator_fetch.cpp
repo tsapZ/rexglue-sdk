@@ -1384,6 +1384,10 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
                                       id_vector_temp_),
           spv::NoPrecision);
       uint32_t swizzled_signs_word_offset = 8 * (fetch_constant_index & 3);
+      using TextureSigns = Modification::TextureSigns;
+      const TextureSigns texture_signs = is_vertex_shader()
+                                             ? GetSpirvShaderModification().vertex.texture_signs
+                                             : GetSpirvShaderModification().pixel.texture_signs;
 
       spv::Builder::TextureParameters texture_parameters = {};
 
@@ -1392,12 +1396,17 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
 
         // Check if the signed binding is needs to be accessed rather than the
         // unsigned (if all signednesses are signed).
-        spv::Id swizzled_signs_all_signed = builder_->createBinOp(
-            spv::OpIEqual, type_bool_,
-            builder_->createTriOp(spv::OpBitFieldUExtract, type_uint_, swizzled_signs_word,
-                                  builder_->makeUintConstant(swizzled_signs_word_offset),
-                                  builder_->makeUintConstant(8)),
-            builder_->makeUintConstant(uint32_t(xenos::TextureSign::kSigned) * 0b01010101));
+        spv::Id swizzled_signs_all_signed =
+            texture_signs != TextureSigns::kAny
+                ? spv::NoResult
+                : builder_->createBinOp(
+                      spv::OpIEqual, type_bool_,
+                      builder_->createTriOp(spv::OpBitFieldUExtract, type_uint_,
+                                            swizzled_signs_word,
+                                            builder_->makeUintConstant(swizzled_signs_word_offset),
+                                            builder_->makeUintConstant(8)),
+                      builder_->makeUintConstant(uint32_t(xenos::TextureSign::kSigned) *
+                                                 0b01010101));
 
         // OpImageQueryLod doesn't need the array layer component.
         // So, 3 coordinate components for 3D cube, 2 in other cases (including
@@ -1491,6 +1500,11 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
         }
         spv::Id is_any_unsigned =
             builder_->createUnaryOp(spv::OpLogicalNot, type_bool_, is_all_signed);
+        if (texture_signs != TextureSigns::kAny) {
+          // SampleTexture then takes the unsigned sample only, without a condition.
+          is_any_unsigned = spv::NoResult;
+          is_any_signed = spv::NoResult;
+        }
 
         // Load the fetch constant word 4, needed unconditionally for LOD
         // biasing, for result exponent biasing, and conditionally for stacked
@@ -1995,11 +2009,15 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
               // Fetched components.
               // Select whether the result is signed or unsigned (or biased or
               // gamma-corrected) based on the post-swizzle signedness.
-              spv::Id swizzle_sample_result = builder_->createTriOp(
-                  spv::OpSelect, type_float4_,
-                  builder_->smearScalar(spv::NoPrecision, result_is_signed[result_component_index],
-                                        type_bool4_),
-                  sample_result_signed, sample_result_unsigned);
+              spv::Id swizzle_sample_result =
+                  texture_signs != TextureSigns::kAny
+                      ? sample_result_unsigned
+                      : builder_->createTriOp(
+                            spv::OpSelect, type_float4_,
+                            builder_->smearScalar(spv::NoPrecision,
+                                                  result_is_signed[result_component_index],
+                                                  type_bool4_),
+                            sample_result_signed, sample_result_unsigned);
               // Bit 0 - X or Y, Z or W, 0 or 1.
               spv::Id swizzle_x_or_y = builder_->createTriOp(
                   spv::OpSelect, type_float_, swizzle_bit_0,
@@ -2035,7 +2053,17 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
         // also picks the signed sample, so any sign but 0 needs it; otherwise only biased and gamma (the upper bit).
         std::optional<SpirvBuilder::IfBuilder> if_any_sign;
         spv::Id result_plain[4] = {};
-        if (REXCVAR_GET(texture_plain_formats_first) && used_result_nonzero_components) {
+        if (texture_signs == TextureSigns::kUnsigned) {
+          // Nothing to convert, only the components to take when the swizzle is in the image view.
+          if (features_.image_view_format_swizzle) {
+            for (uint32_t i = 0; i < 4; ++i) {
+              if (used_result_nonzero_components & (UINT32_C(1) << i)) {
+                result[i] =
+                    builder_->createCompositeExtract(sample_result_unsigned, type_float_, i);
+              }
+            }
+          }
+        } else if (REXCVAR_GET(texture_plain_formats_first) && used_result_nonzero_components) {
           uint32_t sign_bits = 0;
           for (uint32_t i = 0; i < 4; ++i) {
             if (!(used_result_nonzero_components & (UINT32_C(1) << i))) {
@@ -2054,7 +2082,24 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
               const_uint_0_);
           if_any_sign.emplace(any_sign, spv::SelectionControlDontFlattenMask, *builder_);
         }
-        {
+        if (texture_signs == TextureSigns::kUnsignedOrGamma) {
+          // Unsigned or gamma: the curve for each component, taken where its sign says gamma.
+          for (uint32_t i = 0; i < 4; ++i) {
+            if (!(used_result_nonzero_components & (UINT32_C(1) << i))) {
+              continue;
+            }
+            const spv::Id component =
+                features_.image_view_format_swizzle
+                    ? builder_->createCompositeExtract(sample_result_unsigned, type_float_, i)
+                    : result[i];
+            result[i] = builder_->createTriOp(
+                spv::OpSelect, type_float_,
+                builder_->createBinOp(
+                    spv::OpIEqual, type_bool_, swizzled_signs[i],
+                    builder_->makeUintConstant(uint32_t(xenos::TextureSign::kGamma))),
+                PWLGammaToLinear(component, false), component);
+          }
+        } else if (texture_signs == TextureSigns::kAny) {
           uint32_t result_remaining_components = used_result_nonzero_components;
           uint32_t result_component_index;
           while (rex::bit_scan_forward(result_remaining_components, &result_component_index)) {
@@ -2307,9 +2352,17 @@ void SpirvShaderTranslator::SampleTexture(spv::Builder::TextureParameters& textu
                                           spv::Id is_any_signed, spv::Id& result_unsigned_out,
                                           spv::Id& result_signed_out, spv::Id lerp_factor,
                                           spv::Id lerp_first_unsigned, spv::Id lerp_first_signed) {
-  for (uint32_t i = 0; i < 2; ++i) {
-    SpirvBuilder::IfBuilder sign_if(i ? is_any_signed : is_any_unsigned,
-                                    spv::SelectionControlDontFlattenMask, *builder_);
+  // Without the conditions (Modification::TextureSigns) every component is unsigned.
+  const bool unsigned_only = is_any_signed == spv::NoResult;
+  if (unsigned_only) {
+    result_signed_out = const_float4_0_;
+  }
+  for (uint32_t i = 0; i < (unsigned_only ? 1u : 2u); ++i) {
+    std::optional<SpirvBuilder::IfBuilder> sign_if;
+    if (!unsigned_only) {
+      sign_if.emplace(i ? is_any_signed : is_any_unsigned, spv::SelectionControlDontFlattenMask,
+                      *builder_);
+    }
     spv::Id sign_result;
     {
       spv::Id image = i ? image_signed : image_unsigned;
@@ -2333,11 +2386,15 @@ void SpirvShaderTranslator::SampleTexture(spv::Builder::TextureParameters& textu
         }
       }
     }
-    sign_if.makeEndIf();
+    if (unsigned_only) {
+      result_unsigned_out = sign_result;
+      break;
+    }
+    sign_if->makeEndIf();
     // This may overwrite the first lerp endpoint for the sign (such usage of
     // this function is allowed).
     (i ? result_signed_out : result_unsigned_out) =
-        sign_if.createMergePhi(sign_result, const_float4_0_);
+        sign_if->createMergePhi(sign_result, const_float4_0_);
   }
 }
 
@@ -2345,6 +2402,14 @@ spv::Id SpirvShaderTranslator::QueryTextureLod(spv::Builder::TextureParameters& 
                                                spv::Id image_unsigned, spv::Id image_signed,
                                                spv::Id sampler, spv::Id is_all_signed) {
   // OpSampledImage must be in the same block as where its result is used.
+  if (is_all_signed == spv::NoResult) {
+    texture_parameters.sampler = builder_->createBinOp(
+        spv::OpSampledImage, builder_->makeSampledImageType(builder_->getTypeId(image_unsigned)),
+        image_unsigned, sampler);
+    return builder_->createCompositeExtract(
+        builder_->createTextureQueryCall(spv::OpImageQueryLod, texture_parameters, false),
+        type_float_, 1);
+  }
   SpirvBuilder::IfBuilder if_signed(is_all_signed, spv::SelectionControlDontFlattenMask, *builder_);
   spv::Id lod_signed;
   {

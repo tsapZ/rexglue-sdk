@@ -4,6 +4,8 @@
 
 #include "pipeline_creation.h"
 
+#include <rex/logging.h>
+
 #include <algorithm>
 #include <chrono>
 #include <mutex>
@@ -263,9 +265,24 @@ void CreatePendingPipelineJob(const ui::vulkan::VulkanDevice& vulkan_device, Pen
     if (pipeline_cache_mutex) {
       cache_lock = std::shared_lock<std::shared_timed_mutex>(*pipeline_cache_mutex);
     }
+    // What the driver says each stage took (VK_EXT_pipeline_creation_feedback, core in 1.3).
+    VkPipelineCreationFeedback whole{};
+    std::array<VkPipelineCreationFeedback, 2> stages{};
+    const bool log_slow = quick_counters &&
+                          quick_counters->log_slow.load(std::memory_order_relaxed) &&
+                          vulkan_device.properties().apiVersion >= VK_MAKE_API_VERSION(0, 1, 3, 0);
     const auto create = [&](VkPipelineCreateFlags flags, VkPipelineCache cache) {
       VkGraphicsPipelineCreateInfo info = job.pipeline;
       info.flags |= flags;
+      VkPipelineCreationFeedbackCreateInfo feedback{
+          VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO};
+      if (log_slow) {
+        feedback.pNext = info.pNext;
+        feedback.pPipelineCreationFeedback = &whole;
+        feedback.pipelineStageCreationFeedbackCount = std::min(info.stageCount, uint32_t(2));
+        feedback.pPipelineStageCreationFeedbacks = stages.data();
+        info.pNext = &feedback;
+      }
       // VK_PIPELINE_COMPILE_REQUIRED is a success code without a pipeline.
       if (vk.vkCreateGraphicsPipelines(job.device, cache, 1, &info, nullptr, &pipeline) !=
           VK_SUCCESS) {
@@ -292,6 +309,21 @@ void CreatePendingPipelineJob(const ui::vulkan::VulkanDevice& vulkan_device, Pen
       created = create(0, job.pipeline_cache);
     }
     failed = !created;
+    if (log_slow && created) {
+      const auto ms = [](const VkPipelineCreationFeedback& feedback) {
+        return (feedback.flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT)
+                   ? int64_t(feedback.duration / 1000000)
+                   : int64_t(-1);
+      };
+      const uint64_t took = (SteadyNowNs() - start) / 1000000;
+      if (took >= 100) {
+        REXGPU_INFO("Native Vulkan: slow pipeline, {} ms{}{}; the driver says {} ms, vertex shader "
+                    "{} ms ({} bytes), pixel shader {} ms ({} bytes)",
+                    took, quick ? ", unoptimised" : "", improving ? ", the good one" : "",
+                    ms(whole), ms(stages[0]), job.vs_code.size(), ms(stages[1]),
+                    job.stage_count == 2 ? job.ps_code.size() : 0);
+      }
+    }
   }
   if (vs) {
     vk.vkDestroyShaderModule(job.device, vs, nullptr);
