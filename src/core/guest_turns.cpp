@@ -47,6 +47,10 @@ REXCVAR_DEFINE_INT32(guest_turns_stuck_ms, 250, "Kernel",
                      "giving up its turn loses it, so the game goes on but is no longer exact (0 = "
                      "never)")
     .range(0, 60000);
+REXCVAR_DEFINE_BOOL(guest_turns_times, false, "Kernel",
+                    "guest_threads_in_turn: every 10 s the log says where a frame's time goes: each "
+                    "thread's own work, the hand-overs, the waits for the GPU and for the clock")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
 namespace rex::thread::turns {
 namespace {
@@ -82,6 +86,10 @@ struct Record : Thread {
   uint32_t pause_site = 0;  // the last cctpl
   uint32_t spin_count = 0;
   bool arriving = false;  // a helper that isn't at its first wait yet
+  // guest_turns_times. resumed: its own; the rest under the lock.
+  Real::time_point resumed{};
+  Real::duration worked{};
+  uint32_t turns = 0;
 #if defined(_WIN32)
   HANDLE handle = nullptr;
 #endif
@@ -125,6 +133,93 @@ struct Baton {
   Real::time_point drain_start{};
 
   uint64_t serial = 0;  // of the turns given
+
+  // guest_turns_times: since the last report.
+  bool times = false;
+  Record* holder = nullptr;  // whose turn is being timed
+  Real::time_point granted{};
+  Real::time_point closed{};  // the end of the last turn
+  bool gap_drained = false;   // the GPU was waited for since then
+  Real::duration waking{}, gpu_wait{}, clock_wait{};
+  uint64_t times_frames = 0, times_drains = 0;
+  Real::time_point times_since{};
+
+  // The turn of the one timed has ended.
+  void CloseTurn() {
+    const auto time = Real::now();
+    // Not resumed yet although it ends: taken away, or ended from outside.
+    const auto start = std::max(granted, holder->resumed);
+    waking += start - granted;
+    holder->worked += time - start;
+    ++holder->turns;
+    holder = nullptr;
+    closed = time;
+    gap_drained = draining;
+  }
+
+  void OpenTurn(Record& r) {
+    granted = Real::now();
+    if (closed != Real::time_point{}) (gap_drained ? gpu_wait : clock_wait) += granted - closed;
+    holder = &r;
+  }
+
+  // At the end of a frame, on the thread that has the turn. Empty: not yet.
+  std::string TimesReport() {
+    if (!times) return {};
+    const auto time = Real::now();
+    if (times_since == Real::time_point{}) times_since = time;
+    ++times_frames;
+    const auto passed = time - times_since;
+    if (passed < std::chrono::seconds(10)) return {};
+    const auto ms = [this](Real::duration d) {
+      return std::chrono::duration<double, std::milli>(d).count() / double(times_frames);
+    };
+    std::vector<Record*> busy;
+    Real::duration work{};
+    uint32_t given = 0;
+    for (Record* r : records) {
+      if (!r->turns) continue;
+      busy.push_back(r);
+      work += r->worked;
+      given += r->turns;
+    }
+    std::sort(busy.begin(), busy.end(), [](const Record* a, const Record* b) { return a->worked > b->worked; });
+    std::string text = fmt::format(
+        "guest_threads_in_turn: {} frames, {:.2f} ms each: guest work {:.2f}, waking the next thread {:.2f} ({:.1f} turns), "
+        "waiting for the GPU {:.2f} ({:.1f} times), for the clock {:.2f}",
+        times_frames, ms(passed), ms(work), ms(waking), double(given) / double(times_frames), ms(gpu_wait),
+        double(stats.drains - times_drains) / double(times_frames), ms(clock_wait));
+    for (Record* r : busy) {
+      if (ms(r->worked) >= 0.02) {
+        text += fmt::format("\n  {:6.2f} ms in {:5.1f} turns: {:X} {}", ms(r->worked), double(r->turns) / double(times_frames), r->id,
+                            NameOf(*r));
+      }
+      r->worked = {};
+      r->turns = 0;
+    }
+    times_frames = 0;
+    times_drains = stats.drains;
+    waking = gpu_wait = clock_wait = {};
+    times_since = time;
+    return text;
+  }
+
+  // Under the lock, so the handle is still open.
+  static std::string NameOf(const Record& r) {
+    std::string name;
+#if defined(_WIN32)
+    // Windows 10 1607 and later, looked up so older systems still start.
+    using GetDescription = HRESULT(WINAPI*)(HANDLE, PWSTR*);
+    static const auto get = reinterpret_cast<GetDescription>(
+        reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetThreadDescription")));
+    PWSTR wide = nullptr;
+    if (get && r.handle && SUCCEEDED(get(r.handle, &wide)) && wide) {
+      for (const wchar_t* p = wide; *p && name.size() < 40; ++p) name.push_back(*p < 0x80 ? char(*p) : '?');
+      LocalFree(wide);
+    }
+#endif
+    return name.empty() ? (r.lane == Lane::kHelper ? "helper" : "guest") : name;
+  }
   Stats stats;
   bool trace = false;
   std::vector<Handover> handovers;
@@ -160,6 +255,7 @@ struct Baton {
     r.reads = 0;
     r.looks = 0;
     r.turn.store(true, std::memory_order_relaxed);
+    if (times) OpenTurn(r);
     Wake(r);
   }
 
@@ -192,6 +288,7 @@ struct Baton {
 
   void StartDrain() {
     draining = true;
+    gap_drained = true;
     drain_wanted = false;
     drain_start = Real::now();
     gpu_open = true;
@@ -220,6 +317,7 @@ struct Baton {
 
   // After every change: gives the turn to the next thread if nobody has it.
   void Settle() {
+    if (holder && order.running() != holder) CloseTurn();
     for (;;) {
       for (Thread* t : order.TakeWoken()) Wake(Of(*t));
       if (order.running() || free || arriving > 0) return;
@@ -256,6 +354,7 @@ struct Baton {
     // Most hand-overs come back within microseconds: look for a moment before sleeping.
     for (int i = 0; i < 200 && !me.go.load(std::memory_order_acquire); ++i) CpuRelaxHint();
     while (!me.go.load(std::memory_order_acquire)) me.go.wait(0, std::memory_order_acquire);
+    if (times) me.resumed = Real::now();
     me.go.store(0, std::memory_order_relaxed);
   }
 
@@ -580,6 +679,7 @@ void Start() {
     b.order.AdvanceTo(kStartTicks);
     b.pin_gpu = REXCVAR_GET(guest_turns_pin_gpu);
     b.gpu_beside = b.pin_gpu && REXCVAR_GET(guest_turns_gpu_beside);
+    b.times = REXCVAR_GET(guest_turns_times);
   }
   g_on.store(true);
   std::thread([] { B().Keep(); }).detach();
@@ -625,7 +725,7 @@ void Enter(Thread* thread) {
   t_me = &me;
 #if defined(_WIN32)
   DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &me.handle,
-                  THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, 0);
+                  THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION, FALSE, 0);
 #endif
   if (me.lane != Lane::kGuest) return;
   Lock lock(b.mutex);
@@ -888,6 +988,12 @@ void FrameEnd(double fps) {
   if (b.free) return;
   ++b.stats.frame;
   if (b.order.running() != &me) return;
+  if (const std::string text = b.TimesReport(); !text.empty()) {
+    lock.unlock();
+    REXLOG_INFO("{}", text);
+    lock.lock();
+    if (b.free) return;
+  }
   b.Flush(me);
   if (fps <= 0) fps = 30;
   const double step_fps = REXCVAR_GET(guest_turns_fps) > 0 ? REXCVAR_GET(guest_turns_fps) : fps;
