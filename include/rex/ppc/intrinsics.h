@@ -15,6 +15,7 @@
 
 #include <climits>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 
 #include <simde/x86/avx.h>
@@ -391,6 +392,51 @@ inline simde__m128i simde_mm_sllv_epi8(simde__m128i a, simde__m128i count) {
   r_lo = simde_mm_and_si128(r_lo, mask8);
   r_hi = simde_mm_and_si128(r_hi, mask8);
   return simde_mm_packus_epi16(r_lo, r_hi);
+}
+
+// vlogefp for one element. Not the C library's log2f: that comes with the operating system, and two
+// PCs that must calculate the same (guest_threads_in_turn) may have different ones. As exact as a
+// float can be to its last bit; the console's own estimate has only about five bits after the
+// point. Denormals count as zero, as in the console's non-Java mode.
+inline float Log2Estimate(float x) {
+  uint32_t bits;
+  std::memcpy(&bits, &x, sizeof(bits));
+  const uint32_t magnitude = bits & 0x7FFFFFFFu;
+  const auto from_bits = [](uint32_t value) {
+    float result;
+    std::memcpy(&result, &value, sizeof(result));
+    return result;
+  };
+  if (magnitude < 0x00800000u) {
+    return from_bits(0xFF800000u);  // -infinity
+  }
+  if (magnitude > 0x7F800000u) {
+    return from_bits(bits | 0x00400000u);
+  }
+  if (bits >> 31) {
+    return from_bits(0x7FC00000u);
+  }
+  if (magnitude == 0x7F800000u) {
+    return x;
+  }
+  // x = m * 2^e with m from sqrt(1/2) to sqrt(2); log2(m) = 2 / ln(2) * artanh((m - 1) / (m + 1)).
+  int32_t exponent = int32_t(bits >> 23) - 127;
+  uint32_t mantissa = (bits & 0x007FFFFFu) | 0x3F800000u;
+  if (mantissa >= 0x3FB504F3u) {
+    mantissa -= 0x00800000u;
+    ++exponent;
+  }
+  const double m = from_bits(mantissa);
+  const double s = (m - 1.0) / (m + 1.0);
+  const double z = s * s;
+  double series = 1.0 / 13.0;
+  series = series * z + 1.0 / 11.0;
+  series = series * z + 1.0 / 9.0;
+  series = series * z + 1.0 / 7.0;
+  series = series * z + 1.0 / 5.0;
+  series = series * z + 1.0 / 3.0;
+  series = series * z + 1.0;
+  return float(double(exponent) + 2.8853900817779268 * s * series);
 }
 
 }  // namespace rex::ppc
