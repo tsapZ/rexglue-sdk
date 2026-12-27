@@ -89,6 +89,15 @@ REXCVAR_DEFINE_BOOL(gpu_native_resolves_unscaled, false, "GPU",
                     "With resolution scaling and gpu_native_resolves: a resolve from render targets "
                     "drawn at 1x (draw_resolution_scale_threshold), copied at 1x into shared memory, "
                     "is also written into its unscaled textures, so they skip the reload");
+// Trap Team draws its light ramps new every frame, 64x2 pixels each (Trap Team #40, a player's lit
+// objects flip between two colours with D3D12 only). Which of the three ways such a ramp takes, the
+// write into the texture, the postponed copy or the reload, could change from frame to frame; the
+// saving is nothing at this size, so it always takes the plain one, as on the console.
+REXCVAR_DEFINE_INT32(gpu_native_resolves_min_pixels, 1024, "GPU",
+                     "gpu_native_resolves and gpu_lazy_resolve_copies leave resolves of at most this "
+                     "many pixels alone, they are copied to memory and loaded from there (0: none)")
+    .range(0, 1048576)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 namespace rex::graphics::d3d12 {
 
@@ -1813,8 +1822,11 @@ bool D3D12RenderTargetCache::Resolve(const memory::Memory& memory, D3D12SharedMe
       // gpu_native_resolves: the textures viewing the destination that are up to date now
       // stay up to date if the resolved region is also copied into them on the host.
       // A 1x copy (copy_native) into its unscaled textures only with gpu_native_resolves_unscaled.
+      const uint32_t resolve_pixels =
+          (resolve_info.coordinate_info.width_div_8 * resolve_info.height_div_8) << 6;
       const bool native_resolve =
           REXCVAR_GET(gpu_native_resolves) &&
+          resolve_pixels > uint32_t(REXCVAR_GET(gpu_native_resolves_min_pixels)) &&
           (!copy_native || REXCVAR_GET(gpu_native_resolves_unscaled)) &&
           GetPath() == Path::kHostRenderTargets && IsNativeResolveEligible(resolve_info);
       // gpu_lazy_resolve_copies (D3D12TextureCache::LazyResolveCopy): this resolve's surface,

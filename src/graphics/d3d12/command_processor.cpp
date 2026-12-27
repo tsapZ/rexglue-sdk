@@ -93,6 +93,11 @@ REXCVAR_DEFINE_INT32(pipeline_wait_budget_ms, 4, "GPU",
                      "pipeline still being created before they are skipped (0 = skip at once)")
     .range(0, 50)
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(pipeline_wait_small_targets, true, "GPU",
+                    "Draws into render targets at most one EDRAM tile wide (light and colour ramps) "
+                    "always wait for their pipeline: skipped, everything lit by them has the wrong "
+                    "colour, not one object missing")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 namespace rex::graphics::d3d12 {
 
@@ -2571,7 +2576,15 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
     // -> 7 per run with 4 ms, the rest in loading screens).
     ID3D12PipelineState* waited = nullptr;
     const int64_t budget_us = int64_t(REXCVAR_GET(pipeline_wait_budget_ms)) * 1000;
-    if (pipeline_wait_used_us_ < budget_us) {
+    // A ramp is worth a longer wait than an object (Trap Team #40); the limit is only there so that
+    // a broken driver can't hold the game.
+    constexpr int64_t kSmallTargetWaitUs = 250000;
+    if (REXCVAR_GET(pipeline_wait_small_targets) &&
+        regs.Get<reg::RB_SURFACE_INFO>().surface_pitch <= xenos::kEdramTileWidthSamples) {
+      waited = pipeline_cache_->WaitForPipeline(
+          pipeline_handle,
+          std::chrono::steady_clock::now() + std::chrono::microseconds(kSmallTargetWaitUs));
+    } else if (pipeline_wait_used_us_ < budget_us) {
       const auto wait_start = std::chrono::steady_clock::now();
       waited = pipeline_cache_->WaitForPipeline(
           pipeline_handle,
