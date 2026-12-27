@@ -20,7 +20,6 @@ set(REXGPU_NATIVE_BASE_SOURCES
     util/draw.cpp
     util/draw_list.cpp
     util/refresh_test.cpp
-    util/refresh_shared.cpp
     pipeline/shader/translator.cpp
     pipeline/shader/translator_disasm.cpp
 )
@@ -33,6 +32,7 @@ set(REXGPU_XENOS_SOURCES
     ${REXGPU_NATIVE_BASE_SOURCES}
 
     util/draw_extent_estimator.cpp
+    util/refresh_shared.cpp
     packet_disassembler.cpp
     primitive_processor.cpp
     pipeline/render_target/cache.cpp
