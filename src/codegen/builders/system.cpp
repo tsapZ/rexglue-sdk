@@ -260,7 +260,7 @@ bool build_mfmsr(BuilderContext& ctx) {
     ctx.println("\tstd::atomic_thread_fence(std::memory_order_seq_cst);");
     // Check global lock and return appropriate value
     // Returns 0x8000 if unlocked (interrupts enabled), 0 if locked
-    ctx.println("\t{}.u64 = REX_CHECK_GLOBAL_LOCK();", ctx.r(ctx.insn.operands[0]));
+    ctx.println("\t{}.u64 = REX_CHECK_GLOBAL_LOCK(0x{:08X});", ctx.r(ctx.insn.operands[0]), ctx.base);
   }
   return true;
 }
