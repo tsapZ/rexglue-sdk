@@ -86,9 +86,11 @@ constexpr uint32_t kDisplayGammaType = 2;
 constexpr double kDisplayGammaPower = 2.22222233;
 
 // What the game sees of the screen follows the window's size (resolution), which is each player's own:
-// two copies that calculate the same (guest_turns_link) both see the console's usual 1280x720 at 60 Hz.
+// two copies that calculate the same (guest_turns_link) both see the console's usual 1280x720 at 60 Hz. So does every
+// run in turns, or a log or saved input of one PC says nothing about another one's (with a window of 1920x1080 the
+// game's first frames already differ, 2026-12-27).
 bool SameScreenForBoth() {
-  return rex::system::GuestTurnsLink::Wanted();
+  return rex::thread::turns::On() || rex::system::GuestTurnsLink::Wanted();
 }
 
 uint32_t GetConfiguredVideoModeWidth() {

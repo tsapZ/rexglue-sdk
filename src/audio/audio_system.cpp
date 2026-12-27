@@ -49,6 +49,9 @@ namespace rex::audio {
 
 namespace {
 constexpr std::chrono::milliseconds kWorkerShutdownTimeout{500};
+// Guest threads in turn: the calls a new client gets at once. The default of audio_maxqframes, but not the setting: that
+// is each player's own, for this PC's output, and the game would mix another number of blocks.
+constexpr uint32_t kFirstCallsInTurns = 8;
 
 // The frames a client may queue: the audio_maxqframes setting, or more if the output asks for more
 // at a time (AudioDriver::wanted_queued_frames), at most `cap` (kMaximumQueuedFrames).
@@ -112,8 +115,8 @@ X_STATUS AudioSystem::Setup(system::KernelState* kernel_state) {
 }
 
 // Guest threads in turn: the game's mixer runs once for every block's playing time on the counted
-// clock, not when the sound output asks. A new client first gets as many calls as it may queue, as
-// without the mode. What the output has no room for is dropped (SubmitFrame).
+// clock, not when the sound output asks. A new client first gets as many calls as it may queue by
+// default, as without the mode. What the output has no room for is dropped (SubmitFrame).
 void AudioSystem::WorkerTurns() {
   namespace turns = rex::thread::turns;
   turns::HelperBegin();
@@ -128,7 +131,7 @@ void AudioSystem::WorkerTurns() {
     if (paused_) continue;
     pause_told_ = false;
     for (size_t i = 0; i < kMaximumClientCount; ++i) {
-      for (uint32_t calls = clients_[i].in_use && !known[i] ? queued_frames_ : 1; calls; --calls) {
+      for (uint32_t calls = clients_[i].in_use && !known[i] ? kFirstCallsInTurns : 1; calls; --calls) {
         if (!worker_running_ || !turns::On()) return;
         // Read anew each time: the callback before may have ended the client.
         known[i] = clients_[i].in_use;
