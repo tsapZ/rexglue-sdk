@@ -364,8 +364,8 @@ void InitLogging(const LogConfig& config) {
       resolved_path = config.log_file;
     } else if (!config.app_name.empty()) {
       auto log_dir = config.log_dir.empty() ? std::filesystem::current_path() / "logs"
-                                            : std::filesystem::path(config.log_dir);
-      resolved_path = NextSequentialLogPath(log_dir, config.app_name).string();
+                                            : rex::to_path(config.log_dir);
+      resolved_path = rex::path_to_utf8(NextSequentialLogPath(log_dir, config.app_name));
     }
     if (!resolved_path.empty()) {
       auto sink = std::make_shared<spdlog::sinks::rotating_file_sink_mt>(

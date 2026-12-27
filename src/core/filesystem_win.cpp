@@ -44,7 +44,10 @@ std::filesystem::path to_path(const std::u16string_view source) {
 namespace filesystem {
 
 bool UseUtf8Paths() {
-  return std::setlocale(LC_CTYPE, ".UTF-8") != nullptr;
+  // Not ".UTF-8" first: it takes the user's locale, whose name has a letter of its own on Turkish and
+  // Norwegian Windows. msvcp140.dll 14.44 switches to "C" and back by that name when the first file
+  // stream opens, can't find it, and the old code page is back.
+  return std::setlocale(LC_CTYPE, "en-US.UTF-8") != nullptr || std::setlocale(LC_CTYPE, ".UTF-8") != nullptr;
 }
 
 std::filesystem::path GetExecutablePath() {
