@@ -329,6 +329,7 @@ bool D3D12Provider::Initialize() {
     return false;
   }
   adapter_vendor_id_ = GpuVendorID(adapter_desc.VendorId);
+  adapter_device_id_ = adapter_desc.DeviceId;
   LARGE_INTEGER driver_version;
   if (SUCCEEDED(adapter->CheckInterfaceSupport(__uuidof(IDXGIDevice), &driver_version))) {
     adapter_driver_version_ = uint64_t(driver_version.QuadPart);

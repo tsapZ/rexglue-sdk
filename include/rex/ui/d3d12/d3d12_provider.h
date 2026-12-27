@@ -83,7 +83,14 @@ class D3D12Provider : public GraphicsProvider {
   GpuVendorID GetAdapterVendorID() const { return adapter_vendor_id_; }
   // Intel Arc and the "Intel(R) Graphics" iGPUs of the same architecture (Core Ultra): unlike the
   // older Intel GPUs they draw Direct3D 9's stencil clears right (Xenia Canary, December 2025).
+  // The name alone isn't enough: Intel also calls some of the older ones "Intel(R) Graphics", such
+  // as the Core 5 120U's (A7AC). Those are told apart by their device id: 46xx and A7xx (12th to
+  // 14th generation and the first Core 3/5/7), 4Cxx (11th, desktop), 9Axx (11th, laptop), 49xx (DG1).
   bool IsIntelArcGpu() const {
+    const uint32_t family = adapter_device_id_ >> 8;
+    if (family == 0x46 || family == 0xA7 || family == 0x4C || family == 0x9A || family == 0x49) {
+      return false;
+    }
     return adapter_vendor_id_ == GpuVendorID::kIntel &&
            (adapter_description_.rfind("Intel(R) Arc(TM)", 0) == 0 ||
             adapter_description_.rfind("Intel(R) Graphics", 0) == 0);
@@ -174,6 +181,7 @@ class D3D12Provider : public GraphicsProvider {
   uint32_t descriptor_sizes_[D3D12_DESCRIPTOR_HEAP_TYPE_NUM_TYPES];
 
   GpuVendorID adapter_vendor_id_;
+  uint32_t adapter_device_id_ = 0;
   std::string adapter_description_;  // UTF-8, as DXGI names the adapter
   uint64_t adapter_driver_version_ = 0;
 
