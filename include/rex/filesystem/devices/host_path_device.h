@@ -11,6 +11,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <filesystem>
 #include <string>
 #include <utility>
@@ -44,6 +45,9 @@ class HostPathDevice : public Device {
   // and read-only devices leave it off (see a5c3a963 ghost-file fix).
   bool allow_share_delete() const { return allow_share_delete_; }
   const std::filesystem::path& host_path() const { return host_path_; }
+  // Whether the host refused a write to one of the files, or took only a part of it, as a full disk does.
+  void NoteFailedWrite() { write_failed_.store(true, std::memory_order_relaxed); }
+  bool write_failed() const { return write_failed_.load(std::memory_order_relaxed); }
 
   const std::string& name() const override { return name_; }
   uint32_t attributes() const override { return 0; }
@@ -64,6 +68,7 @@ class HostPathDevice : public Device {
   std::unique_ptr<Entry> root_entry_;
   bool read_only_;
   bool allow_share_delete_;
+  std::atomic<bool> write_failed_{false};
 };
 
 }  // namespace rex::filesystem

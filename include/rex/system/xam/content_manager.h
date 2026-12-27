@@ -23,6 +23,10 @@
 #include <rex/system/xtypes.h>
 #include <rex/thread/mutex.h>
 
+namespace rex::filesystem {
+class HostPathDevice;
+}  // namespace rex::filesystem
+
 namespace rex {
 namespace system {
 class KernelState;
@@ -130,6 +134,9 @@ class ContentPackage {
 
   uint32_t GetPackageLicense() const { return license_; }
 
+  // Whether something the game wrote into it did not arrive on the disk.
+  bool write_failed() const;
+
  private:
   KernelState* kernel_state_;
   std::string root_name_;
@@ -137,6 +144,7 @@ class ContentPackage {
   std::filesystem::path package_path_;
   XCONTENT_AGGREGATE_DATA content_data_;
   uint32_t license_ = 0;
+  rex::filesystem::HostPathDevice* device_ = nullptr;  // the file system's
 };
 
 class ContentManager {
@@ -174,6 +182,9 @@ class ContentManager {
   // The new package of the last ReplaceContent on `root_name` could not be made: the old one goes back to its place now,
   // not only at the next start. Nothing happens when none was put aside.
   void RestoreReplaced(const std::string_view root_name);
+  // The game closed the new package of the last ReplaceContent on `root_name`. Complete: the old one becomes the version before it.
+  // Not complete, a part could not be written: the old one goes back to its place. Nothing happens when none was put aside.
+  void EndReplacement(const std::string_view root_name, bool complete);
   X_RESULT UnmountContent(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data);
   X_RESULT UnmountAndDeleteContent(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data);
 

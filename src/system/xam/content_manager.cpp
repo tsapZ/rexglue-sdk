@@ -9,8 +9,10 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <cstring>
 #include <fstream>
 #include <queue>
@@ -69,6 +71,44 @@ bool MovePath(const std::filesystem::path& from, const std::filesystem::path& to
   return true;
 }
 
+// Whether a package has anything in it. After a power cut its files can be empty or all zeros.
+bool HoldsData(const std::filesystem::path& package) {
+  std::error_code ec;
+  for (std::filesystem::recursive_directory_iterator it(package, ec), end; !ec && it != end; it.increment(ec)) {
+    std::error_code file_ec;
+    if (!it->is_regular_file(file_ec)) {
+      continue;
+    }
+    std::ifstream file(it->path(), std::ios::binary);
+    char block[4096];
+    while (file.read(block, sizeof(block)) || file.gcount() > 0) {
+      if (std::any_of(block, block + file.gcount(), [](char c) { return c != 0; })) {
+        return true;
+      }
+    }
+  }
+  return ec ? true : false;  // a folder that can't be looked at is not taken for an empty one
+}
+
+// The paths of a package and its header from the package's id (see below), for a backup whose manifest is missing or empty: a full disk
+// or a power cut can do that. An id is <xuid>_<title>_<type>_<name>, the numbers with 16, 8 and 8 digits. False for any other id.
+bool PathsFromId(const std::string& id, std::string& package, std::string& header) {
+  constexpr size_t kNumbers = 16 + 1 + 8 + 1 + 8 + 1;
+  if (id.size() <= kNumbers) {
+    return false;
+  }
+  for (size_t i = 0; i < kNumbers; ++i) {
+    const bool separator = i == 16 || i == 25 || i == 34;
+    if (separator ? id[i] != '_' : !std::isxdigit(static_cast<unsigned char>(id[i]))) {
+      return false;
+    }
+  }
+  const std::string title = id.substr(0, 16) + "/" + id.substr(17, 8) + "/", type = id.substr(26, 8), name = id.substr(kNumbers);
+  package = title + type + "/" + name;
+  header = title + kGameContentHeaderDirName + "/" + type + "/" + name + ".header";
+  return true;
+}
+
 // A package's id for the backup folders: its path below the content root, '_' for separators.
 std::string PackageId(const std::filesystem::path& relative_package_path) {
   std::string id = rex::path_to_utf8(relative_package_path);
@@ -93,7 +133,10 @@ SaveCounts save_counts() {
 
 void CountSave(uint32_t error) {
   if (error == X_ERROR_SUCCESS) {
-    saves_failed_in_row.store(0, std::memory_order_relaxed);
+    // On a full disk the next save can still be made, only not filled: that row ends with one that is written whole.
+    if (saves_last_error.load(std::memory_order_relaxed) != X_ERROR_DISK_FULL) {
+      saves_failed_in_row.store(0, std::memory_order_relaxed);
+    }
     saves_kept.fetch_add(1, std::memory_order_relaxed);
   } else {
     saves_last_error.store(error, std::memory_order_relaxed);
@@ -112,6 +155,7 @@ ContentPackage::ContentPackage(KernelState* kernel_state, const std::string_view
   auto device = std::make_unique<rex::filesystem::HostPathDevice>(device_path_, package_path, false,
                                                                   /*allow_share_delete=*/true);
   device->Initialize();
+  device_ = device.get();
   fs->RegisterDevice(std::move(device));
   fs->RegisterSymbolicLink(root_name_ + ":", device_path_);
 }
@@ -121,6 +165,8 @@ ContentPackage::~ContentPackage() {
   fs->UnregisterSymbolicLink(root_name_ + ":");
   fs->UnregisterDevice(device_path_);
 }
+
+bool ContentPackage::write_failed() const { return device_->write_failed(); }
 
 void ContentPackage::LoadPackageLicenseMask(const std::filesystem::path header_path) {
   if (!std::filesystem::exists(header_path)) {
@@ -414,20 +460,40 @@ X_RESULT ContentManager::CloseContent(const std::string_view root_name) {
     }
     package = DetachPackage(it);
   }
-  std::string pending_id;
-  {
-    auto global_lock = global_critical_region_.Acquire();
-    auto it = pending_replacements_.find(string::string_key_case(root_name));
-    if (it != pending_replacements_.end()) {
-      pending_id = it->second;
-      pending_replacements_.erase(it);
+  // The game was told of a write that failed when it happened, so closing succeeds as before. The save it leaves is not a whole one.
+  const bool complete = !package->write_failed();
+  if (!complete) {
+    REXSYS_ERROR("Content: {} could not be written completely, is the disk full?", package->GetPackageContentData().file_name());
+    if (package->GetPackageContentData().content_type == XContentType::kSavedGame) {
+      CountSave(X_ERROR_DISK_FULL);
     }
   }
   delete package;
-  if (!pending_id.empty()) {
-    CommitReplacement(pending_id);
-  }
+  EndReplacement(root_name, complete);
   return X_ERROR_SUCCESS;
+}
+
+void ContentManager::EndReplacement(const std::string_view root_name, bool complete) {
+  std::string id;
+  {
+    auto global_lock = global_critical_region_.Acquire();
+    auto it = pending_replacements_.find(string::string_key_case(root_name));
+    if (it == pending_replacements_.end()) {
+      return;
+    }
+    id = it->second;
+    pending_replacements_.erase(it);
+  }
+  // Without an old package there is nothing to go back to: what the game could write stays, as before.
+  std::error_code ec;
+  if (complete) {
+    saves_failed_in_row.store(0, std::memory_order_relaxed);
+  }
+  if (complete || !std::filesystem::exists(SaveBackupPath("pending", id) / "package", ec)) {
+    CommitReplacement(id);
+  } else {
+    PutBack(SaveBackupPath("pending", id), "the new version could not be written completely");
+  }
 }
 
 std::filesystem::path ContentManager::SaveBackupPath(const char* kind,
@@ -463,14 +529,16 @@ X_RESULT ContentManager::ReplaceContent(const std::string_view root_name, uint64
   } else {
     std::filesystem::remove_all(pending, ec);
     std::filesystem::create_directories(pending, ec);
-    // The manifest comes first: a backup folder without one never holds a package.
+    // The manifest comes first. Without one, on a full disk, PutBack finds the place by the folder's name.
     bool kept = false;
     if (auto file = rex::filesystem::OpenFile(pending / kSaveBackupManifestName, "wb")) {
       const std::string text =
           rex::path_to_utf8(relative_package) + "\n" + rex::path_to_utf8(relative_header) + "\n";
       kept = fwrite(text.data(), 1, text.size(), file) == text.size();
-      fclose(file);
+      kept = fclose(file) == 0 && kept;
     }
+    std::string package_line, header_line;
+    kept = kept || PathsFromId(id, package_line, header_line);
     const bool had_package = std::filesystem::exists(package_path, ec);
     kept = kept && (!had_package || MovePath(package_path, pending / "package"));
     if (kept && std::filesystem::exists(header_path, ec)) {
@@ -498,6 +566,12 @@ void ContentManager::CommitReplacement(const std::string& id) {
   const auto pending = SaveBackupPath("pending", id);
   const auto previous = SaveBackupPath("previous", id);
   std::error_code ec;
+  if (std::filesystem::exists(previous / "package", ec) && !HoldsData(pending / "package")) {
+    std::filesystem::remove_all(pending, ec);
+    REXSYS_WARN("Content: {} saved; the version before it was empty, the one in {} stays", id,
+                rex::path_to_utf8(previous.lexically_relative(root_path_)));
+    return;
+  }
   std::filesystem::remove_all(previous, ec);
   std::filesystem::create_directories(previous.parent_path(), ec);
   if (!MovePath(pending, previous)) {
@@ -528,6 +602,15 @@ bool ContentManager::PutBack(const std::filesystem::path& dir, const char* why) 
     std::ifstream manifest(dir / kSaveBackupManifestName);
     std::getline(manifest, package_line);
     std::getline(manifest, header_line);
+  }
+  // Both lines or neither: after a power cut the file can be there and be empty or zeros.
+  if ((package_line.empty() || header_line.empty() || package_line.front() == '\0') &&
+      !PathsFromId(rex::path_to_utf8(dir.filename()), package_line, header_line)) {
+    package_line.clear();
+    if (std::filesystem::exists(dir / "package", ec)) {
+      REXSYS_ERROR("Content: nothing says where the save in {} belongs; it stays there", rex::path_to_utf8(dir));
+      return false;
+    }
   }
   if (!package_line.empty() && std::filesystem::exists(dir / "package", ec)) {
     const auto package_path = root_path_ / rex::to_path(package_line);

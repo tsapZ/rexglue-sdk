@@ -10,6 +10,7 @@
 #include <string>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <rex/system/xam/content_manager.h>
 
@@ -99,6 +100,72 @@ TEST_CASE("A save that can't be made anew leaves the old one in place", "[conten
     ContentManager next(nullptr, root.path);
     CHECK(Text(Package(root.path) / "save.dat") == "old");
     CHECK(Text(Header(root.path)) == "old header");
+  }
+}
+
+TEST_CASE("A save that could not be written completely does not take the old one's place", "[content_replace]") {
+  Root root;
+  Write(Package(root.path) / "save.dat", "good");
+  Write(Header(root.path), "good header");
+  ContentManager manager(nullptr, root.path);
+  const fs::path backup = root.path / "save-backup";
+  const fs::path previous = backup / "previous" / "B13EBABEBABEBABE_12345678_00000001_Slot 1";
+
+  for (int time = 0; time < 2; ++time) {  // the second one pushed the last good save out before
+    REQUIRE(manager.ReplaceContent("save", kXuid, Slot()) == X_ERROR_SUCCESS);
+    Write(Package(root.path) / "save.dat", "ha");
+    manager.EndReplacement("save", false);
+    CHECK(Text(Package(root.path) / "save.dat") == "good");
+    CHECK(Text(Header(root.path)) == "good header");
+    CHECK_FALSE(fs::exists(previous));
+  }
+
+  REQUIRE(manager.ReplaceContent("save", kXuid, Slot()) == X_ERROR_SUCCESS);
+  Write(Package(root.path) / "save.dat", "newer");
+  manager.EndReplacement("save", true);
+  CHECK(Text(Package(root.path) / "save.dat") == "newer");
+  CHECK(Text(previous / "package" / "save.dat") == "good");
+
+  // The first save of a slot has nothing to go back to.
+  fs::remove_all(Package(root.path));
+  REQUIRE(manager.ReplaceContent("save", kXuid, Slot()) == X_ERROR_SUCCESS);
+  Write(Package(root.path) / "save.dat", "first");
+  manager.EndReplacement("save", false);
+  CHECK(Text(Package(root.path) / "save.dat") == "first");
+}
+
+TEST_CASE("What a power cut leaves of a save never costs the last good one", "[content_replace]") {
+  Root root;
+  const fs::path backup = root.path / "save-backup";
+  const std::string id = "B13EBABEBABEBABE_12345678_00000001_Slot 1";
+
+  SECTION("a backup with an empty manifest goes back by its name") {
+    Write(Package(root.path) / "save.dat", "half");
+    Write(backup / "pending" / id / "package" / "save.dat", "good");
+    Write(backup / "pending" / id / "header", "good header");
+    Write(backup / "pending" / id / "manifest.txt", GENERATE(std::string(), std::string(40, '\0')));
+    ContentManager manager(nullptr, root.path);
+    CHECK(Text(Package(root.path) / "save.dat") == "good");
+    CHECK(Text(Header(root.path)) == "good header");
+    CHECK(fs::is_empty(backup / "pending"));
+  }
+
+  SECTION("one that nothing says the place of stays") {
+    Write(backup / "pending" / "something else" / "package" / "save.dat", "good");
+    ContentManager manager(nullptr, root.path);
+    CHECK(Text(backup / "pending" / "something else" / "package" / "save.dat") == "good");
+  }
+
+  SECTION("a save of zeros does not push the good one before it out") {
+    Write(Package(root.path) / "save.dat", std::string(9000, '\0'));
+    Write(backup / "previous" / id / "package" / "save.dat", "good");
+    ContentManager manager(nullptr, root.path);
+    REQUIRE(manager.ReplaceContent("save", kXuid, Slot()) == X_ERROR_SUCCESS);
+    Write(Package(root.path) / "save.dat", "new");
+    manager.EndReplacement("save", true);
+    CHECK(Text(Package(root.path) / "save.dat") == "new");
+    CHECK(Text(backup / "previous" / id / "package" / "save.dat") == "good");
+    CHECK(fs::is_empty(backup / "pending"));
   }
 }
 

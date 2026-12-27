@@ -22,7 +22,7 @@ struct SaveCounts {
 // Any thread, cheap enough for every frame.
 SaveCounts save_counts();
 
-// xeXamContentCreate, for each saved game it made, opened or could not.
+// xeXamContentCreate, for each saved game it made, opened or could not; CloseContent, for one that was not written completely.
 void CountSave(uint32_t error);
 
 }  // namespace rex::system::xam

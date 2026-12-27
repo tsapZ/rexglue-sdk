@@ -9,6 +9,7 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <rex/filesystem/devices/host_path_device.h>
 #include <rex/filesystem/devices/host_path_entry.h>
 #include <rex/filesystem/devices/host_path_file.h>
 
@@ -44,11 +45,11 @@ X_STATUS HostPathFile::WriteSync(std::span<const uint8_t> buffer, size_t byte_of
     return X_STATUS_ACCESS_DENIED;
   }
 
-  if (file_handle_->Write(byte_offset, buffer.data(), buffer.size(), out_bytes_written)) {
-    return X_STATUS_SUCCESS;
-  } else {
-    return X_STATUS_END_OF_FILE;
+  const bool wrote = file_handle_->Write(byte_offset, buffer.data(), buffer.size(), out_bytes_written);
+  if (!wrote || *out_bytes_written < buffer.size()) {
+    static_cast<HostPathDevice*>(entry_->device())->NoteFailedWrite();
   }
+  return wrote ? X_STATUS_SUCCESS : X_STATUS_END_OF_FILE;
 }
 
 X_STATUS HostPathFile::SetLength(size_t length) {
@@ -59,6 +60,7 @@ X_STATUS HostPathFile::SetLength(size_t length) {
   if (file_handle_->SetLength(length)) {
     return X_STATUS_SUCCESS;
   } else {
+    static_cast<HostPathDevice*>(entry_->device())->NoteFailedWrite();
     return X_STATUS_END_OF_FILE;
   }
 }
