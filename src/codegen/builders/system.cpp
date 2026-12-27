@@ -33,14 +33,14 @@ bool build_attn(BuilderContext& ctx) {
 bool build_sync(BuilderContext& ctx) {
   // Memory barrier, x86 has strong ordering so this is a no-op. Guest threads in turn: a thread that runs
   // beside the others may have something to tell them here (rex/thread/guest_turns.h, BesideBegin).
-  ctx.println("\tREX_SYNC_POINT();");
+  ctx.println("\tREX_SYNC_POINT(0x{:08X});", ctx.base);
   return true;
 }
 
 bool build_lwsync(BuilderContext& ctx) {
   // Lightweight memory barrier, x86 has strong ordering so this is a no-op; for guest threads in turn see
   // build_sync
-  ctx.println("\tREX_SYNC_POINT();");
+  ctx.println("\tREX_SYNC_POINT(0x{:08X});", ctx.base);
   return true;
 }
 

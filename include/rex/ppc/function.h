@@ -403,12 +403,15 @@ void _translate_args_to_guest(PPCContext& ctx, uint8_t* base, std::tuple<TArgs..
 //=============================================================================
 // Calls a native C++ function with arguments extracted from PPC context
 
-template <auto Func>
+// kOwn: the call only looks at the calling thread or a constant, so no other thread can tell when it was made (REX_EXPORT_OWN).
+template <auto Func, bool kOwn = false>
 __attribute__((noinline)) void HostToGuestFunction(PPCContext& ctx, uint8_t* base) {
   using ret_t = decltype(std::apply(Func, function_args(Func)));
 
   // A kernel call has its place in the order (BesideBegin).
-  if (rex::thread::turns::On()) rex::thread::turns::InOrder();
+  if constexpr (!kOwn) {
+    if (rex::thread::turns::On()) rex::thread::turns::InOrder(uint32_t(ctx.lr));
+  }
 
   auto args = function_args(Func);
   _translate_args_to_host<Func>(ctx, base, args);
@@ -433,6 +436,10 @@ __attribute__((noinline)) void HostToGuestFunction(PPCContext& ctx, uint8_t* bas
     } else {
       ctx.r3.u64 = static_cast<uint64_t>(v);
     }
+  }
+
+  if constexpr (!kOwn) {
+    if (rex::thread::turns::On()) rex::thread::turns::BesideAgain();
   }
 }
 

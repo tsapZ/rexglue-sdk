@@ -176,6 +176,6 @@ inline void ppc_trap(PPCContext& ctx, u8* base, u16 trap_type) {
 // register before these run.
 #define REX_CHECK_GLOBAL_LOCK() (static_cast<u64>(ctx.msr))
 #define REX_ENTER_GLOBAL_LOCK() (ctx.msr &= ~static_cast<uint32_t>(0x8000))
-#define REX_SYNC_POINT() ((void)0)
+#define REX_SYNC_POINT(site) ((void)0)
 #define REX_LEAVE_GLOBAL_LOCK() ((void)0)
 

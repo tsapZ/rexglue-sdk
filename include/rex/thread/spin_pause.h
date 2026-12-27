@@ -145,9 +145,9 @@ inline void GuestSpinHint(uint32_t site) {
 }
 
 // An atomic (lwarx, or "interrupts off" around it) or a memory barrier: where guest threads speak to each other without the kernel. Only
-// for a thread beside the one that has the turn (guest_turns.h, BesideBegin); it does nothing otherwise.
-inline void GuestSyncPoint() {
-  if (turns::On()) turns::InOrder();
+// for a thread beside the one that has the turn (guest_turns.h, BesideBegin); it does nothing otherwise. site: its guest address.
+inline void GuestSyncPoint(uint32_t site) {
+  if (turns::On()) turns::InOrder(site);
 }
 
 }  // namespace rex::thread

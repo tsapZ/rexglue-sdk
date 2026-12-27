@@ -14,6 +14,8 @@
 #include <mutex>
 #include <set>
 #include <thread>
+#include <unordered_map>
+#include <utility>
 
 #include <rex/cvar.h>
 #include <rex/logging.h>
@@ -62,6 +64,10 @@ REXCVAR_DEFINE_BOOL(guest_turns_times, false, "Kernel",
                     "guest_threads_in_turn: every 10 s the log says where a frame's time goes: each "
                     "thread's own work, the hand-overs, the waits for the GPU and for the clock")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_BOOL(guest_turns_places, false, "Kernel",
+                    "guest_turns_times: also each thread's atomics, memory barriers and kernel calls, by their "
+                    "place in the game's code, and which of them ended its work beside the others. Costs speed")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
 namespace rex::thread::turns {
 namespace {
@@ -85,6 +91,7 @@ constexpr auto kGpuLate = std::chrono::seconds(5);
 constexpr auto kHelperLate = std::chrono::seconds(15);  // the graphics card's setup is one of them
 
 std::atomic<bool> g_on{false};
+bool g_places = false;  // set before the first guest thread, then only read
 
 struct Record : Thread {
   std::atomic<uint32_t> go{0};
@@ -106,6 +113,13 @@ struct Record : Thread {
   Real::time_point left{};  // its own: when it went beside
   Real::duration beside_time{};
   uint32_t besides = 0;
+  uint32_t again = 0;         // its own: the kind of work BesideAgain goes on with
+  uint64_t beside_now = 0;    // its own: the clock while it is beside
+  uint32_t beside_reads = 0;  // its own; not `reads`, which whoever hands it the turn clears at any moment meanwhile
+  // guest_turns_places, by InOrder's site. The report clears them from another thread.
+  std::mutex places_mutex;
+  std::unordered_map<uint32_t, uint32_t> places;
+  std::unordered_map<uint32_t, uint32_t> ends;
 #if defined(_WIN32)
   HANDLE handle = nullptr;
 #endif
@@ -219,6 +233,11 @@ struct Baton {
         if (r->besides) {
           text += fmt::format(", {:.2f} ms beside in {:.1f} pieces", ms(r->beside_time), double(r->besides) / double(times_frames));
         }
+        if (g_places) {
+          Lock lock(r->places_mutex);
+          text += PlacesReport("places", r->places, 30);
+          text += PlacesReport("its work beside ended at", r->ends, 10);
+        }
       }
       r->beside_time = {};
       r->besides = 0;
@@ -229,6 +248,25 @@ struct Baton {
     times_drains = stats.drains;
     waking = gpu_wait = clock_wait = beside_wait = {};
     times_since = time;
+    return text;
+  }
+
+  // The most frequent places a frame, then clears them.
+  std::string PlacesReport(const char* what, std::unordered_map<uint32_t, uint32_t>& places, size_t most) const {
+    if (places.empty()) return {};
+    std::vector<std::pair<uint32_t, uint32_t>> list(places.begin(), places.end());
+    places.clear();
+    std::sort(list.begin(), list.end(),
+              [](const auto& a, const auto& b) { return a.second != b.second ? a.second > b.second : a.first < b.first; });
+    uint64_t sum = 0;
+    for (const auto& [site, count] : list) sum += count;
+    std::string text =
+        fmt::format("\n      {}: {:.1f} a frame at {} addresses:", what, double(sum) / double(times_frames), list.size());
+    if (list.size() > most) list.resize(most);
+    for (const auto& [site, count] : list) {
+      const std::string name = site == kSiteXma ? "XMA" : site == kSiteGpu ? "GPU" : fmt::format("{:08X}", site);
+      text += fmt::format(" {} {:.1f}", name, double(count) / double(times_frames));
+    }
     return text;
   }
 
@@ -735,6 +773,7 @@ void Start() {
     b.times = REXCVAR_GET(guest_turns_times);
     b.beside_kinds = uint32_t(REXCVAR_GET(guest_turns_beside));
     b.beside_jitter = REXCVAR_GET(guest_turns_beside_jitter);
+    g_places = b.times && REXCVAR_GET(guest_turns_places);
   }
   g_on.store(true);
   std::thread([] { B().Keep(); }).detach();
@@ -1006,6 +1045,9 @@ void SleepFor(std::chrono::milliseconds time) {
 uint64_t ReadClock() {
   Record* me = t_me;
   Baton& b = B();
+  // Beside the others: the time the work began at. The reads go onto the clock with its next turn (Flush). A loop on the clock takes its
+  // place in the line.
+  if (me && me->beside && !t_host_reads && ++me->beside_reads < kReadsPerTurn) return me->beside_now + ++me->charge;
   if (!HasTurnNow(me)) return b.now.load(std::memory_order_relaxed);
   if (t_host_reads) return b.now.load(std::memory_order_relaxed) + me->charge;
   if (++me->reads >= kReadsPerTurn) {
@@ -1140,7 +1182,7 @@ Hold::~Hold() {
   }
 }
 
-void BesideBegin(uint32_t kind) {
+void BesideBegin(uint32_t kind, bool again) {
   if (!On()) return;
   Baton& b = B();
   Record* me = t_me;
@@ -1151,6 +1193,9 @@ void BesideBegin(uint32_t kind) {
     b.Flush(*me);
     me->turn.store(false, std::memory_order_relaxed);
     me->beside = true;
+    me->again = again ? kind : 0;
+    me->beside_now = b.order.now();
+    me->beside_reads = 0;
     ++b.beside;
     if (b.times) me->left = Real::now();
     // In line again at once; a turn given from now on is taken up in Return.
@@ -1168,11 +1213,26 @@ void BesideBegin(uint32_t kind) {
 }
 
 void BesideEnd() {
-  InOrder();
+  Record* me = t_me;
+  if (!me) return;
+  me->again = 0;
+  if (me->beside) HasTurnNow(me);
 }
 
-void InOrder() {
-  if (t_me && t_me->beside) HasTurnNow(t_me);
+void BesideAgain() {
+  Record* me = t_me;
+  if (me && me->again && !me->beside) BesideBegin(me->again, true);
+}
+
+void InOrder(uint32_t site) {
+  Record* me = t_me;
+  if (!me) return;
+  if (g_places) {
+    Lock lock(me->places_mutex);
+    ++me->places[site];
+    if (me->beside) ++me->ends[site];
+  }
+  if (me->beside) HasTurnNow(me);
 }
 
 void AllInOrder() {

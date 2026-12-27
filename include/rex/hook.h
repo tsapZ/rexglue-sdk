@@ -73,6 +73,14 @@
   REX_HOOK(name, function)         \
   static rex::ppc::detail::PPCFuncRegistrar _ppc_reg_##name(#name, &name);
 
+// The same for a call that only looks at the calling thread or a constant: it needs no place in the order of guest threads in turn
+// (rex/thread/guest_turns.h, BesideBegin).
+#define REX_EXPORT_OWN(name, function)                        \
+  extern "C" REX_FUNC(name) {                                 \
+    rex::ppc::HostToGuestFunction<function, true>(ctx, base); \
+  }                                                           \
+  static rex::ppc::detail::PPCFuncRegistrar _ppc_reg_##name(#name, &name);
+
 #define REX_EXPORT_STUB(name) \
   REX_STUB(name)              \
   static rex::ppc::detail::PPCFuncRegistrar _ppc_reg_##name(#name, &name);

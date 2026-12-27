@@ -125,10 +125,13 @@ class Hold {
 };
 
 // Beside the others. From BesideBegin on the calling thread keeps running without the turn and is already in line for its next one; the
-// others go on meanwhile. With the first thing it does that another thread can see (a kernel call, the clock, an atomic or a memory barrier
-// of the guest's: InOrder), at the latest with BesideEnd, it waits until its place in the line comes. When the line gets there earlier,
+// others go on meanwhile. With the first thing it does that another thread can see (a kernel call, an atomic or a memory barrier of the
+// guest's: InOrder), at the latest with BesideEnd, it waits until its place in the line comes. When the line gets there earlier,
 // everybody waits for it. So who goes when doesn't depend on how long the work takes: it is the order the work would have if it took no
 // time at all.
+// The clock is not such a thing: meanwhile it shows the time the work began at (and counts its reads), as for work that takes no time.
+// Imaginators' sound mixer reads it for its own load meter before it mixes, and so did nearly all its work with the turn. Kernel calls
+// about the thread itself or a constant (REX_EXPORT_OWN) aren't either.
 // What has to be true of the work, or two copies can differ: memory it shares with other threads it touches only after one of the things
 // above, as it would have to on the console's cores. A plain read of something another thread writes at that moment isn't noticed here;
 // the reader needs an AllInOrder before it. guest_turns_beside_jitter makes two runs with the same input differ when one was missed.
@@ -138,9 +141,16 @@ enum : uint32_t {
   kBesideJobs = 1,   // packets of the game's job queue
   kBesideSound = 2,  // mixing
 };
-void BesideBegin(uint32_t kind);
+// again: long work with a few kernel calls in it goes beside the others anew after each of them (BesideAgain), until BesideEnd. After a
+// guest atomic it doesn't: nobody knows where what the atomic guards ends.
+void BesideBegin(uint32_t kind, bool again = false);
 void BesideEnd();
-void InOrder();     // what comes next has its place in the order: a thread that is beside waits for its turn
+void BesideAgain();  // a kernel call or a write to the XMA decoder is done
+// What comes next has its place in the order: a thread that is beside waits for its turn. site: the guest address (for a kernel call:
+// where it returns to), for guest_turns_places.
+void InOrder(uint32_t site = 0);
+inline constexpr uint32_t kSiteXma = 1;  // a write to the XMA decoder's registers
+inline constexpr uint32_t kSiteGpu = 2;  // the GPU's write pointer
 void AllInOrder();  // the thread with the turn waits until nobody is beside: what they wrote is there
 
 // The opposite: no turn while the calling thread waits for something of the host's that may need

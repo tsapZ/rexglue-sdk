@@ -276,7 +276,7 @@ inline const char* getStoreMacro(BuilderContext& ctx, const char* normal_macro,
  */
 inline void emitAtomicLoadReserve(BuilderContext& ctx, const char* ptr_type, const char* bswap_func,
                                   const char* reserved_field) {
-  ctx.println("\tREX_SYNC_POINT();");
+  ctx.println("\tREX_SYNC_POINT(0x{:08X});", ctx.base);
   ctx.print("\t{} = ", ctx.ea());
   if (ctx.insn.operands[1] != 0)
     ctx.print("{}.u32 + ", ctx.r(ctx.insn.operands[1]));

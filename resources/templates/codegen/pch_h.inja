@@ -328,4 +328,4 @@ inline void ppc_trap(PPCContext& ctx, u8* base, u16 trap_type) {
 #define REX_SPIN_PAUSE(site) rex::thread::GuestSpinPause(site)
 #define REX_SPIN_HINT(site) rex::thread::GuestSpinHint(site)
 // lwarx / ldarx and the memory barriers, for guest threads in turn.
-#define REX_SYNC_POINT() rex::thread::GuestSyncPoint()
+#define REX_SYNC_POINT(site) rex::thread::GuestSyncPoint(site)

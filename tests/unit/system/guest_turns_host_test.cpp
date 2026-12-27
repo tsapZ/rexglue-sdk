@@ -90,6 +90,34 @@ TEST_CASE("guest turns: this PC's own clock reads and controllers stay out of th
     turns::End();
   });
   guest.join();
+
+  // Work beside the others: another thread moves the clock on, the one beside doesn't see it until its next place in the order.
+  std::atomic<bool> moved{false};
+  uint64_t began = 0, meanwhile = 0, after = 0, again = 0;
+  turns::Thread* worker_record = turns::AddThread(2, 0, turns::Lane::kGuest, false);
+  turns::Thread* other_record = turns::AddThread(3, 0, turns::Lane::kGuest, false);
+  std::thread worker([&] {
+    turns::Enter(worker_record);
+    began = turns::ReadClock();
+    turns::BesideBegin(turns::kBesideJobs, true);
+    while (!moved) std::this_thread::yield();
+    meanwhile = turns::ReadClock();
+    turns::InOrder(0x82000000);
+    after = turns::ReadClock();
+    turns::BesideAgain();
+    again = turns::ReadClock();
+    turns::BesideEnd();
+    turns::BesideAgain();  // nothing: the work is done
+    turns::End();
+  });
+  std::thread other([&] {
+    turns::Enter(other_record);
+    turns::Charge(3 * turns::kTicksPerMs);
+    moved = true;
+    turns::End();
+  });
+  worker.join();
+  other.join();
   turns::LetGo();
   rex::cvar::SetFlagByName("guest_threads_in_turn", "false");
 
@@ -103,4 +131,7 @@ TEST_CASE("guest turns: this PC's own clock reads and controllers stay out of th
   CHECK(seen.before == kNotConnected);
   CHECK(seen.there == 0);
   CHECK(seen.missing == kNotConnected);
+  CHECK(meanwhile == began + 1);
+  CHECK(after == began + 3 * turns::kTicksPerMs + 2);  // both of its reads are on the clock
+  CHECK(again == after + 1);
 }
