@@ -638,6 +638,18 @@ class SpirvShaderTranslator : public ShaderTranslator {
   // replaces the value with +0 if the minimum of the two operands is 0. This
   // must be called with absolute values of operands - use GetAbsoluteOperand!
   spv::Id ZeroIfAnyOperandIsZero(spv::Id value, spv::Id operand_0_abs, spv::Id operand_1_abs);
+  // For spirv_zero_multiply 3: finds the multiplications with a factor that may be infinite or
+  // NaN, the only ones where 0 * anything = 0 differs from the host's multiplication.
+  void AnalyzeZeroMultiplications();
+  struct ZeroRule {
+    // The components (of the operands) of the vector operation that need the rule.
+    uint8_t vector = 0b1111;
+    bool scalar = true;
+  };
+  // For every ALU instruction in the order of translation; empty = the rule is needed everywhere.
+  std::vector<ZeroRule> zero_rules_;
+  size_t zero_rule_next_ = 0;
+  ZeroRule zero_rule_;
   // Conditionally discard the current fragment. Changes the build point.
   void KillPixel(spv::Id condition, uint8_t memexport_eM_potentially_written_before);
   // Return type is a rex::bit_count(result.GetUsedResultComponents())-component
