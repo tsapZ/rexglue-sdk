@@ -42,6 +42,7 @@ add_executable(unit_tests
     graphics/graphics_adapters_test.cpp
     graphics/native_helpers_test.cpp
     codegen/codegen_writer_test.cpp
+    codegen/memory_order_test.cpp
     codegen/output_partition_test.cpp
     codegen/output_stamp_test.cpp
     codegen/gapfill_split_test.cpp
