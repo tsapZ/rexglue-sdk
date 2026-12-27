@@ -456,7 +456,8 @@ class Input {
     return true;
   }
 
-  // Both copies' hashes of what their threads did, frame by frame.
+  // Both copies' hashes of what their threads did, frame by frame. The first one that differs is said
+  // once, in a line of its own: from it a player's log tells where the two parted.
   void Compare() {
     while (!own_work_.empty() && !other_work_.empty()) {
       const auto own = own_work_.front(), other = other_work_.front();
@@ -466,8 +467,11 @@ class Input {
         if (!differs_) same_ = own.first;
       } else if (!differs_) {
         differs_ = own.first;
-        REXSYS_WARN("guest_turns_link: the two copies are no longer the same from frame {} on",
-                    own.first);
+        REXSYS_WARN(
+            "guest_turns_link: FIRST DIFFERENT FRAME {}: not the same work in both copies "
+            "({:016X} here, {:016X} there), the last same frame is {}, noticed in frame {}",
+            own.first, own.second, other.second,
+            own.first ? fmt::format("{}", same_) : std::string("none"), g_frame);
       }
     }
   }
