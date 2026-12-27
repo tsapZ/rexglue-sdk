@@ -3,6 +3,8 @@
  * the thread that has the turn, so it needs no lock of its own.
  *
  * The log, one record a line (scripts/compare_guest_turns.py finds the first difference):
+ *   C setting value            at the start: every setting that isn't the default (a path: "<path>"), and what else of
+ *                              this PC the game may see. Two logs with different ones say nothing about the threads
  *   F frame time order work handovers polls lent drains outside | real ms    every frame
  *   M frame blocks hash        guest memory, every guest_turns_log_every frames
  *   B address hash             a 64 KB block that changed since the last M (P...: physical memory)
@@ -29,6 +31,7 @@
 
 #include <fmt/format.h>
 #include <rex/cvar.h>
+#include <rex/graphics/edram_layout.h>
 #include <rex/hash.h>
 #include <rex/logging.h>
 #include <rex/runtime.h>
@@ -117,8 +120,25 @@ class Log {
       return;
     }
     file_ << "guest_turns 1\n";
+    WriteSetup();
     last_ = Real::now();
     turns::TraceHandovers(level >= 2);
+  }
+
+  // The first runs on two PCs (2026-12-27) were compared with the game in German on one and in English on the
+  // other: other files, so another number of reads, and nothing in the logs said so.
+  void WriteSetup() {
+    std::vector<std::string> names = rex::cvar::ListFlags();
+    std::sort(names.begin(), names.end());
+    for (const std::string& name : names) {
+      if (!rex::cvar::HasNonDefaultValue(name)) continue;
+      std::string value = rex::cvar::GetFlagByName(name);
+      if (value.find_first_of("/\\") != std::string::npos) value = "<path>";
+      if (value.find_first_of("\r\n") != std::string::npos) value = "<text>";
+      file_ << "C " << name << ' ' << (value.empty() ? "<empty>" : value) << '\n';
+    }
+    // The games draw a larger scene only with the larger EDRAM, which depends on the renderer.
+    file_ << "C (edram_tiles) " << rex::graphics::ActiveEdramLayout().tile_count << '\n';
   }
 
   // Mixes [address, address + size) into the hashes of its blocks.
@@ -265,6 +285,13 @@ class Input {
     if (!e.result || e.result != s.now.result) Save(kind, user, e, size);
     if (e.result) s.now.result = e.result;
     return e.result;
+  }
+
+  // Both copies know the same last state of every player, so they give the same answer.
+  uint32_t PadAnswer(uint32_t user) {
+    const auto at = sources_.find({'S', user});
+    if (at == sources_.end() || at->second.now.result == kNoResult) return kNotConnected;
+    return at->second.now.result;
   }
 
   // The first player's bytes in both copies (GuestTurnsShare).
@@ -581,13 +608,24 @@ void GuestTurnsFrameForLink() {
 uint32_t GuestTurnsInput(char kind, uint32_t user, void* data, size_t size,
                          const std::function<uint32_t(uint32_t)>& read) {
   if (!turns::On() || !turns::HasTurn()) return read(user);
-  return TheInput().State(kind, user, data, size, read);
+  return TheInput().State(kind, user, data, size, [&read](uint32_t pad) {
+    const turns::HostReads host;
+    return read(pad);
+  });
+}
+
+uint32_t GuestTurnsPadAnswer(uint32_t user, uint32_t real) {
+  if (!turns::On() || !turns::HasTurn()) return real;
+  return TheInput().PadAnswer(user);
 }
 
 uint32_t GuestTurnsInputQueue(char kind, uint32_t user, void* data, size_t size,
                               const std::function<uint32_t(uint32_t)>& read) {
   if (!turns::On() || !turns::HasTurn()) return read(user);
-  return TheInput().Queue(kind, user, data, size, read);
+  return TheInput().Queue(kind, user, data, size, [&read](uint32_t pad) {
+    const turns::HostReads host;
+    return read(pad);
+  });
 }
 
 bool GuestTurnsShare(std::vector<uint8_t>& data) {

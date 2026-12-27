@@ -88,6 +88,16 @@ void SleepFor(std::chrono::milliseconds time);
 
 // Time.
 uint64_t ReadClock();            // guest ticks; counts a little by itself
+// While one is open the calling thread's clock reads are the host's own and leave no trace in guest time: a controller's
+// driver that looks at the clock for its key repeat, called from the game's thread. Whether it does depends on what is
+// plugged in, so counted like the game's reads it moved the clock on one PC and not on the other.
+class HostReads {
+ public:
+  HostReads();
+  ~HostReads();
+  HostReads(const HostReads&) = delete;
+  HostReads& operator=(const HostReads&) = delete;
+};
 void Charge(uint64_t ticks);     // work that takes the guest time, such as reading a file
 uint64_t SystemTimeBase();       // a fixed date: guest system time = this + the ticks
 void SetClockListener(void (*listener)(void* context, uint64_t now), void* context);

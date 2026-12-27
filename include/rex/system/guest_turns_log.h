@@ -32,6 +32,9 @@ void GuestTurnsFrameForLink();
 // Not in turn: only calls `read`. size: at most 32.
 uint32_t GuestTurnsInput(char kind, uint32_t user, void* data, size_t size,
                          const std::function<uint32_t(uint32_t)>& read);
+// What the game hears when it sets a controller's vibration: whether that controller is there, by the last state it got
+// ('S'). `real` is what this PC's own controller answered, which another PC doesn't know. Not in turn: `real`.
+uint32_t GuestTurnsPadAnswer(uint32_t user, uint32_t real);
 // The same for a queue: every read asks, and one that gave something (0) is given once.
 // user 0xFF: any player.
 uint32_t GuestTurnsInputQueue(char kind, uint32_t user, void* data, size_t size,

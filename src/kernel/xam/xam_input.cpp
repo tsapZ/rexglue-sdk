@@ -363,6 +363,7 @@ void XamInputDialogClosed(bool shown) {
         keys_held_over_dialog[u] = keys_held_before_dialog[u];
       }
     } else {
+      const rex::thread::turns::HostReads host;  // the drain below is this PC's own
       const int64_t settle_by = SteadyMs() + kHeldSettleMs;
       for (auto& by : held_settle_by) {
         by.store(settle_by);
@@ -439,7 +440,8 @@ u32 XamInputSetState_entry(u32 user_index, u32 unk, ppc_ptr_t<X_INPUT_VIBRATION>
 
   (void)unk;  // Unused in this implementation
   auto* is = input_system();
-  return is->SetState(actual_user_index, vibration);
+  const X_RESULT result = is->SetState(actual_user_index, vibration);
+  return GuestTurnsPadAnswer(actual_user_index, result);
 }
 
 // A keystroke from any player's controllers (XUSER_INDEX_ANY / XINPUT_FLAG_ANY_USER), as the console gives it,

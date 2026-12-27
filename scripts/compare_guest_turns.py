@@ -1,20 +1,25 @@
 """compare_guest_turns.py <log A> <log B>: where two runs with guest_turns_log first differ.
 
-Reads what src/system/guest_turns_log.cpp writes. Says first whether a run left the fixed order by
+Reads what src/system/guest_turns_log.cpp writes. Says first which settings were not the same (then
+the rest says little: another language reads other files), then whether a run left the fixed order by
 itself (a turn taken from a stuck thread, a signal from a host thread), then the first frame whose
 order of hand-overs differs, the first whose work differs, and the first check of guest memory that
 differs, with the blocks. With guest_turns_log = 2 also the first hand-over that differs.
 Exit code 0: the runs are the same as far as both go."""
 
+import re
 import sys
 from itertools import zip_longest
 
+# Each PC's or run's own, nothing of it reaches the game.
+OWN = re.compile(r"guest_turns_(log|input)|log_|input_script|discord_|portal_menu_|vsync$|present_effect|present_dither|"
+                 r"anisotropic_|audio_mute|bind_|draw_resolution_scale_threshold|fullscreen|mnk_mode|guide_button")
 REASONS = "none wait delay yield spin poll lock suspend end frame time lent outside".split()
 
 
 def read(path):
-    """The frames, the memory checks and each frame's hand-overs."""
-    frames, checks, moves, handed, check = {}, {}, {}, [], None
+    """The frames, the memory checks, each frame's hand-overs and the settings (None: an older log)."""
+    frames, checks, moves, handed, check, setup = {}, {}, {}, [], None, None
     with open(path, encoding="ascii", errors="replace") as f:
         if f.readline().split() != ["guest_turns", "1"]:
             sys.exit(f"{path}: not a guest_turns log")
@@ -22,7 +27,10 @@ def read(path):
             if not line.endswith("\n"):
                 break  # cut off when the run ended
             kind, *w = line.split()
-            if kind == "H":
+            if kind == "C":
+                setup = setup or {}
+                setup[w[0]] = " ".join(w[1:])
+            elif kind == "H":
                 handed.append(tuple(w))
             elif kind == "F":
                 n = int(w[0])
@@ -35,7 +43,18 @@ def read(path):
                 check = checks[int(w[0])] = dict(hash=w[2], blocks={})
             elif kind == "B":
                 check["blocks"][w[0]] = w[1]
-    return frames, checks, moves
+    return frames, checks, moves, setup
+
+
+def other_settings(a, b):
+    if a is None or b is None:
+        return ["not known, a log has no settings (an older SDK): were language, window and scene the same?"]
+    lines = []
+    for name in sorted(a.keys() | b.keys()):
+        x, y = a.get(name, "(default)"), b.get(name, "(default)")
+        if x != y and not OWN.match(name) and "<path>" not in (x, y):
+            lines.append(f"{name} is {x} in A, {y} in B")
+    return lines
 
 
 def first(a, b, differs):
@@ -58,10 +77,12 @@ def main():
     if len(sys.argv) != 3:
         sys.exit(__doc__)
     logs = [read(p) for p in sys.argv[1:]]
-    (fa, ma, ha), (fb, mb, hb) = logs
+    (fa, ma, ha, sa), (fb, mb, hb, sb) = logs
+    for text in other_settings(sa, sb):
+        print("OTHER SETTINGS:", text)
     if not fa or not fb:
         sys.exit("a log without a frame")
-    for name, (frames, _, _) in zip("AB", logs):
+    for name, (frames, *_) in zip("AB", logs):
         last = frames[max(frames)]
         ms = sorted(f["ms"] for f in frames.values())
         print(f"{name}: {len(frames)} frames, {last['handovers'] / len(frames):.1f} hand-overs and "

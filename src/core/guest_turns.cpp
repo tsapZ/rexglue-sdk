@@ -612,6 +612,7 @@ Baton& B() {
 }
 
 thread_local Record* t_me = nullptr;
+thread_local int t_host_reads = 0;  // HostReads scopes open
 
 // A thread that isn't the guest's, or has no record yet.
 struct Outsider {
@@ -1006,12 +1007,21 @@ uint64_t ReadClock() {
   Record* me = t_me;
   Baton& b = B();
   if (!HasTurnNow(me)) return b.now.load(std::memory_order_relaxed);
+  if (t_host_reads) return b.now.load(std::memory_order_relaxed) + me->charge;
   if (++me->reads >= kReadsPerTurn) {
     me->reads = 0;
     Pass(Reason::kPoll);
   }
   // Two reads never give the same time.
   return b.now.load(std::memory_order_relaxed) + ++me->charge;
+}
+
+HostReads::HostReads() {
+  ++t_host_reads;
+}
+
+HostReads::~HostReads() {
+  --t_host_reads;
 }
 
 void Charge(uint64_t ticks) {
