@@ -170,6 +170,18 @@ TEST_CASE("What a power cut leaves of a save never costs the last good one", "[c
   }
 }
 
+TEST_CASE("A replacement without an old package does not push the good copy out", "[content_replace]") {
+  Root root;
+  const fs::path previous = root.path / "save-backup" / "previous" / "B13EBABEBABEBABE_12345678_00000001_Slot 1";
+  Write(previous / "package" / "save.dat", "good");
+  ContentManager manager(nullptr, root.path);
+  REQUIRE(manager.ReplaceContent("save", kXuid, Slot()) == X_ERROR_SUCCESS);  // nothing there to put aside
+  Write(Package(root.path) / "save.dat", "new");
+  manager.EndReplacement("save", true);
+  CHECK(Text(Package(root.path) / "save.dat") == "new");
+  CHECK(Text(previous / "package" / "save.dat") == "good");
+}
+
 TEST_CASE("A save that was not written completely stays counted when another one works", "[content_replace]") {
   Root root;
   ContentManager manager(nullptr, root.path);

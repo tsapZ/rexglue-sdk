@@ -71,9 +71,12 @@ bool MovePath(const std::filesystem::path& from, const std::filesystem::path& to
   return true;
 }
 
-// Whether a package has anything in it. After a power cut its files can be empty or all zeros.
+// Whether a package is there and has anything in it. After a power cut its files can be empty or all zeros.
 bool HoldsData(const std::filesystem::path& package) {
   std::error_code ec;
+  if (!std::filesystem::exists(package, ec) && !ec) {
+    return false;  // the loop below ends with an error for it, as for a folder that can't be looked at
+  }
   for (std::filesystem::recursive_directory_iterator it(package, ec), end; !ec && it != end; it.increment(ec)) {
     std::error_code file_ec;
     if (!it->is_regular_file(file_ec)) {
