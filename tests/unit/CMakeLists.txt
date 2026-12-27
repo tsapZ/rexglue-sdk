@@ -21,6 +21,7 @@ add_executable(unit_tests
     core/wait_multiple_test.cpp
     ppc/context_test.cpp
     ppc/import_function_test.cpp
+    ppc/log2_estimate_test.cpp
     ppc/stack_test.cpp
     system/guest_path_test.cpp
     system/achievement_manager_test.cpp

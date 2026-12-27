@@ -174,7 +174,7 @@ bool build_vlogefp(BuilderContext& ctx) {
   // TODO: vectorize
   ctx.emit_set_flush_mode(true);
   for (size_t i = 0; i < 4; i++)
-    ctx.println("\t{}.f32[{}] = log2f({}.f32[{}]);", ctx.v(ctx.insn.operands[0]), i,
+    ctx.println("\t{}.f32[{}] = rex::ppc::Log2Estimate({}.f32[{}]);", ctx.v(ctx.insn.operands[0]), i,
                 ctx.v(ctx.insn.operands[1]), i);
   return true;
 }
