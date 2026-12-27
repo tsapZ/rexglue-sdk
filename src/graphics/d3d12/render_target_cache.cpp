@@ -42,7 +42,8 @@
 REXCVAR_DECLARE(bool, gpu_msaa_fill_at_1x);  // graphics/command_processor.cpp
 
 REXCVAR_DEFINE_BOOL(native_stencil_value_output_d3d12_intel, false, "GPU/D3D12",
-                    "Native stencil value output for Intel D3D12");
+                    "Native stencil value output for Intel D3D12, also with a driver before 32.0.101 "
+                    "(newer ones use it by themselves)");
 
 REXCVAR_DEFINE_STRING(render_target_path_d3d12, "", "GPU/D3D12",
                       "D3D12 render target implementation path")
@@ -730,6 +731,7 @@ bool D3D12RenderTargetCache::Initialize() {
       REXCVAR_GET(native_stencil_value_output) &&
       provider.IsPSSpecifiedStencilReferenceSupported() &&
       (REXCVAR_GET(native_stencil_value_output_d3d12_intel) || provider.IsIntelArcGpu() ||
+       provider.IsIntelPreArcOnCurrentDriver() ||
        provider.GetAdapterVendorID() != ui::GraphicsProvider::GpuVendorID::kIntel);
 
   if (path_ == Path::kHostRenderTargets) {
