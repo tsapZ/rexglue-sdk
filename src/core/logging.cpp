@@ -77,10 +77,9 @@ struct Redactions {
 const Redactions& GetRedactions() {
   static const Redactions redactions = [] {
     Redactions r;
-    auto env = [](const char* name) {
-      const char* value = std::getenv(name);
-      return value ? std::string(value) : std::string();
-    };
+    // UTF-8 like the log lines: std::getenv gives the PC's code page on Windows, so a user name with
+    // an umlaut was never found in a line and stayed in the log.
+    auto env = [](const char* name) { return rex::platform::env::get(name).value_or(std::string()); };
 #if REX_PLATFORM_WIN32
     r.profile = env("USERPROFILE");
     const std::string user = env("USERNAME"), computer = env("COMPUTERNAME");
@@ -356,22 +355,28 @@ void InitLogging(const LogConfig& config) {
     g_console_sink = Redacted(sink);
   }
 
-  // File sink (rotating) with sequential naming fallback
-  std::string resolved_path;
-  if (config.log_file) {
-    resolved_path = config.log_file;
-  } else if (!config.app_name.empty()) {
-    auto log_dir = config.log_dir.empty() ? std::filesystem::current_path() / "logs"
-                                          : std::filesystem::path(config.log_dir);
-    resolved_path = NextSequentialLogPath(log_dir, config.app_name).string();
-  }
-  if (!resolved_path.empty()) {
-    auto sink = std::make_shared<spdlog::sinks::rotating_file_sink_mt>(
-        resolved_path, static_cast<size_t>(REXCVAR_GET(log_max_file_size_mb)) * 1024 * 1024,
-        static_cast<size_t>(REXCVAR_GET(log_max_files)), false);
-    sink->set_level(spdlog::level::trace);
-    sink->set_pattern(config.file_pattern);
-    g_file_sink = Redacted(sink);
+  // File sink (rotating) with sequential naming fallback. A log that can't be written (a folder
+  // without write access, a full disk) is no reason to end the program: it goes on without the file.
+  std::string file_problem;
+  try {
+    std::string resolved_path;
+    if (config.log_file) {
+      resolved_path = config.log_file;
+    } else if (!config.app_name.empty()) {
+      auto log_dir = config.log_dir.empty() ? std::filesystem::current_path() / "logs"
+                                            : std::filesystem::path(config.log_dir);
+      resolved_path = NextSequentialLogPath(log_dir, config.app_name).string();
+    }
+    if (!resolved_path.empty()) {
+      auto sink = std::make_shared<spdlog::sinks::rotating_file_sink_mt>(
+          resolved_path, static_cast<size_t>(REXCVAR_GET(log_max_file_size_mb)) * 1024 * 1024,
+          static_cast<size_t>(REXCVAR_GET(log_max_files)), false);
+      sink->set_level(spdlog::level::trace);
+      sink->set_pattern(config.file_pattern);
+      g_file_sink = Redacted(sink);
+    }
+  } catch (const std::exception& error) {
+    file_problem = error.what();
   }
 
   g_extra_sinks.clear();
@@ -397,6 +402,8 @@ void InitLogging(const LogConfig& config) {
     }
   }
   g_initialized = true;
+  if (!file_problem.empty())
+    spdlog::warn("No log file: {}", file_problem);
 
   // Periodic flush
   int flush_interval = REXCVAR_GET(log_flush_interval);

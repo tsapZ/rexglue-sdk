@@ -17,6 +17,7 @@
 #include <vector>
 
 #include <rex/cvar.h>
+#include <rex/filesystem.h>
 #include <rex/logging.h>
 #include <rex/platform.h>
 #include <rex/ui/windowed_app.h>
@@ -37,6 +38,9 @@
 namespace {
 
 int RunWindowedApp(int argc, char** argv) {
+  // Before anything makes text out of a path (the settings file, the log folder).
+  rex::filesystem::UseUtf8Paths();
+
   auto remaining = rex::cvar::Init(argc, argv);
   rex::cvar::ApplyEnvironment();
   rex::InitLoggingEarly();

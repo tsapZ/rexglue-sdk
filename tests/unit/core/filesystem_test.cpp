@@ -13,6 +13,15 @@
 
 #include <rex/filesystem.h>
 
+TEST_CASE("a path with a letter outside the code page becomes UTF-8 text", "[filesystem]") {
+  // U+010D is in code page 1250, not in 1252; U+3042 is in neither. path::string() threw for them.
+  REQUIRE(rex::filesystem::UseUtf8Paths());
+  const std::filesystem::path path(std::u16string(u"Lon\u010Dar \u3042"));
+  const std::string text = path.string();
+  REQUIRE(text == "Lon\xC4\x8D" "ar \xE3\x81\x82");
+  REQUIRE(std::filesystem::path(text) == path);
+}
+
 using rex::filesystem::FileAccess;
 using rex::filesystem::FileHandle;
 

@@ -9,6 +9,7 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <clocale>
 #include <string>
 
 #include <io.h>
@@ -41,6 +42,10 @@ std::filesystem::path to_path(const std::u16string_view source) {
 }
 
 namespace filesystem {
+
+bool UseUtf8Paths() {
+  return std::setlocale(LC_CTYPE, ".UTF-8") != nullptr;
+}
 
 std::filesystem::path GetExecutablePath() {
   wchar_t* path;

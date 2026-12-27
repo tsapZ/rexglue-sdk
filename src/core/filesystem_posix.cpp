@@ -69,6 +69,10 @@ std::filesystem::path to_path(const std::u16string_view source) {
 
 namespace filesystem {
 
+bool UseUtf8Paths() {
+  return true;
+}
+
 std::filesystem::path GetExecutablePath() {
 #if defined(__APPLE__)
   // Darwin has no /proc; query the executable path via the dyld API. The first

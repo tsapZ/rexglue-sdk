@@ -30,6 +30,14 @@ std::filesystem::path to_path(const std::u16string_view source);
 
 namespace filesystem {
 
+// Narrow paths of this process are UTF-8 from here on: path::string(), path(std::string) and fopen.
+// On Windows they are in the PC's code page otherwise, and string() throws for a letter that page
+// doesn't have. A user name like that ended a game before its first log line, exit code 0xC0000409
+// (Skylanders: Core of Light #339). Only the character type of the C locale changes, not the format of
+// numbers. Call it first thing in main. Returns false when the C runtime has no UTF-8 locale (Windows
+// before 10 1803). Elsewhere narrow paths are bytes already, nothing to do.
+bool UseUtf8Paths();
+
 // Get executable path.
 std::filesystem::path GetExecutablePath();
 

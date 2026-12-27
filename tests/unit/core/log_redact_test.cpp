@@ -10,10 +10,10 @@
 
 #include <catch2/catch_test_macros.hpp>
 
-#include <cstdlib>
 #include <string>
 
 #include <rex/logging.h>
+#include <rex/platform/env.h>
 
 TEST_CASE("another user's folder becomes <user>", "[log_redact]") {
   REQUIRE(rex::RedactUserData("Data folder: D:\\Users\\SomeoneElse\\Saves") == "Data folder: D:\\Users\\<user>\\Saves");
@@ -29,12 +29,12 @@ TEST_CASE("shared folders and ordinary lines stay", "[log_redact]") {
 
 TEST_CASE("the user folder from the environment becomes %USERPROFILE%", "[log_redact]") {
 #if defined(_WIN32)
-  const char* profile = std::getenv("USERPROFILE");
+  const std::string profile = rex::platform::env::get("USERPROFILE").value_or("");
 #else
-  const char* profile = std::getenv("HOME");
+  const std::string profile = rex::platform::env::get("HOME").value_or("");
 #endif
-  if (!profile || std::string(profile).size() < 4)
+  if (profile.size() < 4)
     SKIP("no user folder in the environment");
-  const std::string line = std::string("Achievements in ") + profile + "\\AppData\\Local";
+  const std::string line = "Achievements in " + profile + "\\AppData\\Local";
   REQUIRE(rex::RedactUserData(line) == "Achievements in %USERPROFILE%\\AppData\\Local");
 }
