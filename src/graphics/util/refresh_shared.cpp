@@ -17,13 +17,29 @@ namespace {
 constexpr uint64_t kBatch = 64 * 1024 * 1024;       // copied and compared at once
 constexpr uint64_t kMostBytes = 768 * 1024 * 1024;  // of textures: a report must not take seconds
 
-// Memory the game gave back may be gone while the card's copy of it is still marked as good.
-bool Readable(const uint8_t* bytes, size_t length) {
-  size_t region = length;
-  rex::memory::PageAccess access = rex::memory::PageAccess::kNoAccess;
-  return rex::memory::QueryProtect(const_cast<uint8_t*>(bytes), region, access) && region >= length &&
-         access != rex::memory::PageAccess::kNoAccess;
-}
+// Memory the game gave back may be gone while the card's copy of it is still marked as good. Asked from low to high addresses: the
+// system walks a region to its end for every question (1 ms with the games' 512 MB), so it is asked once per region.
+class Readable {
+ public:
+  bool operator()(const uint8_t* bytes, size_t length) {
+    while (bytes < begin_ || bytes + length > end_) {
+      size_t region = length;
+      rex::memory::PageAccess access = rex::memory::PageAccess::kNoAccess;
+      const uint8_t* from = bytes >= begin_ && bytes < end_ ? end_ : bytes;
+      if (!rex::memory::QueryProtect(const_cast<uint8_t*>(from), region, access) || !region ||
+          access == rex::memory::PageAccess::kNoAccess) {
+        return false;
+      }
+      if (from == bytes) begin_ = from;
+      end_ = from + region;
+    }
+    return true;
+  }
+
+ private:
+  const uint8_t* begin_ = nullptr;
+  const uint8_t* end_ = nullptr;
+};
 
 void ComparePages(SharedMemory& memory, RefreshCard& card, const std::vector<RefreshRange>& ranges, RefreshResult& result) {
   std::vector<uint32_t> pages;
@@ -35,6 +51,7 @@ void ComparePages(SharedMemory& memory, RefreshCard& card, const std::vector<Ref
   pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
   std::erase_if(pages, [&](uint32_t page) { return !memory.IsRangeFromCpu(page << 12, 4096); });
   RefreshPages old;
+  Readable readable;
   for (size_t from = 0; from < pages.size();) {
     const size_t count = std::min<size_t>(pages.size() - from, kBatch >> 12);
     if (!card.Begin(uint64_t(count) << 12)) break;
@@ -49,7 +66,7 @@ void ComparePages(SharedMemory& memory, RefreshCard& card, const std::vector<Ref
     for (size_t i = 0; i < count; ++i) {
       const uint32_t address = pages[from + i] << 12;
       const uint8_t* now = memory.guest_memory().TranslatePhysical(address);
-      if (!Readable(now, 4096) || !old.Compare(address, copied + (i << 12), now)) continue;
+      if (!readable(now, 4096) || !old.Compare(address, copied + (i << 12), now)) continue;
       // The game writing it this moment is no old data: such a write is told before it happens, so the page isn't valid any more.
       if (!memory.IsRangeFromCpu(address, 4096)) old.Drop(address);
     }
@@ -67,6 +84,10 @@ struct Compared {
   std::vector<RefreshCard::Rows> rows;
   uint64_t bytes;
 };
+
+static bool Fetch(SharedMemory& memory, uint32_t address, uint32_t size) {
+  return !size || (memory.RequestRange(address, size) && memory.IsRangeFromCpu(address, size));
+}
 
 static bool SameRows(const Compared& entry, const uint8_t* before, const uint8_t* after) {
   for (const RefreshCard::Rows& level : entry.rows) {
@@ -91,9 +112,10 @@ static void CompareTextures(SharedMemory& memory, TextureCache& cache, RefreshCa
       for (size_t i = 0; i < batch.size(); ++i) {
         TextureCache::Texture& texture = *batch[i].texture;
         const auto& key = texture.key();
-        // Data that changes right now is loaded again anyway.
-        sure[i] = !texture.outdated_mask() && memory.IsRangeFromCpu(key.base_page << 12, texture.GetGuestBaseSize()) &&
-                  memory.IsRangeFromCpu(key.mip_page << 12, texture.GetGuestMipsSize());
+        // Data that changes right now is loaded again anyway. A texture that isn't outdated though its pages aren't good any more
+        // is one of the missed changes, so its pages are fetched first.
+        sure[i] = !texture.outdated_mask() && Fetch(memory, key.base_page << 12, texture.GetGuestBaseSize()) &&
+                  Fetch(memory, key.mip_page << 12, texture.GetGuestMipsSize());
         if (sure[i]) {
           cache.CopyTextureForRefresh(texture, card.buffer(), offset);
           sure[i] = cache.ReloadTextureNow(texture);
