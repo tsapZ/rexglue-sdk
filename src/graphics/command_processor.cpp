@@ -716,12 +716,14 @@ uint32_t CommandProcessor::LoadWithGuestEffects(uint32_t address) {
 
 void CommandProcessor::WorkerThreadMain() {
   namespace turns = rex::thread::turns;
-  if (turns::On()) turns::GpuAttach();
   if (!SetupContext()) {
     system::NoteGpuFailed(system::GpuFailure::kStart, "its command processor could not be set up");
     rex::FatalError("Unable to setup command processor internal state");
     return;
   }
+  // Only now: the guest's threads wait for it, and what the renderer can do (ActiveEdramLayout) is known. Before, a slow
+  // start of the graphics card let a game lay out its picture for the smaller EDRAM on one of two linked PCs.
+  if (turns::On()) turns::GpuAttach();
 
   while (worker_running_) {
     while (has_pending_fns_.load(std::memory_order_acquire)) {

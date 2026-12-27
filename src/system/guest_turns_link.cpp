@@ -12,6 +12,7 @@
 #include <thread>
 
 #include <rex/cvar.h>
+#include <rex/graphics/edram_layout.h>
 #include <rex/logging.h>
 #include <rex/platform.h>
 
@@ -250,7 +251,11 @@ GuestTurnsRefusal GuestTurnsLink::Agree(const GuestTurnsSession& session) {
           REXSYS_INFO("guest_turns_link: {} = {} for this session (here it was {})", s.name,
                       ForLog(s.name, now), ForLog(s.name, before));
         }
-        agreed_.push_back({s.name});
+        // Held twice when a PC can't do what the host's value needs.
+        if (std::none_of(agreed_.begin(), agreed_.end(),
+                         [&s](const GuestTurnsSetting& a) { return a.name == s.name; })) {
+          agreed_.push_back({s.name});
+        }
         return true;
       });
   if (refusal) {
@@ -264,16 +269,19 @@ GuestTurnsRefusal GuestTurnsLink::Agree(const GuestTurnsSession& session) {
   return {};
 }
 
-std::string GuestTurnsLink::State() const {
+std::vector<GuestTurnsSetting> GuestTurnsLink::Now() const {
   std::vector<GuestTurnsSetting> now = agreed_;
   for (GuestTurnsSetting& s : now) s.value = rex::cvar::GetFlagByName(s.name);
-  return WriteGuestTurnsState(now);
+  // Not a setting but what came of it: a renderer that couldn't start leaves another one with less room, and the games
+  // lay out their picture by it.
+  if (!now.empty()) now.push_back({"edram_tiles", true, std::to_string(rex::graphics::ActiveEdramLayout().tile_count)});
+  return now;
 }
 
+std::string GuestTurnsLink::State() const { return WriteGuestTurnsState(Now()); }
+
 void GuestTurnsLink::CheckState(std::string_view theirs) {
-  std::vector<GuestTurnsSetting> now = agreed_;
-  for (GuestTurnsSetting& s : now) s.value = rex::cvar::GetFlagByName(s.name);
-  const GuestTurnsRefusal refusal = CompareGuestTurnsState(now, theirs);
+  const GuestTurnsRefusal refusal = CompareGuestTurnsState(Now(), theirs);
   if (!refusal) {
     REXSYS_INFO("guest_turns_link: the settings are the same in both copies");
     return;
@@ -308,6 +316,7 @@ GuestTurnsRefusal AgreeOnGuestTurnsSession(const GuestTurnsSession& session) {
   };
   std::erase_if(used.settings, is_except);
   std::erase_if(used.fixed, is_except);
+  for (GuestTurnsNeed& need : used.needs) std::erase_if(need.without, is_except);
   GuestTurnsLink* link = GuestTurnsLink::Get();
   if (!link) return log({Why::kNobody});
   return log(link->Agree(used));

@@ -82,7 +82,7 @@ constexpr auto kMaxLag = std::chrono::milliseconds(40);
 constexpr uint32_t kReadsPerTurn = 1024;
 constexpr uint32_t kHintsPerTurn = 64;
 constexpr auto kGpuLate = std::chrono::seconds(5);
-constexpr auto kHelperLate = std::chrono::seconds(3);
+constexpr auto kHelperLate = std::chrono::seconds(15);  // the graphics card's setup is one of them
 
 std::atomic<bool> g_on{false};
 

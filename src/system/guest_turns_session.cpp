@@ -5,6 +5,7 @@
  *   f <name> =<value>             a fact
  *   s <name> <c|d> =<value>       the host: a setting, chosen by its player or the default
  *   s <name>                      the guest: a setting it has
+ *   n <name> <0|1>                whether this PC can do what a setting needs
  *   .
  * and, when the other side's part has been read:
  *   ok | no <p|f|s> <name>
@@ -25,7 +26,7 @@ namespace {
 
 using Why = GuestTurnsRefusal::Why;
 
-constexpr std::string_view kHello = "SESSION 1";
+constexpr std::string_view kHello = "SESSION 2";
 constexpr size_t kMostLines = 1024;
 constexpr size_t kLongestName = 64;
 constexpr size_t kLongestValue = 1024;
@@ -87,6 +88,7 @@ std::vector<std::string_view> Words(std::string_view line) {
 struct Theirs {
   std::vector<std::pair<std::string, std::string>> facts;
   std::vector<GuestTurnsSetting> settings;
+  std::vector<std::pair<std::string, bool>> needs;
 };
 
 // The other side's part up to its ".". kNone: read; kGone; else kProtocol.
@@ -113,6 +115,9 @@ Why Read(bool from_host, const GuestTurnsLine& line, Theirs& out) {
       }
     } else if (!from_host && words.size() == 2 && words[0] == "s" && IsName(words[1])) {
       out.settings.push_back({std::string(words[1])});
+      continue;
+    } else if (words.size() == 3 && words[0] == "n" && IsName(words[1]) && (words[2] == "0" || words[2] == "1")) {
+      out.needs.emplace_back(words[1], words[2] == "1");
       continue;
     }
     why = Why::kProtocol;
@@ -142,6 +147,10 @@ GuestTurnsRefusal CompareParts(const GuestTurnsSession& own, const Theirs& their
       return Differs(Why::kFact, own.facts[i].first, own.facts[i].second, theirs.facts[i].second);
     }
   }
+  if (!std::equal(own.needs.begin(), own.needs.end(), theirs.needs.begin(), theirs.needs.end(),
+                  [](const GuestTurnsNeed& a, const auto& b) { return a.name == b.first; })) {
+    return {Why::kProtocol};
+  }
   // The first name by the alphabet that only one of them has: in both copies the same one.
   std::vector<std::string> here, there, only_one;
   for (const GuestTurnsSetting& s : own.settings) here.push_back(s.name);
@@ -163,6 +172,7 @@ GuestTurnsRefusal AgreeOverLine(bool host, const GuestTurnsSession& own, const G
   for (const GuestTurnsSetting& s : own.settings) {
     line.send(host ? "s " + s.name + (s.chosen ? " c " : " d ") + Encode(s.value) : "s " + s.name);
   }
+  for (const GuestTurnsNeed& need : own.needs) line.send("n " + need.name + (need.here ? " 1" : " 0"));
   line.send(".");
 
   Theirs theirs;
@@ -179,6 +189,15 @@ GuestTurnsRefusal AgreeOverLine(bool host, const GuestTurnsSession& own, const G
   }
   if (!refusal) {
     for (const GuestTurnsSetting& s : own.fixed) {
+      if (hold(s)) continue;
+      refusal = {Why::kSetting, s.name};
+      break;
+    }
+  }
+  // Last, over the host's own values.
+  for (size_t i = 0; !refusal && i < own.needs.size(); ++i) {
+    if (own.needs[i].here && theirs.needs[i].second) continue;
+    for (const GuestTurnsSetting& s : own.needs[i].without) {
       if (hold(s)) continue;
       refusal = {Why::kSetting, s.name};
       break;

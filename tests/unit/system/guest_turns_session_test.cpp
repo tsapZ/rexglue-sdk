@@ -116,6 +116,39 @@ TEST_CASE("Guest turns session: both copies hold the host's settings", "[system]
   CHECK(guest.held["free_camera"] == "false c");
 }
 
+TEST_CASE("Guest turns session: what one PC can't do is left out in both", "[system][turns]") {
+  const auto session = [](bool can) {
+    GuestTurnsSession s = Session("english", "false");
+    s.settings.push_back({"scene_size", false, "1280x720"});
+    s.needs.push_back({"large_scene", can, {{"scene_size", true, ""}, {"edram_tile_count", true, "2048"}}});
+    return s;
+  };
+  for (const bool host_can : {false, true}) {
+    for (const bool guest_can : {false, true}) {
+      Copy host = With(session(host_can)), guest = With(session(guest_can));
+      RunBoth(host, guest);
+      CHECK_FALSE(bool(host.result));
+      CHECK_FALSE(bool(guest.result));
+      CHECK(guest.held == host.held);
+      const bool both = host_can && guest_can;
+      CHECK(guest.held["scene_size"] == (both ? "1280x720 d" : " c"));
+      CHECK(guest.held.count("edram_tile_count") == (both ? 0 : 1));
+    }
+  }
+  // Another list: another version of the game.
+  Copy host = With(session(true)), guest = With(Session("english", "false"));
+  guest.session.settings = host.session.settings;
+  RunBoth(host, guest);
+  CHECK(host.result.why == Why::kProtocol);
+  CHECK(guest.result.why == Why::kProtocol);
+  // A value this copy doesn't take.
+  Copy odd = With(session(false)), other = With(session(true));
+  other.refuses = "edram_tile_count";
+  RunBoth(odd, other);
+  CHECK(odd.result.why == Why::kSetting);
+  CHECK(other.result.name == "edram_tile_count");
+}
+
 TEST_CASE("Guest turns session: any text survives as a value", "[system][turns]") {
   const std::string odd = "a b%=\n\t\x01 \xC3\xA4";
   Copy host = With(Session(odd, "")), guest = With(Session("german", "true"));
@@ -161,28 +194,28 @@ TEST_CASE("Guest turns session: a value only one of them takes", "[system][turns
 
 TEST_CASE("Guest turns session: the other copy leaves or talks nonsense", "[system][turns]") {
   CHECK(Against(false, {}).why == Why::kGone);
-  CHECK(Against(false, {"SESSION 1", "f game =A%20Game"}).why == Why::kGone);
+  CHECK(Against(false, {"SESSION 2", "f game =A%20Game"}).why == Why::kGone);
   CHECK(Against(false, {"SESSION 2", ".", "ok"}).why == Why::kProtocol);
   const std::string game = "f game =A%20Game", disc = "f disc =00112233";
   const std::string language = "s language c =english", cheat = "s cheat_a d =false";
-  CHECK_FALSE(bool(Against(false, {"SESSION 1", game, disc, language, cheat, ".", "ok"})));
-  CHECK(Against(false, {"SESSION 1", game, disc, language, cheat, "."}).why == Why::kGone);
-  CHECK(Against(false, {"SESSION 1", game, disc, language, cheat, ".", "what"}).why ==
+  CHECK_FALSE(bool(Against(false, {"SESSION 2", game, disc, language, cheat, ".", "ok"})));
+  CHECK(Against(false, {"SESSION 2", game, disc, language, cheat, "."}).why == Why::kGone);
+  CHECK(Against(false, {"SESSION 2", game, disc, language, cheat, ".", "what"}).why ==
         Why::kProtocol);
   // Not a setting's name, a broken value, a zero byte, no value.
   for (const char* bad : {"s ../x c =1", "s cheat_a c =%4", "s cheat_a c =%G1", "s cheat_a c =%00",
                           "s cheat_a c 1", "s cheat_a", "x", ""}) {
     INFO(bad);
-    CHECK(Against(false, {"SESSION 1", game, disc, language, bad, ".", "ok"}).why ==
+    CHECK(Against(false, {"SESSION 2", game, disc, language, bad, ".", "ok"}).why ==
           Why::kProtocol);
   }
   // Twice the same one.
-  CHECK(Against(false, {"SESSION 1", game, disc, language, language, cheat, ".", "ok"}).why ==
+  CHECK(Against(false, {"SESSION 2", game, disc, language, language, cheat, ".", "ok"}).why ==
         Why::kSetting);
-  CHECK(Against(false, std::vector<std::string>(5000, "SESSION 1")).why == Why::kProtocol);
+  CHECK(Against(false, std::vector<std::string>(5000, "SESSION 2")).why == Why::kProtocol);
   // The guest has no say in the values.
-  CHECK(Against(true, {"SESSION 1", game, disc, language, cheat, ".", "ok"}).why == Why::kProtocol);
-  CHECK_FALSE(bool(Against(true, {"SESSION 1", game, disc, "s language", "s cheat_a", ".", "ok"})));
+  CHECK(Against(true, {"SESSION 2", game, disc, language, cheat, ".", "ok"}).why == Why::kProtocol);
+  CHECK_FALSE(bool(Against(true, {"SESSION 2", game, disc, "s language", "s cheat_a", ".", "ok"})));
 }
 
 TEST_CASE("Guest turns session: the guest's values are not sent", "[system][turns]") {

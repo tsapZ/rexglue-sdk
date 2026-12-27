@@ -28,6 +28,14 @@ struct GuestTurnsSetting {
   std::string value;
 };
 
+// What a setting needs from both PCs (a larger 3D scene: a renderer that has room for it). When one of
+// them can't do it, both copies take `without` instead of the host's values.
+struct GuestTurnsNeed {
+  std::string name;
+  bool here = false;
+  std::vector<GuestTurnsSetting> without;
+};
+
 struct GuestTurnsSession {
   // What can only be compared (name and value): the game, its version, the disc, the save. In both
   // copies the same names in the same order.
@@ -37,6 +45,8 @@ struct GuestTurnsSession {
   std::vector<GuestTurnsSetting> settings;
   // Settings with one value in every linked session, whatever either player has.
   std::vector<GuestTurnsSetting> fixed;
+  // In both copies the same names in the same order.
+  std::vector<GuestTurnsNeed> needs;
 };
 
 struct GuestTurnsRefusal {

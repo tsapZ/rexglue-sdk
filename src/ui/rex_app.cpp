@@ -191,6 +191,12 @@ bool ReXApp::SetupEnvironment() {
   log_sink_ = std::make_shared<rex::LogCaptureSink>();
   rex::AddSink(log_sink_);
 
+  // Before the game loads its plugin, or asks which one it will be: the Native renderer is left out after a failed start.
+  if (!resolved_defaults_.user_data_root.empty()) {
+    rex::system::SetGpuStartGuardFile(resolved_defaults_.user_data_root / "native_renderer.txt",
+                                      REXGLUE_BUILD_STAMP);
+  }
+
   OnPostInitLogging();
 
   // LoadConfig ran before the log file existed: what it found wrong with the file goes in now.
@@ -330,11 +336,6 @@ bool ReXApp::SetupPresentation() {
   config_.input_factory = REX_INPUT_BACKEND(rex::input::CreateDefaultInputSystem);
   config_.kernel_init = rex::kernel::InitializeKernel;
 
-  // Before the game loads its plugin: the Native renderer is left out after a failed start.
-  if (!resolved_defaults_.user_data_root.empty()) {
-    rex::system::SetGpuStartGuardFile(resolved_defaults_.user_data_root / "native_renderer.txt",
-                                      REXGLUE_BUILD_STAMP);
-  }
 #if REX_HAS_VULKAN
   rex::system::SetGpuDeviceCheck(rex::ui::vulkan::CreateProviderAhead);
 #endif

@@ -59,6 +59,8 @@ class GuestTurnsLink {
   std::string in_;
   double waited_ = 0;
   std::vector<GuestTurnsSetting> agreed_;
+  // Their values now, and what else must be the same in both copies.
+  std::vector<GuestTurnsSetting> Now() const;
 };
 
 }  // namespace rex::system
