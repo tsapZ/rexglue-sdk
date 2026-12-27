@@ -12,7 +12,8 @@
 
 using rex::system::GpuFailure;
 using rex::system::GpuStartGuard;
-using rex::system::IsGraphicsCrash;
+using rex::system::CrashPlace;
+using rex::system::WhoseCrash;
 using rex::system::kProgramModule;
 
 namespace {
@@ -59,7 +60,7 @@ TEST_CASE("start guard: a normal session leaves nothing behind", "[gpu_start_gua
   guard.Starting();
   CHECK(std::filesystem::exists(file.path));
   guard.Running();
-  guard.Closed();
+  guard.Closed(true);
   CHECK_FALSE(std::filesystem::exists(file.path));
 }
 
@@ -87,7 +88,7 @@ TEST_CASE("start guard: Automatic stays off in this build and says so once", "[g
 TEST_CASE("start guard: a good session forgets the failures", "[gpu_start_guard]") {
   TempFile file;
   FailedStart(file);
-  Playing(file, "build 2").Closed();
+  Playing(file, "build 2").Closed(true);
   CHECK_FALSE(std::filesystem::exists(file.path));
   FailedStart(file, "build 2");
   CHECK_FALSE(Skips(file, kAutomatic, "build 3"));
@@ -96,10 +97,16 @@ TEST_CASE("start guard: a good session forgets the failures", "[gpu_start_guard]
   {
     GpuStartGuard closed_early = Start(file, "build 3");
     closed_early.Starting();
-    closed_early.Closed();
+    closed_early.Closed(false);
   }
   CHECK_FALSE(Skips(file, kAutomatic, "build 3"));
-  FailedStart(file, "build 3");
+  // Closed after a while of a black window: the renderer's.
+  {
+    GpuStartGuard black = Start(file, "build 3");
+    black.Starting();
+    black.Closed(true);
+  }
+  CHECK(Start(file, "build 3").failure() == GpuFailure::kNoPicture);
   CHECK(Skips(file, kAutomatic, "build 4"));
 }
 
@@ -156,7 +163,7 @@ TEST_CASE("start guard: the graphics card does not answer", "[gpu_start_guard]")
   {
     GpuStartGuard closed = Playing(file);
     closed.Answering(false);
-    closed.Closed();
+    closed.Closed(true);
   }
   CHECK(Skips(file));
   std::filesystem::remove(file.path);
@@ -176,8 +183,8 @@ TEST_CASE("start guard: a lost device and what follows it count once", "[gpu_sta
     GpuStartGuard lost = Playing(file);
     lost.Failed(GpuFailure::kDeviceLost, "lost");
     // The program ends with abort(), and the crash handler sees that too.
-    lost.Crashed(true);
-    lost.Closed();
+    lost.Crashed(CrashPlace::kGraphics);
+    lost.Closed(true);
   }
   CHECK(Start(file).failure() == GpuFailure::kDeviceLost);
   CHECK(Skips(file));
@@ -186,15 +193,26 @@ TEST_CASE("start guard: a lost device and what follows it count once", "[gpu_sta
 
 TEST_CASE("start guard: only crashes in the graphics code count", "[gpu_start_guard]") {
   TempFile file;
-  Playing(file).Crashed(false);
+  Playing(file).Crashed(CrashPlace::kProgram);
   CHECK_FALSE(Skips(file));
   {
     GpuStartGuard loading = Start(file);
     loading.Starting();
-    loading.Crashed(false);
+    loading.Crashed(CrashPlace::kProgram);
   }
   CHECK_FALSE(Skips(file));
-  Playing(file).Crashed(true);
+  // Nobody knows whose: while playing it says nothing, before the first picture it counts.
+  Playing(file).Crashed(CrashPlace::kUnknown);
+  CHECK_FALSE(Skips(file));
+  {
+    GpuStartGuard loading = Start(file);
+    loading.Starting();
+    loading.Crashed(CrashPlace::kUnknown);
+  }
+  CHECK(Start(file).failure() == GpuFailure::kNoPicture);
+  CHECK(Skips(file));
+  std::filesystem::remove(file.path);
+  Playing(file).Crashed(CrashPlace::kGraphics);
   CHECK(Start(file).failure() == GpuFailure::kCrash);
   CHECK(Skips(file));
 }
@@ -245,7 +263,10 @@ TEST_CASE("start guard: a broken file and one of an older build", "[gpu_start_gu
 
 TEST_CASE("start guard: whose crash it is", "[gpu_start_guard]") {
   const std::string program(kProgramModule);
-  const auto graphics = [](std::vector<std::string> modules) { return IsGraphicsCrash(modules); };
+  const auto graphics = [](std::vector<std::string> modules) {
+    return WhoseCrash(modules) == CrashPlace::kGraphics;
+  };
+  const auto place = [](std::vector<std::string> modules) { return WhoseCrash(modules); };
   // In the plugin, in the driver called by it, on a thread of the driver's own, and in an overlay's
   // hook on the way to the driver.
   CHECK(graphics({"rexgpu-native.dll", "rexruntime.dll", "KERNEL32.DLL", "ntdll.dll"}));
@@ -257,9 +278,11 @@ TEST_CASE("start guard: whose crash it is", "[gpu_start_guard]") {
   // An abort in the runtime that the plugin asked for.
   CHECK(graphics({"ucrtbase.dll", "rexruntime.dll", "rexgpu-native.dll"}));
   // The game's code, also when the renderer's thread called it (an interrupt), and the menus.
-  CHECK_FALSE(graphics({program, "rexruntime.dll", "KERNEL32.DLL"}));
-  CHECK_FALSE(graphics({"rexruntime.dll", program}));
-  CHECK_FALSE(graphics({program, "rexgpu-native.dll", "rexruntime.dll"}));
-  CHECK_FALSE(graphics({"ntdll.dll", "KERNEL32.DLL"}));
-  CHECK_FALSE(graphics({}));
+  CHECK(place({program, "rexruntime.dll", "KERNEL32.DLL"}) == CrashPlace::kProgram);
+  CHECK(place({"ntdll.dll", "ucrtbase.dll", "rexruntime.dll", program}) == CrashPlace::kProgram);
+  CHECK(place({program, "rexgpu-native.dll", "rexruntime.dll"}) == CrashPlace::kProgram);
+  // An overlay at the first present, on the window's thread, and chains that say nothing.
+  CHECK(place({"someoverlay.dll", "rexruntime.dll", program}) == CrashPlace::kUnknown);
+  CHECK(place({"ntdll.dll", "KERNEL32.DLL"}) == CrashPlace::kUnknown);
+  CHECK(place({}) == CrashPlace::kUnknown);
 }

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
@@ -33,6 +34,9 @@ namespace {
 
 constexpr std::string_view kGuardedPlugin = "native";
 constexpr std::string_view kFileVersion = "v2";
+// The first pictures come within seconds of the game's launch; someone who closes the window after
+// this long without them had a black one.
+constexpr std::chrono::seconds kPictureWait{30};
 
 }  // namespace
 
@@ -174,22 +178,25 @@ void GpuStartGuard::Failed(GpuFailure failure, std::string_view reason) {
   }
 }
 
-void GpuStartGuard::Crashed(bool in_graphics) {
-  if (in_graphics) {
+void GpuStartGuard::Crashed(CrashPlace place) {
+  if (place == CrashPlace::kGraphics) {
     Failed(GpuFailure::kCrash, "the game crashed in the graphics code");
-  } else if (phase_ == Phase::kStarting || phase_ == Phase::kNoAnswer) {
-    // It would look like a start without a picture.
+  } else if (place == CrashPlace::kProgram &&
+             (phase_ == Phase::kStarting || phase_ == Phase::kNoAnswer)) {
+    // It would look like a start without a picture. An unknown place stays one.
     Store(Phase::kIdle);
   }
 }
 
-void GpuStartGuard::Closed() {
+void GpuStartGuard::Closed(bool waited) {
   // Closed while the graphics card did not answer: the player gave up on it, that counts.
   if (phase_ == Phase::kRunning) {
     failures_ = 0;
     Store(Phase::kIdle);
+  } else if (phase_ == Phase::kStarting && waited) {
+    Failed(GpuFailure::kNoPicture, "the window stayed without a picture until it was closed");
   } else if (phase_ == Phase::kStarting) {
-    // Closed before the first picture, by the player: says nothing about the renderer.
+    // Closed right away, by the player: says nothing about the renderer.
     Store(Phase::kIdle);
   }
 }
@@ -203,27 +210,37 @@ bool GpuStartGuard::TakeNote() {
   return true;
 }
 
-bool IsGraphicsCrash(std::span<const std::string> modules) {
+CrashPlace WhoseCrash(std::span<const std::string> modules) {
   // Vulkan drivers by the names their files begin with: AMD, Nvidia (and its shader compiler),
   // Intel (the same), Mesa and SwiftShader.
   constexpr std::string_view kGraphics[] = {
       "rexgpu-native", "librexgpu-native", "vulkan-1",  "libvulkan",
       "amdvlk",        "nvoglv",           "nvgpucomp", "igvk",
       "igc",           "libnvidia",        "libglx_nv", "vk_swiftshader"};
+  // Called from everywhere: Windows' and Linux' own, the C and C++ runtimes, ours.
+  constexpr std::string_view kNeutral[] = {
+      "ntdll",     "kernel32", "kernelbase", "ucrtbase", "vcruntime", "msvcp",  "msvcrt",
+      "user32",    "win32u",   "gdi32",      "combase",  "rpcrt4",    "sechost", "dxgi",
+      "rexruntime", "librexruntime", "rexgpu", "librexgpu", "sdl", "libsdl", "libc.",
+      "libm.",     "libstdc++", "libgcc",   "libpthread", "ld-linux", "linux-vdso"};
+  bool foreign = false;
   for (const std::string& module : modules) {
     if (module == kProgramModule) {
-      return false;
+      return foreign ? CrashPlace::kUnknown : CrashPlace::kProgram;
     }
     std::string name = module;
     std::transform(name.begin(), name.end(), name.begin(),
                    [](unsigned char c) { return char(std::tolower(c)); });
     for (std::string_view graphics : kGraphics) {
       if (name.starts_with(graphics)) {
-        return true;
+        return CrashPlace::kGraphics;
       }
     }
+    foreign |= std::none_of(std::begin(kNeutral), std::end(kNeutral), [&](std::string_view own) {
+      return name.starts_with(own);
+    });
   }
-  return false;
+  return CrashPlace::kUnknown;
 }
 
 namespace {
@@ -237,6 +254,7 @@ std::string g_plugin;
 // Native was asked for and left out of this start.
 std::optional<GpuFallback> g_fallback;
 bool g_crashed = false;
+std::optional<std::chrono::steady_clock::time_point> g_launched;
 
 // With g_mutex held. The program's "Automatic" asks for the plugin without these settings saying
 // so.
@@ -333,6 +351,11 @@ void NoteGpuStarting() {
   }
 }
 
+void NoteGpuGameLaunched() {
+  std::lock_guard lock(g_mutex);
+  g_launched = std::chrono::steady_clock::now();
+}
+
 void NoteGpuRunning() {
   std::lock_guard lock(g_mutex);
   if (GpuStartGuard* const guard = ActiveGuard()) {
@@ -364,17 +387,19 @@ void NoteGpuCrash(std::span<const std::string> modules) {
     return;
   }
   if (GpuStartGuard* const guard = ActiveGuard()) {
-    const bool in_graphics = IsGraphicsCrash(modules);
-    guard->Crashed(in_graphics);
+    const CrashPlace place = WhoseCrash(modules);
+    guard->Crashed(place);
     REXSYS_ERROR("The crash was {} the Native renderer or its driver",
-                 in_graphics ? "in" : "not in");
+                 place == CrashPlace::kGraphics  ? "in"
+                 : place == CrashPlace::kProgram ? "not in"
+                                                 : "maybe in");
   }
 }
 
 void NoteGpuClosed() {
   std::lock_guard lock(g_mutex);
   if (GpuStartGuard* const guard = ActiveGuard()) {
-    guard->Closed();
+    guard->Closed(g_launched && std::chrono::steady_clock::now() - *g_launched > kPictureWait);
   }
 }
 

@@ -56,11 +56,37 @@ namespace {
 // CreateProviderAhead's, until Create takes it. A plain pointer: left over (the plugin's file is
 // broken), it must not be destroyed at exit, after the parts of the program it needs.
 VulkanProvider* g_ahead = nullptr;
+
+// What NativeCommandProcessor::SetupContext refuses to start without. Asked before the plugin is
+// loaded: there it could only end the program, here the other renderer runs in the same start.
+// Drivers below Vulkan 1.3 fail it.
+bool HasWhatNativeNeeds(const VulkanProvider& provider) {
+  const VulkanDevice* const device = provider.vulkan_device();
+  if (!device || !device->properties().dynamicRendering ||
+      !device->properties().shaderStorageImageExtendedFormats) {
+    REXLOG_WARN("The Vulkan driver has no dynamic rendering or extended storage image formats");
+    return false;
+  }
+  constexpr VkFormatFeatureFlags kDepthUse =
+      VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT;
+  VkFormatProperties depth{};
+  device->vulkan_instance()->functions().vkGetPhysicalDeviceFormatProperties(
+      device->physical_device(), VK_FORMAT_D32_SFLOAT_S8_UINT, &depth);
+  if ((depth.optimalTilingFeatures & kDepthUse) != kDepthUse) {
+    REXLOG_WARN("The Vulkan driver can't sample D32_SFLOAT_S8_UINT");
+    return false;
+  }
+  return true;
+}
 }  // namespace
 
 bool CreateProviderAhead() {
   if (!g_ahead) {
-    g_ahead = VulkanProvider::CreateNew(true, true).release();
+    std::unique_ptr<VulkanProvider> provider = VulkanProvider::CreateNew(true, true);
+    if (!provider || !HasWhatNativeNeeds(*provider)) {
+      return false;
+    }
+    g_ahead = provider.release();
   }
   return g_ahead != nullptr;
 }

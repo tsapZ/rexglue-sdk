@@ -6246,8 +6246,13 @@ void NativeCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t width,
                                    .count());
   }
   const bool fresh = ready && presented_ && presented_->TakeResolvedOutput();
-  if (ready && presented_ && started_frames_ < kStartedFrames && ++started_frames_ == kStartedFrames) {
-    system::NoteGpuRunning();
+  if (ready && presented_ && started_frames_ <= kStartedFrames) {
+    started_frames_ += started_frames_ < kStartedFrames;
+    // Frames made are not frames seen: the window may refuse every one of them.
+    if (started_frames_ == kStartedFrames && presenter->painted_frames() >= kStartedFrames) {
+      ++started_frames_;
+      system::NoteGpuRunning();
+    }
   }
   if (fail_test_) {
     RunFailTest();
