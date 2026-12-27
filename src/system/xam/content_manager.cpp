@@ -123,12 +123,13 @@ std::string PackageId(const std::filesystem::path& relative_package_path) {
 std::atomic<uint32_t> saves_kept{0};
 std::atomic<uint32_t> saves_failed_in_row{0};
 std::atomic<uint32_t> saves_last_error{0};
+std::atomic<uint32_t> saves_incomplete{0};
 
 }  // namespace
 
 SaveCounts save_counts() {
   return {saves_kept.load(std::memory_order_relaxed), saves_failed_in_row.load(std::memory_order_relaxed),
-          saves_last_error.load(std::memory_order_relaxed)};
+          saves_last_error.load(std::memory_order_relaxed), saves_incomplete.load(std::memory_order_relaxed)};
 }
 
 void CountSave(uint32_t error) {
@@ -141,6 +142,9 @@ void CountSave(uint32_t error) {
   } else {
     saves_last_error.store(error, std::memory_order_relaxed);
     saves_failed_in_row.fetch_add(1, std::memory_order_relaxed);
+    if (error == X_ERROR_DISK_FULL) {
+      saves_incomplete.fetch_add(1, std::memory_order_relaxed);
+    }
   }
 }
 

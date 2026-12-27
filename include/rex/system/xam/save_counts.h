@@ -17,6 +17,8 @@ struct SaveCounts {
   uint32_t kept = 0;           // made or opened
   uint32_t failed_in_row = 0;  // tried and failed since the last one that worked
   uint32_t last_error = 0;     // of the last failed one, an X_ERROR_*
+  uint32_t incomplete = 0;     // closed with a part missing, since the start: the disk was full. A save that works ends the row
+                               // above, also that of another slot, so only this one shows each of them
 };
 
 // Any thread, cheap enough for every frame.

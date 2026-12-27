@@ -13,6 +13,7 @@
 #include <catch2/generators/catch_generators.hpp>
 
 #include <rex/system/xam/content_manager.h>
+#include <rex/system/xam/save_counts.h>
 
 using rex::X_RESULT;  // the error macros name it without rex::
 using namespace rex::system;
@@ -167,6 +168,29 @@ TEST_CASE("What a power cut leaves of a save never costs the last good one", "[c
     CHECK(Text(backup / "previous" / id / "package" / "save.dat") == "good");
     CHECK(fs::is_empty(backup / "pending"));
   }
+}
+
+TEST_CASE("A save that was not written completely stays counted when another one works", "[content_replace]") {
+  Root root;
+  ContentManager manager(nullptr, root.path);
+  const SaveCounts before = save_counts();
+  CountSave(X_ERROR_DISK_FULL);
+  CHECK(save_counts().incomplete == before.incomplete + 1);
+  CHECK(save_counts().failed_in_row == before.failed_in_row + 1);
+
+  // The next slot is made and written whole.
+  Write(Package(root.path) / "save.dat", "old");
+  REQUIRE(manager.ReplaceContent("save", kXuid, Slot()) == X_ERROR_SUCCESS);
+  Write(Package(root.path) / "save.dat", "new");
+  CountSave(X_ERROR_SUCCESS);
+  manager.EndReplacement("save", true);
+  CHECK(save_counts().failed_in_row == 0);
+  CHECK(save_counts().incomplete == before.incomplete + 1);
+
+  // One that couldn't be made at all is no incomplete one: the old save is still there whole.
+  CountSave(X_ERROR_ACCESS_DENIED);
+  CHECK(save_counts().incomplete == before.incomplete + 1);
+  CHECK(save_counts().failed_in_row == 1);
 }
 
 TEST_CASE("A folder that is not there is no save, not an unreadable one", "[content_replace]") {
