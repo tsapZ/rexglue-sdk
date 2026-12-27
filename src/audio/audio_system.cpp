@@ -35,6 +35,10 @@ REXCVAR_DEFINE_BOOL(audio_even_pace, true, "Audio",
                     "Spread the game's sound mixing out evenly when the sound output takes a lot at once (off: a buzz "
                     "or slow, choppy sound on some outputs)");
 
+REXCVAR_DEFINE_BOOL(audio_skip_repeats, true, "Audio",
+                    "Leave out the sound a game plays a second time because its own mixer came too late on a slow or "
+                    "busy processor (off: it sounds stretched there); only with audio_even_pace");
+
 // As with normal Microsoft, there are like twelve different ways to access
 // the audio APIs. Early games use XMA*() methods almost exclusively to touch
 // decoders. Later games use XAudio*() and direct memory writes to the XMA
@@ -52,11 +56,23 @@ namespace rex::audio {
 namespace {
 constexpr std::chrono::milliseconds kWorkerShutdownTimeout{500};
 
+// What a title hands over at a time: 256 samples of 6 channels, 32 bits each.
+constexpr size_t kBlockBytes = 256 * 6 * sizeof(float);
+
+// Laps of the title's mix ring a minute from which the log says so. A few happen on a fast PC too.
+constexpr uint32_t kRepeatLapsToLog = 5;
+
 // The frames a client may queue: the audio_maxqframes setting, or more if the output asks for more
 // at a time (AudioDriver::wanted_queued_frames), at most `cap` (kMaximumQueuedFrames).
 uint32_t QueuedFramesFor(uint32_t setting, const AudioDriver* driver, size_t cap) {
   const uint32_t wanted = driver ? driver->wanted_queued_frames() : 0;
   return std::min(static_cast<uint32_t>(cap), std::max(setting, wanted));
+}
+
+// Only with the even pace: a block left out makes room for the next one at once, and without the pace a title whose mixer
+// stands still would be called without a pause.
+bool SkipRepeats() {
+  return REXCVAR_GET(audio_skip_repeats) && REXCVAR_GET(audio_even_pace);
 }
 }  // namespace
 
@@ -118,12 +134,13 @@ void AudioSystem::WorkerThreadMain() {
 
   // How long the guest's mixer takes for one block of sound (256 samples at 48 kHz, 5.33 ms of playing time). The
   // endpoint's gaps alone (sdl_audio_driver.cpp) don't show a mixer that is only just fast enough, which stutters as
-  // soon as something else needs the CPU (Core of Light #275, x86 translated on an ARM handheld).
+  // soon as something else needs the CPU (Core of Light #275, x86 translated on an ARM handheld). This is XAudio2's part
+  // alone: FMOD mixes on a thread of its own, and whether that one keeps up shows in the repeated blocks (RingRepeat).
   using MixClock = std::chrono::steady_clock;
   constexpr double kBlockMs = 256.0 * 1000.0 / 48000.0;
   double mix_ms_sum = 0, mix_ms_worst = 0;
   uint32_t mix_blocks = 0, mix_slow = 0;
-  bool mix_logged = false;
+  bool mix_logged = false, repeats_logged = false;
   MixClock::time_point mix_since = MixClock::now();
   CallbackPace pace[kMaximumClientCount];
 
@@ -200,6 +217,14 @@ void AudioSystem::WorkerThreadMain() {
             REXAPU_INFO("audio: the game's mixer took {:.2f} ms per block of {:.2f} ms on average in the last minute, "
                         "{:.1f} ms at worst, {} of {} blocks took longer than they play",
                         mix_ms_sum / mix_blocks, kBlockMs, mix_ms_worst, mix_slow, mix_blocks);
+          }
+          const uint32_t repeated = blocks_repeated_.exchange(0), submitted = blocks_submitted_.exchange(0);
+          const uint32_t laps = repeated / RingRepeat::kRingBlocks;
+          if (!repeats_logged || laps >= kRepeatLapsToLog) {
+            repeats_logged = true;
+            REXAPU_INFO("audio: the game's own mixing thread came too late {} times in the last minute ({} of {} blocks "
+                        "were sound it had played before, {})",
+                        laps, repeated, submitted, SkipRepeats() ? "left out" : "played again");
           }
           mix_ms_sum = mix_ms_worst = 0;
           mix_blocks = mix_slow = 0;
@@ -336,6 +361,15 @@ void AudioSystem::SubmitFrame(size_t index, uint32_t samples_ptr) {
   auto global_lock = global_critical_region_.Acquire();
   assert_true(index < kMaximumClientCount);
   assert_true(clients_[index].driver != NULL);
+  ++blocks_submitted_;
+  if (ring_repeats_[index].Old(memory()->TranslateVirtual(samples_ptr), kBlockBytes)) {
+    ++blocks_repeated_;
+    if (SkipRepeats()) {
+      // The place in the queue is free again, as if the output had played it.
+      client_semaphores_[index]->Release(1, nullptr);
+      return;
+    }
+  }
   (clients_[index].driver)->SubmitFrame(samples_ptr);
 }
 
@@ -347,6 +381,7 @@ void AudioSystem::UnregisterClient(size_t index) {
   DestroyDriver(clients_[index].driver);
   memory()->SystemHeapFree(clients_[index].wrapped_callback_arg);
   clients_[index] = {nullptr, 0, 0, 0, false};
+  ring_repeats_[index].Reset();
 
   // Drain the semaphore of its count.
   auto client_semaphore = client_semaphores_[index].get();

@@ -14,6 +14,7 @@
 #include <atomic>
 #include <queue>
 
+#include <rex/audio/ring_repeat.h>
 #include <rex/kernel.h>
 #include <rex/memory.h>
 #include <rex/system/interfaces/audio.h>
@@ -87,6 +88,12 @@ class AudioSystem : public system::IAudioSystem {
   } clients_[kMaximumClientCount];
 
   int FindFreeClient();
+
+  // The blocks each client's title has handed over, for those its mix ring plays again; guarded by the global critical
+  // region, as the clients are. The counts are for the worker's line in the log.
+  RingRepeat ring_repeats_[kMaximumClientCount];
+  std::atomic<uint32_t> blocks_submitted_{0};
+  std::atomic<uint32_t> blocks_repeated_{0};
 
   std::unique_ptr<rex::thread::Semaphore> client_semaphores_[kMaximumClientCount];
   // Event is always there in case we have no clients.

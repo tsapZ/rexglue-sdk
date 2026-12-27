@@ -3,6 +3,7 @@
 add_executable(unit_tests
     test_memory.cpp
     audio/callback_pace_test.cpp
+    audio/ring_repeat_test.cpp
     memory/heap_allocation_test.cpp
     memory/copy_and_swap_test.cpp
     memory/physical_release_race_test.cpp
