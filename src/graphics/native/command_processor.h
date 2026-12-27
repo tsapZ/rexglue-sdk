@@ -30,6 +30,7 @@
 #include "draw_pass.h"
 #include "draw_profile.h"
 #include "draw_recorder.h"
+#include "fence_watcher.h"
 #include "gpu_pass_timer.h"
 #include "image_readback.h"
 #include "index_cache.h"
@@ -274,7 +275,9 @@ class NativeCommandProcessor : public CommandProcessor {
   // memory, waiting for the GPU.
   bool ReadBackMemexport(std::span<const draw_util::MemExportRange> ranges);
   bool ReadBackMemexportFast(std::span<const draw_util::MemExportRange> ranges);
-  uint64_t PollCompletedSubmission() const;
+  uint64_t PollCompletedSubmission();
+  // vkGetFenceStatus, its time counted: some drivers wait for the GPU in it.
+  VkResult AskFence(VkFence fence);
   void DestroyMemexportReadbacks();
   bool RenderGuestOutput(ui::Presenter::GuestOutputRefreshContext& context, VkExtent2D extent,
                          uint32_t frontbuffer_address);
@@ -294,6 +297,8 @@ class NativeCommandProcessor : public CommandProcessor {
     // Signaled by the sparse binds this slot's submission waits for.
     VkSemaphore sparse_bind_semaphore = VK_NULL_HANDLE;
     bool submitted = false;
+    // The fence watcher waits for this submission's fence.
+    bool watched = false;
     uint64_t submission = 0;
     std::vector<FrameCommand> commands;
     std::vector<DrawPass> passes;
@@ -482,6 +487,8 @@ class NativeCommandProcessor : public CommandProcessor {
     // acquire wait, and synchronous resolve captures (guest CPU reads of GPU-resolved memory).
     uint64_t fence_blocks = 0;
     uint64_t fence_wait_us = 0;
+    // Time in vkGetFenceStatus, which should be next to none.
+    uint64_t fence_poll_ns = 0;
     uint64_t resolve_captures = 0;
     // Command processor thread wall time in IssueDraw, RecordPending and the presenter's guest
     // output refresh. The draws are summed in nanoseconds: thousands of them per frame take a
@@ -588,6 +595,7 @@ class NativeCommandProcessor : public CommandProcessor {
   std::optional<std::chrono::steady_clock::time_point> last_swap_time_;
   // Records nothing while debug_stats_enabled_ is false.
   GpuPassTimer gpu_pass_timer_;
+  FenceWatcher fence_watcher_;
   static_assert(GpuPassTimer::kSlotCount == kMaxFramesInFlight);
   // Vertex/pixel shader hash pairs whose memexport draws were logged once.
   std::unordered_set<uint64_t> logged_memexport_shaders_;
