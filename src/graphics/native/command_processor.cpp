@@ -115,6 +115,12 @@ REXCVAR_DEFINE_BOOL(native_check_kept_state, false, "GPU/Native",
                     "Debugging: build the state a draw keeps from the one before it anyway, and "
                     "log where the two differ")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+// Reading a resolve back asks which submissions are done. Mesa Turnip answers only once they are,
+// so the processor and the GPU worked in turns instead of side by side.
+REXCVAR_DEFINE_BOOL(native_fence_thread, REX_PLATFORM_ANDROID ? true : false, "GPU/Native",
+                    "Wait for the submissions' fences on a thread of its own and only read there "
+                    "how far the GPU is (for drivers that block in vkGetFenceStatus)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DECLARE(bool, present_use_actual_aspect);
 REXCVAR_DECLARE(bool, readback_memexport_fast);
 REXCVAR_DECLARE(std::string, readback_resolve_addresses);
@@ -576,6 +582,7 @@ void NativeCommandProcessor::FrameStats::Add(const FrameStats& other) {
   memexport_full += other.memexport_full;
   fence_blocks += other.fence_blocks;
   fence_wait_us += other.fence_wait_us;
+  fence_poll_ns += other.fence_poll_ns;
   resolve_captures += other.resolve_captures;
   draw_ns += other.draw_ns;
   record_us += other.record_us;
@@ -756,13 +763,15 @@ void NativeCommandProcessor::LogDrawCost(const FrameStats& stats, uint64_t frame
       frame_ms - double(stats.draw_ns) / 1e6 / frames - swap_ms - ring_ms - packet_ms;
   REXGPU_INFO(
       "Native Vulkan cost (frame {}): {:.2f} ms per frame = draws {:.2f} + copies {:.2f} + swap "
-      "{:.2f} (recording {:.2f}, submit {:.2f}, fence {:.2f}) + packets {:.2f} + waiting for "
+      "{:.2f} (recording {:.2f}, submit {:.2f}, fence {:.2f}; asking fences {:.2f}) + packets "
+      "{:.2f} + waiting for "
       "commands {:.2f} + waiting in packets {:.2f}; {:.0f} draws per frame, "
-      "ns per draw: shaders {:.0f}, state {:.0f}, textures {:.0f}, viewport {:.0f}, indices {:.0f}, "
+      "ns per draw: shaders {:.0f}, state {:.0f}, textures {:.0f}, viewport {:.0f}, indices "
+      "{:.0f}, "
       "vertices {:.0f}, targets {:.0f}, constants {:.0f}, pass {:.0f}, texture sets {:.0f}, "
       "pipeline {:.0f}, queue {:.0f}, recording {:.0f}",
-      frame, frame_ms, issue_ms, copy_ms, swap_ms, record_ms, submit_ms, fence_ms, parse_ms,
-      ring_ms, packet_ms, draws / frames,
+      frame, frame_ms, issue_ms, copy_ms, swap_ms, record_ms, submit_ms, fence_ms,
+      double(stats.fence_poll_ns) / 1e6 / frames, parse_ms, ring_ms, packet_ms, draws / frames,
       section(DrawSection::kShaders), section(DrawSection::kState), section(DrawSection::kTextures),
       section(DrawSection::kViewport), section(DrawSection::kIndices),
       section(DrawSection::kVertices), section(DrawSection::kTargets),
@@ -967,6 +976,7 @@ void NativeCommandProcessor::ShutdownContext() {
     vma_allocator_ = VK_NULL_HANDLE;
   }
   gpu_pass_timer_.Shutdown();
+  fence_watcher_.Stop();
   for (auto& frame : frames_) {
     vk.vkDestroyFence(device, frame.fence, nullptr);
     vk.vkDestroySemaphore(device, frame.sparse_bind_semaphore, nullptr);
@@ -4200,20 +4210,30 @@ bool NativeCommandProcessor::CaptureResolveImage(ColorImage& image, VkOffset2D s
   return true;
 }
 
-uint64_t NativeCommandProcessor::PollCompletedSubmission() const {
+uint64_t NativeCommandProcessor::PollCompletedSubmission() {
   uint64_t completed = clock_.retired;
   if (!vulkan_device_) {
     return completed;
   }
-  const auto& vk = vulkan_device_->functions();
-  const VkDevice device = vulkan_device_->device();
+  if (fence_watcher_.running() && REXCVAR_GET(native_fence_thread)) {
+    return std::max(completed, fence_watcher_.completed());
+  }
   for (const auto& frame : frames_) {
-    if (frame.submitted && frame.submission > completed &&
-        vk.vkGetFenceStatus(device, frame.fence) == VK_SUCCESS) {
+    if (frame.submitted && frame.submission > completed && AskFence(frame.fence) == VK_SUCCESS) {
       completed = frame.submission;
     }
   }
   return completed;
+}
+
+VkResult NativeCommandProcessor::AskFence(VkFence fence) {
+  const auto start = std::chrono::steady_clock::now();
+  const VkResult result =
+      vulkan_device_->functions().vkGetFenceStatus(vulkan_device_->device(), fence);
+  stats_.fence_poll_ns += uint64_t(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start)
+          .count());
+  return result;
 }
 
 void NativeCommandProcessor::DestroyMemexportSlot(MemexportReadbackSlot& slot) {
@@ -6026,10 +6046,17 @@ bool NativeCommandProcessor::RetireFrame(FrameSlot& frame) {
     return true;
   }
   const auto& vk = vulkan_device_->functions();
-  VkResult result = vk.vkGetFenceStatus(vulkan_device_->device(), frame.fence);
+  VkResult result = VK_NOT_READY;
+  if (!frame.watched) {
+    result = AskFence(frame.fence);
+  } else if (fence_watcher_.completed() >= frame.submission) {
+    result = VK_SUCCESS;
+  }
   if (result == VK_NOT_READY) {
     const auto wait_start = std::chrono::steady_clock::now();
-    result = vk.vkWaitForFences(vulkan_device_->device(), 1, &frame.fence, VK_TRUE, UINT64_MAX);
+    result = frame.watched ? fence_watcher_.Await(frame.submission)
+                           : vk.vkWaitForFences(vulkan_device_->device(), 1, &frame.fence, VK_TRUE,
+                                                UINT64_MAX);
     const uint64_t waited_us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
                                             std::chrono::steady_clock::now() - wait_start)
                                             .count());
@@ -6528,6 +6555,11 @@ bool NativeCommandProcessor::SubmitCommands() {
   }
   frame.submission = clock_.next++;
   frame.submitted = true;
+  // Once it runs it gets every fence, so that the setting can be changed at any time.
+  frame.watched = fence_watcher_.running() || REXCVAR_GET(native_fence_thread);
+  if (frame.watched) {
+    fence_watcher_.Push(*vulkan_device_, frame.submission, frame.fence);
+  }
   for (const auto& command : pending_) {
     if (const auto* resolve = std::get_if<QueuedResolve>(&command)) {
       resolve->destination->MarkResolved();
