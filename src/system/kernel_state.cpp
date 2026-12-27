@@ -1163,10 +1163,13 @@ void KernelState::BroadcastNotificationLater(XNotificationID id, uint32_t data,
                                              std::chrono::milliseconds delay) {
   auto global_lock = global_critical_region_.Acquire();
   dispatch_queue_.push_back([this, id, data, delay]() {
-    rex::thread::Sleep(delay);
+    rex::thread::turns::SleepFor(delay);
     BroadcastNotification(id, data);
   });
   dispatch_cond_.notify_all();
+  global_lock.unlock();
+  // In turn the dispatch thread waits for this, not for the condition: without it the notification never came.
+  if (dispatch_turn_) rex::thread::turns::ReleaseSemaphore(dispatch_turn_, 1, nullptr);
 }
 
 void KernelState::CompleteOverlapped(uint32_t overlapped_ptr, X_RESULT result) {
