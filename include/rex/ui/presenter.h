@@ -330,6 +330,9 @@ class Presenter {
 
   virtual Surface::TypeFlags GetSupportedSurfaceTypes() const = 0;
 
+  // How often something reached the window. Any thread.
+  uint32_t painted_frames() const { return painted_frames_.load(std::memory_order_relaxed); }
+
   // For calling from the Window for the Presenter attached to it.
   // May be called from the destructor of the presenter through the window.
   void SetWindowSurfaceFromUIThread(Window* new_window, Surface* new_surface);
@@ -849,6 +852,7 @@ class Presenter {
   // kPresentedSuboptimal rather than kNotPresentedConnectionOutdated, the image
   // has been successfully sent to the OS presentation at least.
   PaintResult PaintAndPresent(bool execute_ui_drawers);
+  std::atomic<uint32_t> painted_frames_{0};
 
   void HandleUIDrawersChangeFromUIThread(bool drawers_were_empty);
 

@@ -391,6 +391,15 @@ std::string GetFlagByName(std::string_view name) {
   return GetRegistryStorage()[it->second].getter();
 }
 
+std::optional<std::string> GetWaitingValue(std::string_view name) {
+  std::lock_guard lock(GetRegistryMutex());
+  auto it = GetPendingValuesStorage().find(std::string(name));
+  if (it == GetPendingValuesStorage().end()) {
+    return std::nullopt;
+  }
+  return it->second.cmdline ? it->second.cmdline : it->second.config;
+}
+
 Source GetFlagSource(std::string_view name) {
   std::lock_guard lock(GetRegistryMutex());
   auto it = GetRegistryIndex().find(std::string(name));

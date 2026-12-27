@@ -1,15 +1,20 @@
-// The Native renderer's start guard: when a start goes without the renderer, and when it is tried
-// again. Every guard below is one start of the program.
+// The Native renderer's start guard: when a start goes without the renderer, when it is tried
+// again, and which crashes count. Every guard below is one start of the program.
 
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <vector>
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <rex/system/gpu_start_guard.h>
 
+using rex::system::GpuFailure;
 using rex::system::GpuStartGuard;
+using rex::system::CrashPlace;
+using rex::system::WhoseCrash;
+using rex::system::kProgramModule;
 
 namespace {
 
@@ -20,102 +25,264 @@ struct TempFile {
   ~TempFile() { std::filesystem::remove_all(path.parent_path()); }
 };
 
-void FailedStart(const TempFile& file) {
-  GpuStartGuard guard(file.path, "build 1");
-  REQUIRE_FALSE(guard.ReasonToSkip());
-  guard.Starting();
-  guard.Failed("no device");
+constexpr bool kAutomatic = false;
+constexpr bool kByHand = true;
+
+GpuStartGuard Start(const TempFile& file, const char* build = "build 1") {
+  return GpuStartGuard(file.path, build);
 }
 
-void StartWithout(const TempFile& file) {
-  GpuStartGuard guard(file.path, "build 1");
-  REQUIRE(guard.ReasonToSkip());
-  guard.Skipped();
+void FailedStart(const TempFile& file, const char* build = "build 1") {
+  GpuStartGuard guard = Start(file, build);
+  guard.Starting();
+  guard.Failed(GpuFailure::kStart, "no presenter");
+}
+
+// Played with it up to the first picture and further.
+GpuStartGuard Playing(const TempFile& file, const char* build = "build 1") {
+  GpuStartGuard guard = Start(file, build);
+  guard.Starting();
+  guard.Running();
+  return guard;
+}
+
+bool Skips(const TempFile& file, bool by_hand = kAutomatic, const char* build = "build 1") {
+  return Start(file, build).ReasonToSkip(by_hand).has_value();
 }
 
 }  // namespace
 
 TEST_CASE("start guard: a normal session leaves nothing behind", "[gpu_start_guard]") {
   TempFile file;
-  GpuStartGuard guard(file.path, "build 1");
-  CHECK_FALSE(guard.ReasonToSkip());
+  CHECK_FALSE(Skips(file));
   CHECK_FALSE(std::filesystem::exists(file.path));
+  GpuStartGuard guard = Start(file);
   guard.Starting();
   CHECK(std::filesystem::exists(file.path));
   guard.Running();
-  guard.Closed();
+  guard.Closed(true);
   CHECK_FALSE(std::filesystem::exists(file.path));
 }
 
-TEST_CASE("start guard: one start without after a failure, then another try", "[gpu_start_guard]") {
+TEST_CASE("start guard: Automatic stays off in this build and says so once", "[gpu_start_guard]") {
   TempFile file;
   FailedStart(file);
-  CHECK(GpuStartGuard(file.path, "build 1").ReasonToSkip() == std::string("no device"));
   // Asking alone (a launcher reading the settings) changes nothing.
-  CHECK(GpuStartGuard(file.path, "build 1").ReasonToSkip());
-  StartWithout(file);
-
-  // Works again and ends in the normal way: the failure is forgotten.
-  GpuStartGuard again(file.path, "build 1");
-  CHECK_FALSE(again.ReasonToSkip());
-  again.Starting();
-  again.Running();
-  again.Closed();
-  FailedStart(file);
-  StartWithout(file);
-  CHECK_FALSE(GpuStartGuard(file.path, "build 1").ReasonToSkip());
-}
-
-TEST_CASE("start guard: two failures in a row last until the next build", "[gpu_start_guard]") {
-  TempFile file;
-  FailedStart(file);
-  StartWithout(file);
-  FailedStart(file);
-  StartWithout(file);
-  StartWithout(file);
-  CHECK(GpuStartGuard(file.path, "build 1").ReasonToSkip());
-  CHECK_FALSE(GpuStartGuard(file.path, "build 2").ReasonToSkip());
-}
-
-TEST_CASE("start guard: a start that ended without a word counts, a session doesn't",
-          "[gpu_start_guard]") {
-  TempFile file;
-  GpuStartGuard(file.path, "build 1").Starting();
-  CHECK(GpuStartGuard(file.path, "build 1").ReasonToSkip());
-  StartWithout(file);
-
-  {
-    GpuStartGuard crashed_later(file.path, "build 1");
-    crashed_later.Starting();
-    crashed_later.Running();
+  CHECK(Start(file).ReasonToSkip(kAutomatic) == std::string("no presenter"));
+  for (int start = 0; start < 5; ++start) {
+    GpuStartGuard guard = Start(file);
+    CHECK(guard.ReasonToSkip(kAutomatic));
+    CHECK(guard.failure() == GpuFailure::kStart);
+    guard.Skipped(kAutomatic);
+    CHECK(guard.TakeNote() == (start == 0));
   }
-  CHECK_FALSE(GpuStartGuard(file.path, "build 1").ReasonToSkip());
+  // The next build gets one try; the second failure without a good session between is for good.
+  CHECK_FALSE(Skips(file, kAutomatic, "build 2"));
+  FailedStart(file, "build 2");
+  CHECK(Start(file, "build 2").TakeNote());
+  CHECK(Skips(file, kAutomatic, "build 2"));
+  CHECK(Skips(file, kAutomatic, "build 3"));
+  CHECK_FALSE(Start(file, "build 3").TakeNote());
 }
 
-TEST_CASE("start guard: a device lost while playing, a window closed early, a broken file",
-          "[gpu_start_guard]") {
+TEST_CASE("start guard: a good session forgets the failures", "[gpu_start_guard]") {
   TempFile file;
+  FailedStart(file);
+  Playing(file, "build 2").Closed(true);
+  CHECK_FALSE(std::filesystem::exists(file.path));
+  FailedStart(file, "build 2");
+  CHECK_FALSE(Skips(file, kAutomatic, "build 3"));
+
+  // Closed before the first picture, by the player: neither a failure nor a good session.
   {
-    GpuStartGuard lost(file.path, "build 1");
-    lost.Starting();
-    lost.Running();
-    lost.Failed("the graphics device was lost");
-    lost.Closed();
-  }
-  CHECK(GpuStartGuard(file.path, "build 1").ReasonToSkip() ==
-        std::string("the graphics device was lost"));
-  StartWithout(file);
-  {
-    GpuStartGuard closed_early(file.path, "build 1");
+    GpuStartGuard closed_early = Start(file, "build 3");
     closed_early.Starting();
-    closed_early.Closed();
+    closed_early.Closed(false);
   }
-  CHECK_FALSE(GpuStartGuard(file.path, "build 1").ReasonToSkip());
-  // The failure before it still counts.
-  FailedStart(file);
-  StartWithout(file);
-  CHECK(GpuStartGuard(file.path, "build 1").ReasonToSkip());
+  CHECK_FALSE(Skips(file, kAutomatic, "build 3"));
+  // Closed after a while of a black window: the renderer's.
+  {
+    GpuStartGuard black = Start(file, "build 3");
+    black.Starting();
+    black.Closed(true);
+  }
+  CHECK(Start(file, "build 3").failure() == GpuFailure::kNoPicture);
+  CHECK(Skips(file, kAutomatic, "build 4"));
+}
 
-  std::ofstream(file.path, std::ios::trunc) << "something else";
-  CHECK_FALSE(GpuStartGuard(file.path, "build 1").ReasonToSkip());
+TEST_CASE("start guard: chosen by hand it is left out of one start only", "[gpu_start_guard]") {
+  TempFile file;
+  FailedStart(file);
+  {
+    GpuStartGuard guard = Start(file);
+    CHECK(guard.ReasonToSkip(kByHand));
+    guard.Skipped(kByHand);
+    CHECK(guard.TakeNote());
+  }
+  CHECK_FALSE(Skips(file, kByHand));
+  // The program's own choice still knows.
+  CHECK(Skips(file, kAutomatic));
+  // It fails again: one more start without, so that the settings can be reached.
+  FailedStart(file);
+  CHECK(Skips(file, kByHand));
+
+  // What happened while playing does not take a chosen renderer away.
+  Playing(file).Failed(GpuFailure::kDeviceLost, "lost");
+  CHECK_FALSE(Skips(file, kByHand));
+  CHECK(Skips(file, kAutomatic));
+}
+
+TEST_CASE("start guard: ends without a word", "[gpu_start_guard]") {
+  TempFile file;
+  // Before the first picture: the renderer's.
+  Start(file).Starting();
+  CHECK(Start(file).failure() == GpuFailure::kNoPicture);
+  CHECK(Skips(file));
+  CHECK(Skips(file, kByHand));
+  std::filesystem::remove(file.path);
+
+  // While playing: ended from outside, or the PC was switched off.
+  Playing(file);
+  CHECK_FALSE(Skips(file));
+}
+
+TEST_CASE("start guard: the graphics card does not answer", "[gpu_start_guard]") {
+  TempFile file;
+  {
+    GpuStartGuard slow = Playing(file);
+    slow.Answering(false);
+    slow.Answering(true);
+  }
+  CHECK_FALSE(Skips(file));
+  // Ended meanwhile, from outside or with the window's X.
+  Playing(file).Answering(false);
+  CHECK(Start(file).failure() == GpuFailure::kNoAnswer);
+  CHECK(Skips(file));
+  CHECK_FALSE(Skips(file, kByHand));
+  std::filesystem::remove(file.path);
+  {
+    GpuStartGuard closed = Playing(file);
+    closed.Answering(false);
+    closed.Closed(true);
+  }
+  CHECK(Skips(file));
+  std::filesystem::remove(file.path);
+  // The driver gives up after all.
+  {
+    GpuStartGuard lost = Playing(file);
+    lost.Answering(false);
+    lost.Failed(GpuFailure::kDeviceLost, "lost");
+    lost.Answering(true);
+  }
+  CHECK(Start(file).failure() == GpuFailure::kDeviceLost);
+}
+
+TEST_CASE("start guard: a lost device and what follows it count once", "[gpu_start_guard]") {
+  TempFile file;
+  {
+    GpuStartGuard lost = Playing(file);
+    lost.Failed(GpuFailure::kDeviceLost, "lost");
+    // The program ends with abort(), and the crash handler sees that too.
+    lost.Crashed(CrashPlace::kGraphics);
+    lost.Closed(true);
+  }
+  CHECK(Start(file).failure() == GpuFailure::kDeviceLost);
+  CHECK(Skips(file));
+  CHECK_FALSE(Skips(file, kAutomatic, "build 2"));
+}
+
+TEST_CASE("start guard: only crashes in the graphics code count", "[gpu_start_guard]") {
+  TempFile file;
+  Playing(file).Crashed(CrashPlace::kProgram);
+  CHECK_FALSE(Skips(file));
+  {
+    GpuStartGuard loading = Start(file);
+    loading.Starting();
+    loading.Crashed(CrashPlace::kProgram);
+  }
+  CHECK_FALSE(Skips(file));
+  // Nobody knows whose: while playing it says nothing, before the first picture it counts.
+  Playing(file).Crashed(CrashPlace::kUnknown);
+  CHECK_FALSE(Skips(file));
+  {
+    GpuStartGuard loading = Start(file);
+    loading.Starting();
+    loading.Crashed(CrashPlace::kUnknown);
+  }
+  CHECK(Start(file).failure() == GpuFailure::kNoPicture);
+  CHECK(Skips(file));
+  std::filesystem::remove(file.path);
+  Playing(file).Crashed(CrashPlace::kGraphics);
+  CHECK(Start(file).failure() == GpuFailure::kCrash);
+  CHECK(Skips(file));
+}
+
+TEST_CASE("start guard: a PC that can't is looked at again every time", "[gpu_start_guard]") {
+  TempFile file;
+  for (int start = 0; start < 3; ++start) {
+    GpuStartGuard guard = Start(file);
+    CHECK_FALSE(guard.ReasonToSkip(kAutomatic));
+    guard.Starting();
+    guard.Unable(GpuFailure::kNoDevice, "no device");
+    CHECK(guard.TakeNote() == (start == 0));
+  }
+  // A new driver: it works, and a later failure is told again.
+  {
+    GpuStartGuard guard = Start(file);
+    guard.Starting();
+    guard.DeviceWorks();
+    CHECK_FALSE(std::filesystem::exists(file.path));
+  }
+  // The driver crashes when it is tried.
+  Start(file).Starting();
+  CHECK(Skips(file));
+  CHECK(Start(file).TakeNote());
+}
+
+TEST_CASE("start guard: trying the device forgets no failure", "[gpu_start_guard]") {
+  TempFile file;
+  FailedStart(file);
+  {
+    GpuStartGuard guard = Start(file, "build 2");
+    guard.Starting();
+    guard.DeviceWorks();
+  }
+  FailedStart(file, "build 2");
+  CHECK(Skips(file, kAutomatic, "build 3"));
+}
+
+TEST_CASE("start guard: a broken file and one of an older build", "[gpu_start_guard]") {
+  TempFile file;
+  std::filesystem::create_directories(file.path.parent_path());
+  for (const char* text : {"something else", "", "v2 failed", "v2 failed 1 99 0 0 0 build-1 x",
+                           "v2 nonsense 1 3 0 0 0 build-1 x", "failed 1 build-1 no device"}) {
+    std::ofstream(file.path, std::ios::trunc) << text;
+    CHECK_FALSE(Skips(file));
+  }
+}
+
+TEST_CASE("start guard: whose crash it is", "[gpu_start_guard]") {
+  const std::string program(kProgramModule);
+  const auto graphics = [](std::vector<std::string> modules) {
+    return WhoseCrash(modules) == CrashPlace::kGraphics;
+  };
+  const auto place = [](std::vector<std::string> modules) { return WhoseCrash(modules); };
+  // In the plugin, in the driver called by it, on a thread of the driver's own, and in an overlay's
+  // hook on the way to the driver.
+  CHECK(graphics({"rexgpu-native.dll", "rexruntime.dll", "KERNEL32.DLL", "ntdll.dll"}));
+  CHECK(
+      graphics({"ntdll.dll", "ucrtbase.dll", "amdvlk64.dll", "vulkan-1.dll", "rexgpu-native.dll"}));
+  CHECK(graphics({"nvoglv64.dll", "KERNEL32.DLL", "ntdll.dll"}));
+  CHECK(graphics({"someoverlay.dll", "vulkan-1.dll", "rexruntime.dll", program}));
+  CHECK(graphics({"libc.so.6", "libvulkan_radeon.so", "librexgpu-native.so"}));
+  // An abort in the runtime that the plugin asked for.
+  CHECK(graphics({"ucrtbase.dll", "rexruntime.dll", "rexgpu-native.dll"}));
+  // The game's code, also when the renderer's thread called it (an interrupt), and the menus.
+  CHECK(place({program, "rexruntime.dll", "KERNEL32.DLL"}) == CrashPlace::kProgram);
+  CHECK(place({"ntdll.dll", "ucrtbase.dll", "rexruntime.dll", program}) == CrashPlace::kProgram);
+  CHECK(place({program, "rexgpu-native.dll", "rexruntime.dll"}) == CrashPlace::kProgram);
+  // An overlay at the first present, on the window's thread, and chains that say nothing.
+  CHECK(place({"someoverlay.dll", "rexruntime.dll", program}) == CrashPlace::kUnknown);
+  CHECK(place({"ntdll.dll", "KERNEL32.DLL"}) == CrashPlace::kUnknown);
+  CHECK(place({}) == CrashPlace::kUnknown);
 }

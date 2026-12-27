@@ -8,6 +8,7 @@
 #include <exception>
 #include <numeric>
 #include <optional>
+#include <thread>
 
 #include <xxhash.h>
 
@@ -38,10 +39,15 @@ REXCVAR_DEFINE_INT32(native_pipeline_creation_threads, -1, "GPU/Native",
                      "half the logical processors, at most 8; 0 creates them synchronously)")
     .range(-1, 32)
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
-REXCVAR_DEFINE_BOOL(native_quick_pipelines, false, "GPU/Native",
-                    "Create a pipeline a draw waits for without the driver's optimisations first "
-                    "and replace it by the optimised one made in the background: fewer objects "
-                    "are missing at a first start, which has no stored pipelines")
+// Measured with empty caches in Spyro's Adventure (2026-12-25): an RX 6800 XT needs a fifth less
+// driver time and leaves a third fewer draws out with it. Intel's driver ignores the flag: the good
+// pipeline then came out of its cache at once, so the quick one had been compiled in full.
+REXCVAR_DEFINE_INT32(native_quick_pipelines, -1, "GPU/Native",
+                     "Create a pipeline a draw waits for without the driver's optimisations first "
+                     "and replace it by the optimised one made in the background: fewer objects "
+                     "are missing at a first start, which has no stored pipelines (-1 for auto: "
+                     "on AMD cards; 0 off, 1 on)")
+    .range(-1, 1)
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_INT32(pipeline_wait_budget_ms, 4, "GPU",
                      "With async shader compilation: how long per frame draws may wait for a "
@@ -81,6 +87,14 @@ REXCVAR_DEFINE_BOOL(native_uploads_in_video_memory, false, "GPU/Native",
 REXCVAR_DEFINE_BOOL(native_keep_draw_textures, false, "GPU/Native",
                     "Give a draw the textures of an earlier one in the frame that had the same "
                     "shaders and texture constants")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+// Every texture fetch carried a second sample for signed data and the conversions of all four
+// signs, though the games' textures are unsigned or gamma: four times the blocks, which some
+// drivers (Intel) compile for seconds. At most three variants a shader.
+REXCVAR_DEFINE_BOOL(
+    native_texture_sign_variants, true, "GPU/Native",
+    "Translate a shader for the signs its textures really have, so that it is a lot "
+    "smaller")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 // Nearly every draw has vertex buffers of its own, so nearly every draw uploaded all 96 pairs of
 // fetch constant dwords, though its shaders read a handful of them.
@@ -393,6 +407,12 @@ bool NativeCommandProcessor::SetupContext() {
             : std::min(uint32_t(REXCVAR_GET(native_pipeline_creation_threads)),
                        logical_processors);
   }
+  const int32_t quick_setting = REXCVAR_GET(native_quick_pipelines);
+  const bool quick_first =
+      quick_setting < 0 ? vulkan_device_->properties().vendorID ==
+                              uint32_t(ui::GraphicsProvider::GpuVendorID::kAMD)
+                        : quick_setting != 0;
+  quick_pipelines_.log_slow.store(REXCVAR_GET(native_frame_stats), std::memory_order_relaxed);
   if (pipeline_creation_thread_count) {
     // The jobs use the device and the cache mutex, both of which outlive the queue: the queue is
     // reset in ShutdownContext before the device is cleared, and is declared after the mutex.
@@ -403,12 +423,13 @@ bool NativeCommandProcessor::SetupContext() {
         [device, cache_mutex, counters = &quick_pipelines_](PendingPipeline& job) {
           CreatePendingPipelineJob(*device, job, cache_mutex, counters);
         },
-        REXCVAR_GET(native_quick_pipelines));
+        quick_first);
     pipeline_creation_thread_count = uint32_t(queue->thread_count());
     if (pipeline_creation_thread_count) {
       pipeline_creation_ = std::move(queue);
-      REXGPU_INFO("Native Vulkan: {} graphics pipeline creation threads",
-                  pipeline_creation_thread_count);
+      REXGPU_INFO("Native Vulkan: {} graphics pipeline creation threads{}",
+                  pipeline_creation_thread_count,
+                  quick_first ? ", unoptimised pipelines first" : "");
     }
   }
   draw_uploads_ = std::make_unique<ui::vulkan::VulkanUploadBufferPool>(
@@ -2408,8 +2429,26 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   const auto clip_cntl = regs.Get<reg::PA_CL_CLIP_CNTL>();
   const auto ucp = GetUserClipPlaneConfig(clip_cntl, properties.shaderClipDistance,
                                           properties.shaderCullDistance);
+  using TextureSigns = Translator::Modification::TextureSigns;
+  const auto texture_signs = [&](const Shader& shader) {
+    if (!REXCVAR_GET(native_texture_sign_variants)) {
+      return TextureSigns::kAny;
+    }
+    uint32_t all = 0;
+    for (const auto& binding : shader.texture_bindings()) {
+      const uint32_t signs =
+          texture_util::SwizzleSigns(regs.GetTextureFetch(binding.fetch_constant));
+      // Unsigned is 00 and gamma 11.
+      if ((signs ^ (signs >> 1)) & 0b01010101) {
+        return TextureSigns::kAny;
+      }
+      all |= signs;
+    }
+    return all ? TextureSigns::kUnsignedOrGamma : TextureSigns::kUnsigned;
+  };
   Translator::Modification vertex_modification(translator_->GetDefaultVertexShaderModification(
       vs.GetDynamicAddressableRegisterCount(program.vs_num_reg), host_vertex_type));
+  vertex_modification.vertex.texture_signs = texture_signs(vs);
   vertex_modification.vertex.interpolator_mask = interpolators;
   vertex_modification.vertex.user_clip_plane_count = ucp.count;
   vertex_modification.vertex.user_clip_plane_cull = ucp.cull_only ? 1u : 0u;
@@ -2439,6 +2478,7 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
       pixel_modification.pixel.param_gen_point = point;
     }
     pixel_modification.pixel.resolution_scale_native = draw_native_1x ? 1u : 0u;
+    pixel_modification.pixel.texture_signs = texture_signs(*ps);
     pixel_modification.pixel.depth_stencil_mode = SelectPixelDepthStencilMode(
         ps->implicit_early_z_write_allowed(), ps->writes_color_target(0),
         draw_util::DoesCoverageDependOnAlpha(regs.Get<reg::RB_COLORCONTROL>()));
@@ -6026,6 +6066,31 @@ void NativeCommandProcessor::LogGpuWait() {
   gpu_wait_frames_ = 0;
 }
 
+void NativeCommandProcessor::RunFailTest() {
+  const uint32_t frame = fail_test_frames_++;
+  const auto now = [frame](std::string_view kind) {
+    return system::GpuFailTestFrame(kind) == std::optional<uint32_t>(frame);
+  };
+  if (now("lost")) {
+    REXGPU_WARN("native_fail_test: the graphics device counts as lost from here");
+    graphics_system_->OnHostGpuLossFromAnyThread(true);
+  } else if (now("crash")) {
+    REXGPU_WARN("native_fail_test: the renderer crashes here");
+    // Nothing is ever mapped at the first page. Volatile: the compiler must not leave it out.
+    volatile uintptr_t nowhere = 16;
+    *reinterpret_cast<volatile uint32_t*>(nowhere) = 0;
+  } else if (now("hang") || now("slow")) {
+    // As a wait for the graphics card in RetireFrame, without giving it anything to do.
+    const bool forever = now("hang");
+    REXGPU_WARN("native_fail_test: the renderer stops here");
+    system::NoteGpuAnswering(false);
+    do {
+      std::this_thread::sleep_for(std::chrono::seconds(15));
+    } while (forever);
+    system::NoteGpuAnswering(true);
+  }
+}
+
 bool NativeCommandProcessor::RetireFrame(FrameSlot& frame) {
   if (!frame.submitted) {
     return true;
@@ -6034,7 +6099,18 @@ bool NativeCommandProcessor::RetireFrame(FrameSlot& frame) {
   VkResult result = vk.vkGetFenceStatus(vulkan_device_->device(), frame.fence);
   if (result == VK_NOT_READY) {
     const auto wait_start = std::chrono::steady_clock::now();
-    result = vk.vkWaitForFences(vulkan_device_->device(), 1, &frame.fence, VK_TRUE, UINT64_MAX);
+    // A frame takes milliseconds, and a driver that resets the card reports the lost device by
+    // itself. Longer than this, the start guard knows it, should the game be ended meanwhile.
+    constexpr uint64_t kPatienceNs = 8'000'000'000;
+    result = vk.vkWaitForFences(vulkan_device_->device(), 1, &frame.fence, VK_TRUE, kPatienceNs);
+    if (result == VK_TIMEOUT) {
+      REXGPU_ERROR("Native Vulkan: the graphics card has not finished a frame for {} s, waiting on",
+                   kPatienceNs / 1'000'000'000);
+      system::NoteGpuAnswering(false);
+      result = vk.vkWaitForFences(vulkan_device_->device(), 1, &frame.fence, VK_TRUE, UINT64_MAX);
+      system::NoteGpuAnswering(true);
+      REXGPU_WARN("Native Vulkan: the graphics card answers again ({})", int(result));
+    }
     const uint64_t waited_us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
                                             std::chrono::steady_clock::now() - wait_start)
                                             .count());
@@ -6175,8 +6251,16 @@ void NativeCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t width,
                                    .count());
   }
   const bool fresh = ready && presented_ && presented_->TakeResolvedOutput();
-  if (ready && presented_ && started_frames_ < kStartedFrames && ++started_frames_ == kStartedFrames) {
-    system::NoteGpuRunning();
+  if (ready && presented_ && started_frames_ <= kStartedFrames) {
+    started_frames_ += started_frames_ < kStartedFrames;
+    // Frames made are not frames seen: the window may refuse every one of them.
+    if (started_frames_ == kStartedFrames && presenter->painted_frames() >= kStartedFrames) {
+      ++started_frames_;
+      system::NoteGpuRunning();
+    }
+  }
+  if (fail_test_) {
+    RunFailTest();
   }
   // Creation threads compile while the next frame is queued: count what finished, without
   // waiting for the jobs the frame that is starting will need.

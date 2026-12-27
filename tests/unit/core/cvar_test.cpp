@@ -258,6 +258,8 @@ TEST_CASE("cvar config replays values for flags registered after loading", "[cva
   char argv0[] = "cvar_test";
   char* argv[] = {argv0};
   rex::cvar::Init(1, argv);
+  CHECK(rex::cvar::GetWaitingValue("test_deferred_flag") == "F10");
+  CHECK_FALSE(rex::cvar::GetWaitingValue("test_never_set").has_value());
   std::string value = "F7";
   {
     rex::cvar::FlagRegistrar registrar({
@@ -275,6 +277,7 @@ TEST_CASE("cvar config replays values for flags registered after loading", "[cva
     });
 
     CHECK(value == "F10");
+    CHECK_FALSE(rex::cvar::GetWaitingValue("test_deferred_flag").has_value());
   }
 
   std::filesystem::remove(config_path);

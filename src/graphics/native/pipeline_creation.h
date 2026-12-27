@@ -252,6 +252,8 @@ struct QuickPipelineCounters {
   std::atomic<uint64_t> quick_us{0};
   std::atomic<uint64_t> improved{0};
   std::atomic<uint64_t> improved_us{0};
+  // Whether a pipeline that took long is logged with the time of each stage (native_frame_stats).
+  std::atomic<bool> log_slow{false};
 };
 
 // Creates the job's shader modules and pipeline from its own state, taking the shared side of the
