@@ -23,6 +23,7 @@ add_executable(unit_tests
     ppc/log2_estimate_test.cpp
     ppc/stack_test.cpp
     system/guest_path_test.cpp
+    system/guest_turns_dialog_test.cpp
     system/guest_turns_session_test.cpp
     system/achievement_manager_test.cpp
     system/function_dispatcher_test.cpp

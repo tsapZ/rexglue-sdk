@@ -316,10 +316,23 @@ X_RESULT ReadKeystroke(bool any, uint32_t user, uint32_t flags, X_INPUT_KEYSTROK
   return X_ERROR_EMPTY;
 }
 
+// In two linked copies of a game an input counts some frames after it was read (guest_turns_link_delay): what was
+// pressed just before a dialog opened would come to the game under it. A dialog opens and closes in both copies at the
+// same guest time (xam_ui.cpp, AskLinked), so both games lose the same input.
+bool InputFromBeforeDialog() {
+  return rex::thread::turns::On() && GuestTurnsLinked() && xeXamIsUIActive();
+}
+
 X_RESULT PinnedKeystroke(bool any, uint32_t user, uint32_t flags, X_INPUT_KEYSTROKE* out) {
-  return GuestTurnsInputQueue('K', any ? 0xFF : user, out, sizeof(*out), [&](uint32_t pad) -> uint32_t {
-    return ReadKeystroke(pad == 0xFF, pad, flags, out);
-  });
+  const X_RESULT result =
+      GuestTurnsInputQueue('K', any ? 0xFF : user, out, sizeof(*out), [&](uint32_t pad) -> uint32_t {
+        return ReadKeystroke(pad == 0xFF, pad, flags, out);
+      });
+  if (result == X_ERROR_SUCCESS && !IsKeyUp(*out) && InputFromBeforeDialog()) {
+    *out = X_INPUT_KEYSTROKE{};
+    return X_ERROR_EMPTY;
+  }
+  return result;
 }
 }  // namespace
 
@@ -398,13 +411,18 @@ u32 XamInputGetState_entry(u32 user_index, u32 flags, ppc_ptr_t<X_INPUT_STATE> i
     }
     state = &unused;
   }
-  return GuestTurnsInput('S', actual_user_index, state, sizeof(*state), [&](uint32_t pad) -> uint32_t {
-    const X_RESULT result = is->GetState(pad, state);
-    if (result == X_ERROR_SUCCESS) {
-      HideInputDuringDialog(actual_user_index, *state);
-    }
-    return result;
-  });
+  const X_RESULT given =
+      GuestTurnsInput('S', actual_user_index, state, sizeof(*state), [&](uint32_t pad) -> uint32_t {
+        const X_RESULT result = is->GetState(pad, state);
+        if (result == X_ERROR_SUCCESS) {
+          HideInputDuringDialog(actual_user_index, *state);
+        }
+        return result;
+      });
+  if (given == X_ERROR_SUCCESS && InputFromBeforeDialog()) {
+    state->gamepad = rex::input::X_INPUT_GAMEPAD{};
+  }
+  return given;
 }
 
 // https://msdn.microsoft.com/en-us/library/windows/desktop/microsoft.directx_sdk.reference.xinputsetstate(v=vs.85).aspx

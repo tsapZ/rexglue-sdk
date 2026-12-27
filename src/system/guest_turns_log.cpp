@@ -570,6 +570,14 @@ void GuestTurnsFrame(KernelState* kernel_state) {
   ++g_frame;
 }
 
+uint64_t GuestTurnsFrameNumber() { return g_frame; }
+
+void GuestTurnsFrameForLink() {
+  if (!turns::HasTurn()) return;
+  TheInput().EndFrame();
+  ++g_frame;
+}
+
 uint32_t GuestTurnsInput(char kind, uint32_t user, void* data, size_t size,
                          const std::function<uint32_t(uint32_t)>& read) {
   if (!turns::On() || !turns::HasTurn()) return read(user);

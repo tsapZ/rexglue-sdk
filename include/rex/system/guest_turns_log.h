@@ -17,6 +17,12 @@ class KernelState;
 // At the end of every guest frame (VdSwap), by the thread that has the turn: writes the log
 // (guest_turns_log) and starts the next frame for the input below.
 void GuestTurnsFrame(KernelState* kernel_state);
+// The number of the frame now, for a thread that has the turn; in two linked copies the same.
+uint64_t GuestTurnsFrameNumber();
+// guest_turns_link, when the game draws no frames while a thread waits for an event of GuestTurnsPost:
+// that thread, with its turn and at the same guest time in both copies, ends a frame for the link and
+// the input. The clock and the log don't count it.
+void GuestTurnsFrameForLink();
 
 // What the host's input gives, fixed to the guest frame: the first read in a frame asks the host
 // (`read` fills `data` and returns the result), the rest of the frame gets the same. Saved with
