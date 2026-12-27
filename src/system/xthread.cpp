@@ -43,6 +43,10 @@
 REXCVAR_DEFINE_BOOL(ignore_thread_priorities, true, "Kernel",
                     "Ignores game-specified thread priorities");
 
+REXCVAR_DEFINE_BOOL(raise_time_critical_threads, true, "Kernel",
+                    "Windows: a high priority for the threads the game marks as time critical (its sound), also with "
+                    "ignore_thread_priorities");
+
 REXCVAR_DEFINE_BOOL(ignore_thread_affinities, true, "Kernel",
                     "Ignores game-specified thread affinities");
 
@@ -930,8 +934,10 @@ void XThread::RundownAPCs() {
   }
 }
 
+// The title's own number, not the host's: XAudio2 raises the thread that calls it to 16 for a moment and then sets what it
+// asked for before; from the host's number FMOD's mixer thread would have come out of that as a normal thread.
 int32_t XThread::QueryPriority() {
-  return thread_->priority();
+  return priority_;
 }
 
 void XThread::SetPriority(int32_t increment) {
@@ -941,21 +947,21 @@ void XThread::SetPriority(int32_t increment) {
   auto kthread = guest_object<X_KTHREAD>();
   kthread->priority = static_cast<uint8_t>(std::clamp(increment, 0, 31));
 
-  int32_t target_priority = 0;
-  if (increment > 0x22) {
-    target_priority = rex::thread::ThreadPriority::kHighest;
-  } else if (increment > 0x11) {
-    target_priority = rex::thread::ThreadPriority::kAboveNormal;
-  } else if (increment < -0x22) {
-    target_priority = rex::thread::ThreadPriority::kLowest;
-  } else if (increment < -0x11) {
-    target_priority = rex::thread::ThreadPriority::kBelowNormal;
-  } else {
-    target_priority = rex::thread::ThreadPriority::kNormal;
-  }
-  if (!REXCVAR_GET(ignore_thread_priorities)) {
-    thread_->set_priority(target_priority);
-  }
+  // Of the Skylanders games' threads these ask for 16 or 17: FMOD's mixer, XAudio2's workers and one worker of the system
+  // library. FMOD mixes over a ring of 21 ms; on two busy processor threads a normal thread waits longer than that for its
+  // turn, and the ring plays its old sound again (Core of Light #331). Not on Linux: there set_priority means SCHED_FIFO,
+  // which a player's account may not use.
+#if REX_PLATFORM_WIN32
+  const bool raise_critical = REXCVAR_GET(raise_time_critical_threads);
+#else
+  const bool raise_critical = false;
+#endif
+  const HostPriority wanted = HostPriorityFor(increment, REXCVAR_GET(ignore_thread_priorities), raise_critical);
+  if (wanted == host_priority_) return;
+  host_priority_ = wanted;
+  thread_->set_priority(wanted == HostPriority::kHighest  ? rex::thread::ThreadPriority::kHighest
+                        : wanted == HostPriority::kLowest ? rex::thread::ThreadPriority::kLowest
+                                                          : rex::thread::ThreadPriority::kNormal);
 }
 
 void XThread::SetAffinity(uint32_t affinity) {

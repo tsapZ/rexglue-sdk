@@ -24,6 +24,7 @@ add_executable(unit_tests
     ppc/log2_estimate_test.cpp
     ppc/stack_test.cpp
     system/guest_path_test.cpp
+    system/guest_priority_test.cpp
     system/achievement_manager_test.cpp
     system/function_dispatcher_test.cpp
     system/gpu_start_guard_test.cpp

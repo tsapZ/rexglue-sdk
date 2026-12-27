@@ -108,6 +108,9 @@ X_STATUS AudioSystem::Setup(system::KernelState* kernel_state) {
 
   worker_thread_->set_name("Audio Worker");
   worker_thread_->Create();
+  // It runs the title's XAudio2 callback, which the console runs at interrupt level: time critical, as the title's mixer is.
+  // A few hundredths of a millisecond of work per 5.33 ms block.
+  worker_thread_->SetPriority(system::kGuestTimeCritical);
 
   return X_STATUS_SUCCESS;
 }
