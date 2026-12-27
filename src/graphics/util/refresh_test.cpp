@@ -1,6 +1,7 @@
 #include <rex/graphics/util/refresh_test.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 
 #include <fmt/format.h>
@@ -82,7 +83,9 @@ void RefreshTest::Swap(CommandProcessor& processor) {
     } else {
       const std::vector<RefreshRange> ranges = Ranges();
       result_ = {};
+      const auto begin = std::chrono::steady_clock::now();
       processor.RefreshCompareAndReload(what_ == GpuRefresh::kCompareAndReload, mark_, ranges, result_);
+      took_ms_ = uint32_t(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begin).count());
       state_ = State::kSettling;
       settle_ = kSettleFrames;
     }
@@ -90,14 +93,20 @@ void RefreshTest::Swap(CommandProcessor& processor) {
     state_ = State::kIdle;
     processor.RefreshFinish(result_);
     std::string text;
-    if (what_ == GpuRefresh::kCompareAndReload) {
+    if (result_.cannot) {
+      text = "Old data on the graphics card: not looked for, this renderer can't do it yet\n";
+      REXGPU_INFO("Refresh test: not on this renderer yet");
+    } else if (what_ == GpuRefresh::kCompareAndReload) {
       text = fmt::format("Old data on the graphics card: {}\n", result_.old_count ? std::to_string(result_.old_count) : "none found");
       for (const std::string& line : result_.old) text += "  " + line + "\n";
       if (result_.old_count > result_.old.size()) text += fmt::format("  and {} more\n", result_.old_count - result_.old.size());
-      text += fmt::format("Compared: {} buffers, {} textures; not comparable: {}\n", result_.buffers, result_.textures, result_.skipped);
+      text += fmt::format("Compared in {} ms: {} buffers, {} textures; not comparable: {} textures\n", took_ms_, result_.buffers,
+                          result_.textures, result_.skipped);
+      REXGPU_INFO("Refresh test: {} old, {} buffers and {} textures compared in {} ms", result_.old_count, result_.buffers,
+                  result_.textures, took_ms_);
+    } else {
+      REXGPU_INFO("Refresh test: everything loaded again");
     }
-    if (!result_.cannot.empty()) text += "This renderer can't: " + result_.cannot + "\n";
-    REXGPU_INFO("Refresh test: {} old, {} buffers and {} textures compared", result_.old_count, result_.buffers, result_.textures);
     FinishGpuRefresh(request_, std::move(text));
   }
   if (state_ != State::kIdle) return;

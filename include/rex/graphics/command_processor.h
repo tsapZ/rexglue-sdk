@@ -137,7 +137,7 @@ class CommandProcessor {
   // Compares what the frame since `mark` drew with (`buffers` and its textures), if asked to, and has everything that came from the
   // game's memory loaded again. What the card wrote itself stays.
   virtual void RefreshCompareAndReload(bool compare, uint64_t mark, const std::vector<RefreshRange>& buffers, RefreshResult& result) {
-    result.cannot = "load its data again";
+    result.cannot = true;
   }
   // A few frames later.
   virtual void RefreshFinish(RefreshResult& result) {}

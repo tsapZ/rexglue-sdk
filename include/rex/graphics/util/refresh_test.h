@@ -29,7 +29,7 @@ enum class GpuRefresh : uint32_t {
 };
 
 // Any thread. One at a time: a new request takes the place of one that isn't done yet, which then ends without a text. The number is for
-// GpuRefreshDone; never 0.
+// GpuRefreshDone; never 0. Answers of a kReload: nothing when it is done, else why not.
 uint32_t RequestGpuRefresh(GpuRefresh what);
 // Whether that request is over, and its lines (empty when another one took its place).
 bool GpuRefreshDone(uint32_t request, std::string& text);
@@ -53,7 +53,7 @@ struct RefreshResult {
   uint32_t old_count = 0;
   uint32_t buffers = 0, textures = 0;  // compared
   uint32_t skipped = 0;  // not comparable: written by the card itself, changed that very moment, or over the limit
-  std::string cannot;    // what this renderer can't do, for the report
+  bool cannot = false;  // not made for this renderer yet: nothing was compared or loaded
   static constexpr size_t kMostNamed = 12;
   void Old(std::string line) {
     ++old_count;
@@ -119,6 +119,7 @@ class RefreshTest {
   bool counted_ = false;  // the frame of a kCount is over
   std::map<std::tuple<uint32_t, uint32_t, uint32_t>, uint32_t> ranges_;
   RefreshResult result_;
+  uint32_t took_ms_ = 0;
   std::vector<RefreshRange> Ranges();  // ranges_ as a list, and empties it
 };
 
