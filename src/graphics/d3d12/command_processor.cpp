@@ -2582,6 +2582,7 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
     }
     if (!waited) {
       ++pipeline_skipped_draws_;
+      ++left_out_draws_;
       return true;
     }
   }
@@ -5316,6 +5317,58 @@ void D3D12CommandProcessor::EvictOldReadbackBuffers(
     it = buffer_map.erase(it);
   }
 }
+
+uint64_t D3D12CommandProcessor::RefreshMark() { return texture_cache_->current_submission_index(); }
+
+void D3D12CommandProcessor::RefreshCompareAndReload(bool compare, uint64_t mark, const std::vector<RefreshRange>& buffers,
+                                                    RefreshResult& result) {
+  // A buffer of its own, gone afterwards: the one of RequestReadbackBuffer would stay this big.
+  class Card final : public RefreshCard {
+   public:
+    explicit Card(D3D12CommandProcessor& processor) : processor_(processor) {}
+    ~Card() override { Unmap(); }
+    bool Begin(uint64_t bytes) override {
+      Unmap();
+      buffer_.Reset();
+      D3D12_RESOURCE_DESC desc;
+      ui::d3d12::util::FillBufferResourceDesc(desc, bytes, D3D12_RESOURCE_FLAG_NONE);
+      const ui::d3d12::D3D12Provider& provider = processor_.GetD3D12Provider();
+      return SUCCEEDED(provider.GetDevice()->CreateCommittedResource(&ui::d3d12::util::kHeapPropertiesReadback,
+                                                                     provider.GetHeapFlagCreateNotZeroed(), &desc,
+                                                                     D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&buffer_))) &&
+             processor_.BeginSubmission(true);
+    }
+    void CopyPages(uint32_t address, uint32_t size, uint64_t offset) override {
+      processor_.shared_memory_->UseAsCopySource();
+      processor_.SubmitBarriers();
+      processor_.deferred_command_list_.D3DCopyBufferRegion(buffer_.Get(), offset, processor_.shared_memory_->GetBuffer(), address, size);
+    }
+    void* buffer() override { return buffer_.Get(); }
+    const uint8_t* End() override {
+      void* mapping = nullptr;
+      if (!processor_.AwaitAllQueueOperationsCompletion() || FAILED(buffer_->Map(0, nullptr, &mapping))) return nullptr;
+      mapped_ = true;
+      return static_cast<const uint8_t*>(mapping);
+    }
+
+   private:
+    void Unmap() {
+      if (!std::exchange(mapped_, false)) return;
+      const D3D12_RANGE nothing_written = {};
+      buffer_->Unmap(0, &nothing_written);
+    }
+    D3D12CommandProcessor& processor_;
+    Microsoft::WRL::ComPtr<ID3D12Resource> buffer_;
+    bool mapped_ = false;
+  } card(*this);
+  RefreshShared(*shared_memory_, *texture_cache_, card, compare, mark, buffers, result);
+}
+
+bool D3D12CommandProcessor::RefreshSpoil(uint64_t mark, const RefreshRange& vertices, RefreshRange& texture) {
+  return RefreshSharedSpoil(*shared_memory_, *texture_cache_, mark, vertices, texture);
+}
+
+void D3D12CommandProcessor::RefreshSpoiled(const RefreshRange& texture) { shared_memory_->DropCpuPages(texture.address, texture.size); }
 
 ID3D12Resource* D3D12CommandProcessor::RequestReadbackBuffer(uint32_t size) {
   if (size == 0) {

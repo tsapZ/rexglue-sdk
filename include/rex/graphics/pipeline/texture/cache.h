@@ -23,6 +23,7 @@
 #include <rex/graphics/pipeline/texture/util.h>
 #include <rex/graphics/register_file.h>
 #include <rex/graphics/shared_memory.h>
+#include <rex/graphics/util/refresh_test.h>
 #include <rex/graphics/xenos.h>
 #include <rex/hash.h>
 #include <rex/thread/mutex.h>
@@ -134,6 +135,9 @@ class TextureCache {
   // Checks if there are any pages that contain scaled resolve data within the
   // range.
   bool IsRangeScaledResolved(uint32_t start_unscaled, uint32_t length_unscaled);
+
+  // The submission being recorded: where a frame's textures begin (util/refresh_test.h).
+  uint64_t current_submission_index() const { return current_submission_index_; }
 
  protected:
   struct TextureKey {
@@ -298,6 +302,18 @@ class TextureCache {
   // lock). For RefreshTexturePatches.
   void ForEachTexture(const std::function<void(Texture&)>& visit);
   void MarkTextureOutdated(Texture& texture);
+
+  // The refresh test (util/refresh_test.h).
+  friend struct RefreshAccess;
+  // Whether the texture has the guest's data (not a replacement) and only data the CPU wrote.
+  bool IsTextureFromCpu(Texture& texture);
+  // Loads the texture from the shared memory's pages as they are, which must all be valid. False if that didn't work out.
+  bool ReloadTextureNow(Texture& texture);
+  // The bytes the texture takes in a buffer and its rows there; 0 if it can't be copied.
+  virtual uint64_t GetRefreshRows(Texture& texture, std::vector<RefreshCard::Rows>& rows) { return 0; }
+  // Records the copy of the texture into the renderer's buffer at `offset`.
+  virtual void CopyTextureForRefresh(Texture& texture, void* buffer, uint64_t offset) {}
+  virtual bool IsTextureReplaced(Texture& texture) { return false; }
   // A single-level texture with packed mips keeps its base level outside the mip tail unless it is
   // 16 texels or smaller on a side.
   static bool IsBaseInPackedMipTail(const TextureKey& key) {

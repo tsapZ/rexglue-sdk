@@ -24,6 +24,7 @@
 
 #include <rex/graphics/register_file.h>
 #include <rex/graphics/util/draw_list.h>
+#include <rex/graphics/util/refresh_test.h>
 #include <rex/graphics/registers.h>
 #include <rex/graphics/xenos.h>
 #include <rex/memory.h>
@@ -128,6 +129,22 @@ class CommandProcessor {
   // for instance).
   virtual void IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbuffer_width,
                          uint32_t frontbuffer_height) = 0;
+
+  // The refresh test (util/refresh_test.h), all at a guest swap before IssueSwap.
+  memory::Memory* guest_memory() const { return memory_; }
+  // Where the frame begins, for telling later which textures it used.
+  virtual uint64_t RefreshMark() { return 0; }
+  // Compares what the frame since `mark` drew with (`buffers` and its textures), if asked to, and has everything that came from the
+  // game's memory loaded again. What the card wrote itself stays.
+  virtual void RefreshCompareAndReload(bool compare, uint64_t mark, const std::vector<RefreshRange>& buffers, RefreshResult& result) {
+    result.cannot = "load its data again";
+  }
+  // A few frames later.
+  virtual void RefreshFinish(RefreshResult& result) {}
+  // Test only (gpu_refresh_spoil): has `vertices` and a texture of its choice loaded again with the next draw, false if it can't; and
+  // after that the texture's memory, not the texture.
+  virtual bool RefreshSpoil(uint64_t mark, const RefreshRange& vertices, RefreshRange& texture) { return false; }
+  virtual void RefreshSpoiled(const RefreshRange& texture) {}
 
   // May be called not only from the command processor thread when the command
   // processor is paused, and the termination of this function may be explicitly
@@ -343,6 +360,9 @@ class CommandProcessor {
   Shader* active_vertex_shader_ = nullptr;
   Shader* active_pixel_shader_ = nullptr;
   DrawList draw_list_;  // gpu_draw_list
+  RefreshTest refresh_test_;
+  // Draws the backend took as done but left out, as their pipeline or a picture they need wasn't ready.
+  uint64_t left_out_draws_ = 0;
 
   bool paused_ = false;
 

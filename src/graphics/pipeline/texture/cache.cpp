@@ -852,6 +852,19 @@ void TextureCache::MarkTextureOutdated(Texture& texture) {
   texture.MarkOutdated(global_critical_region_.Acquire());
 }
 
+bool TextureCache::IsTextureFromCpu(Texture& texture) {
+  const TextureKey& key = texture.key();
+  return !key.scaled_resolve && !IsTextureReplaced(texture) &&
+         !shared_memory().HasGpuWrittenPage(key.base_page << 12, texture.GetGuestBaseSize()) &&
+         !shared_memory().HasGpuWrittenPage(key.mip_page << 12, texture.GetGuestMipsSize());
+}
+
+bool TextureCache::ReloadTextureNow(Texture& texture) {
+  const uint64_t uploads = shared_memory().upload_count();
+  MarkTextureOutdated(texture);
+  return LoadTextureData(texture) && !texture.outdated_mask() && shared_memory().upload_count() == uploads;
+}
+
 void TextureCache::ForEachTextureAtBasePage(uint32_t base_page,
                                             const std::function<void(Texture&)>& visit) {
   auto range = textures_by_base_page_.equal_range(base_page);

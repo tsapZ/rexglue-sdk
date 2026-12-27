@@ -19,6 +19,8 @@ set(REXGPU_NATIVE_BASE_SOURCES
     command_processor.cpp
     util/draw.cpp
     util/draw_list.cpp
+    util/refresh_test.cpp
+    util/refresh_shared.cpp
     pipeline/shader/translator.cpp
     pipeline/shader/translator_disasm.cpp
 )

@@ -1446,6 +1446,49 @@ bool D3D12TextureCache::MakeScaledResolveRangeCurrent(uint32_t start_unscaled,
   return true;
 }
 
+uint64_t D3D12TextureCache::GetRefreshRows(Texture& texture, std::vector<RefreshCard::Rows>& rows) {
+  const D3D12_RESOURCE_DESC desc = static_cast<D3D12Texture&>(texture).resource()->GetDesc();
+  const UINT count = desc.MipLevels * (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : desc.DepthOrArraySize);
+  std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> places(count);
+  std::vector<UINT> row_counts(count);
+  std::vector<UINT64> row_bytes(count);
+  UINT64 total = 0;
+  command_processor_.GetD3D12Provider().GetDevice()->GetCopyableFootprints(&desc, 0, count, 0, places.data(), row_counts.data(),
+                                                                          row_bytes.data(), &total);
+  if (total == UINT64_MAX) return 0;
+  for (UINT i = 0; i < count; ++i) {
+    rows.push_back({places[i].Offset, uint32_t(row_bytes[i]), places[i].Footprint.RowPitch, row_counts[i] * places[i].Footprint.Depth});
+  }
+  return total;
+}
+
+void D3D12TextureCache::CopyTextureForRefresh(Texture& texture, void* buffer, uint64_t offset) {
+  D3D12Texture& d3d12_texture = static_cast<D3D12Texture&>(texture);
+  const D3D12_RESOURCE_DESC desc = d3d12_texture.resource()->GetDesc();
+  const UINT count = desc.MipLevels * (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : desc.DepthOrArraySize);
+  std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> places(count);
+  command_processor_.GetD3D12Provider().GetDevice()->GetCopyableFootprints(&desc, 0, count, offset, places.data(), nullptr, nullptr,
+                                                                          nullptr);
+  d3d12_texture.MarkAsUsed();
+  command_processor_.PushTransitionBarrier(d3d12_texture.resource(), d3d12_texture.SetResourceState(D3D12_RESOURCE_STATE_COPY_SOURCE),
+                                           D3D12_RESOURCE_STATE_COPY_SOURCE);
+  command_processor_.SubmitBarriers();
+  for (UINT i = 0; i < count; ++i) {
+    D3D12_TEXTURE_COPY_LOCATION from = {}, to = {};
+    from.pResource = d3d12_texture.resource();
+    from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    from.SubresourceIndex = i;
+    to.pResource = static_cast<ID3D12Resource*>(buffer);
+    to.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    to.PlacedFootprint = places[i];
+    command_processor_.GetDeferredCommandList().CopyTexture(to, from);
+  }
+}
+
+bool D3D12TextureCache::IsTextureReplaced(Texture& texture) {
+  return static_cast<D3D12Texture&>(texture).replaced_mip_levels() != 0;
+}
+
 void D3D12TextureCache::TransitionCurrentScaledResolveRange(D3D12_RESOURCE_STATES new_state) {
   assert_true(IsDrawResolutionScaled());
   ScaledResolveVirtualBuffer& buffer = GetCurrentScaledResolveBuffer();

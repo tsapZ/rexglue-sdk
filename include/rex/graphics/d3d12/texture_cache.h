@@ -91,6 +91,11 @@ class D3D12TextureCache final : public TextureCache {
 
   ~D3D12TextureCache();
 
+  // The refresh test (util/refresh_test.h).
+  uint64_t GetRefreshRows(Texture& texture, std::vector<RefreshCard::Rows>& rows) override;
+  void CopyTextureForRefresh(Texture& texture, void* buffer, uint64_t offset) override;
+  bool IsTextureReplaced(Texture& texture) override;
+
   void ClearCache() override;
 
   void BeginSubmission(uint64_t new_submission_index) override;
