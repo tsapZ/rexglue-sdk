@@ -121,16 +121,6 @@ bool SharedMemory::HasGpuWrittenPage(uint32_t start, uint32_t length) {
   return false;
 }
 
-void SharedMemory::DropCpuPages(uint32_t start, uint32_t length) {
-  if (!length || start >= kBufferSize) return;
-  const uint32_t last = (start + std::min(length, kBufferSize - start) - 1) >> page_size_log2_;
-  auto global_lock = global_critical_region_.Acquire();
-  for (uint32_t page = start >> page_size_log2_; page <= last; ++page) {
-    const uint64_t bit = uint64_t(1) << (page & 63);
-    if (!(system_page_flags_valid_and_gpu_written_[page >> 6] & bit)) system_page_flags_valid_[page >> 6] &= ~bit;
-  }
-}
-
 void SharedMemory::ClearCache() {
   // Keeping GPU-written data, so "invalidated by GPU".
   FireWatches(0, (kBufferSize - 1) >> page_size_log2_, true);

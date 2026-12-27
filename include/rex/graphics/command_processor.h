@@ -141,10 +141,6 @@ class CommandProcessor {
   }
   // A few frames later.
   virtual void RefreshFinish(RefreshResult& result) {}
-  // Test only (gpu_refresh_spoil): has `vertices` and a texture of its choice loaded again with the next draw, false if it can't; and
-  // after that the texture's memory, not the texture.
-  virtual bool RefreshSpoil(uint64_t mark, const RefreshRange& vertices, RefreshRange& texture) { return false; }
-  virtual void RefreshSpoiled(const RefreshRange& texture) {}
 
   // May be called not only from the command processor thread when the command
   // processor is paused, and the termination of this function may be explicitly

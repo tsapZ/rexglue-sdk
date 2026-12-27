@@ -107,7 +107,6 @@ class RefreshTest {
 
  private:
   enum class State { kIdle, kFrame, kSettling };
-  void SpoilForTest(CommandProcessor& processor);
 
   State state_ = State::kIdle;
   GpuRefresh what_ = GpuRefresh::kNothing;
@@ -121,14 +120,10 @@ class RefreshTest {
   std::map<std::tuple<uint32_t, uint32_t, uint32_t>, uint32_t> ranges_;
   RefreshResult result_;
   std::vector<RefreshRange> Ranges();  // ranges_ as a list, and empties it
-  uint32_t spoiled_ = 0;
-  int spoil_state_ = 0;  // 1: the frame that shows what there is to spoil, 2: the one that loads it
-  std::vector<std::pair<RefreshRange, std::vector<uint8_t>>> spoil_kept_;
 };
 
-// For the renderers with a SharedMemory and a TextureCache: CommandProcessor's RefreshCompareAndReload and RefreshSpoil.
+// For the renderers with a SharedMemory and a TextureCache: CommandProcessor's RefreshCompareAndReload.
 void RefreshShared(SharedMemory& memory, TextureCache& textures, RefreshCard& card, bool compare, uint64_t mark,
                    const std::vector<RefreshRange>& buffers, RefreshResult& result);
-bool RefreshSharedSpoil(SharedMemory& memory, TextureCache& textures, uint64_t mark, const RefreshRange& vertices, RefreshRange& texture);
 
 }  // namespace rex::graphics

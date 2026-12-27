@@ -40,7 +40,6 @@ class SharedMemory {
   // by the GPU; whether some of it was written by the GPU; and forgetting the range's pages that aren't, which tells no watch.
   bool IsRangeFromCpu(uint32_t start, uint32_t length);
   bool HasGpuWrittenPage(uint32_t start, uint32_t length);
-  void DropCpuPages(uint32_t start, uint32_t length);
   // Counts up whenever a request had something to upload.
   uint64_t upload_count() const { return upload_count_; }
 

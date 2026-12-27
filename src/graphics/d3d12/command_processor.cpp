@@ -5364,12 +5364,6 @@ void D3D12CommandProcessor::RefreshCompareAndReload(bool compare, uint64_t mark,
   RefreshShared(*shared_memory_, *texture_cache_, card, compare, mark, buffers, result);
 }
 
-bool D3D12CommandProcessor::RefreshSpoil(uint64_t mark, const RefreshRange& vertices, RefreshRange& texture) {
-  return RefreshSharedSpoil(*shared_memory_, *texture_cache_, mark, vertices, texture);
-}
-
-void D3D12CommandProcessor::RefreshSpoiled(const RefreshRange& texture) { shared_memory_->DropCpuPages(texture.address, texture.size); }
-
 ID3D12Resource* D3D12CommandProcessor::RequestReadbackBuffer(uint32_t size) {
   if (size == 0) {
     return nullptr;

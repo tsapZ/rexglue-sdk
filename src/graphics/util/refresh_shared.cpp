@@ -163,31 +163,11 @@ static void Refresh(SharedMemory& memory, TextureCache& cache, RefreshCard& card
   memory.SetSystemPageBlocksValidWithGpuDataWritten();
 }
 
-static bool Spoil(SharedMemory& memory, TextureCache& cache, uint64_t mark, const RefreshRange& vertices, RefreshRange& range) {
-  if (!memory.IsRangeFromCpu(vertices.address, vertices.size)) return false;
-  TextureCache::Texture* found = nullptr;
-  cache.ForEachTexture([&](TextureCache::Texture& texture) {
-    const uint32_t size = texture.GetGuestBaseSize();
-    if (texture.last_usage_submission_index() < mark || texture.outdated_mask() || !size || size > 4 * 1024 * 1024) return;
-    if (!cache.IsTextureFromCpu(texture) || (found && found->GetGuestBaseSize() >= size)) return;
-    found = &texture;
-  });
-  if (!found) return false;
-  range = {RefreshRange::kTexture, uint32_t(found->key().base_page) << 12, found->GetGuestBaseSize()};
-  cache.MarkTextureOutdated(*found);
-  memory.DropCpuPages(range.address, range.size);
-  memory.DropCpuPages(vertices.address, vertices.size);
-  return true;
-}
 };
 
 void RefreshShared(SharedMemory& memory, TextureCache& cache, RefreshCard& card, bool compare, uint64_t mark,
                    const std::vector<RefreshRange>& buffers, RefreshResult& result) {
   RefreshAccess::Refresh(memory, cache, card, compare, mark, buffers, result);
-}
-
-bool RefreshSharedSpoil(SharedMemory& memory, TextureCache& cache, uint64_t mark, const RefreshRange& vertices, RefreshRange& range) {
-  return RefreshAccess::Spoil(memory, cache, mark, vertices, range);
 }
 
 }  // namespace rex::graphics

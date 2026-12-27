@@ -217,8 +217,6 @@ class D3D12CommandProcessor : public CommandProcessor {
 
   uint64_t RefreshMark() override;
   void RefreshCompareAndReload(bool compare, uint64_t mark, const std::vector<RefreshRange>& buffers, RefreshResult& result) override;
-  bool RefreshSpoil(uint64_t mark, const RefreshRange& vertices, RefreshRange& texture) override;
-  void RefreshSpoiled(const RefreshRange& texture) override;
 
   void OnPrimaryBufferEnd() override;
 
