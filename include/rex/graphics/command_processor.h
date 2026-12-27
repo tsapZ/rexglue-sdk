@@ -324,6 +324,24 @@ class CommandProcessor {
   uint32_t read_ptr_index_ = 0;
   uint32_t read_ptr_update_freq_ = 0;
   uint32_t read_ptr_writeback_ptr_ = 0;
+  uint32_t primary_packet_index_ = 0;  // the packet of the primary ring that is being worked on
+
+  // What the guest can see of the command stream. With guest_turns_gpu_beside it is kept, and handed out
+  // in its order where the guest threads wait for it (guest_turns.h). Command thread only.
+  struct GuestEffect {
+    enum class Kind { kStore, kStoreCounter, kExtents, kSampleCounts, kInterrupt };
+    Kind kind;
+    uint32_t address;  // physical; kInterrupt: the processor
+    uint32_t value;    // kStore: as it goes into memory; kStoreCounter: the byte order; kSampleCounts: the count
+  };
+  std::vector<GuestEffect> guest_effects_;
+  void GiveToGuest(const GuestEffect& effect);
+  void MakeGuestEffect(const GuestEffect& effect);
+  void HandOutGuestEffects();
+  // Guest threads in turn, when a wait packet stops the command thread: the read pointer up to that packet.
+  void GiveReadPointerAtWait();
+  // A word of guest memory with what is kept for it.
+  uint32_t LoadWithGuestEffects(uint32_t address);
 
   std::unique_ptr<rex::thread::Event> write_ptr_index_event_;
   std::atomic<uint32_t> write_ptr_index_;

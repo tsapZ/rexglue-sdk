@@ -44,6 +44,7 @@
 #include <cstdint>
 #include <thread>
 
+#include <rex/thread/guest_turns.h>
 #include <rex/thread/wait_stats.h>
 
 #if defined(_M_X64) || defined(__x86_64__) || defined(_M_IX86) || defined(__i386__)
@@ -74,6 +75,10 @@ void GuestSpinNap();
 
 // site: the guest address of the cctpl.
 inline void GuestSpinPause(uint32_t site) {
+  if (turns::On()) {
+    turns::SpinPause(site);
+    return;
+  }
   using Clock = std::chrono::steady_clock;
   constexpr Clock::duration kWaitGap = std::chrono::microseconds(50);  // a longer pause ends the wait
   // Closer steps are spinning. 2 us, not less: a gap holds a clock read too, about 1 us where the
@@ -130,6 +135,19 @@ inline void GuestSpinPause(uint32_t site) {
   s.last = after;
   WaitStats::Add(sleep ? s.stats->spin_sleep_ns : s.stats->spin_yield_ns,
                  std::chrono::duration_cast<std::chrono::nanoseconds>(after - now).count());
+}
+
+// db16cyc, the other pause of the guest's loops: some wait for another thread's memory with nothing
+// else in them. Only for guest threads in turn; it does nothing without them, as ever.
+// site: the guest address of the db16cyc.
+inline void GuestSpinHint(uint32_t site) {
+  if (turns::On()) turns::SpinHint(site);
+}
+
+// An atomic (lwarx, or "interrupts off" around it) or a memory barrier: where guest threads speak to each other without the kernel. Only
+// for a thread beside the one that has the turn (guest_turns.h, BesideBegin); it does nothing otherwise.
+inline void GuestSyncPoint() {
+  if (turns::On()) turns::InOrder();
 }
 
 }  // namespace rex::thread

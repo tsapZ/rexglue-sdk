@@ -17,6 +17,7 @@
 
 #include <rex/cvar.h>
 #include <rex/logging.h>
+#include <rex/thread/guest_turns.h>
 
 REXCVAR_DEFINE_STRING(system_link_address, "", "Kernel",
                       "The IPv4 address this copy uses for the game's own LAN play; empty: no LAN play");
@@ -130,6 +131,12 @@ uint64_t player_id(uint32_t address) {
 void fill_random(void* out, uint32_t length) {
   static thread_local std::random_device device;
   auto* bytes = static_cast<uint8_t*>(out);
+  if (rex::thread::turns::HasTurn()) {
+    // Guest threads in turn: the same numbers in every run (nobody else asks meanwhile).
+    static std::mt19937 fixed;
+    for (uint32_t i = 0; i < length; ++i) bytes[i] = uint8_t(fixed());
+    return;
+  }
   for (uint32_t i = 0; i < length; ++i) {
     bytes[i] = uint8_t(device());
   }

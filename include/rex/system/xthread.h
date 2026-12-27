@@ -386,6 +386,10 @@ class XThread : public XObject {
   X_STATUS Delay(uint32_t processor_mode, uint32_t alertable, uint64_t interval);
 
   rex::thread::Thread* thread() { return thread_.get(); }
+  // Guest threads in turn (rex/thread/guest_turns.h): this thread's place there, or nullptr.
+  rex::thread::turns::Thread* turn_record() const { return turn_record_; }
+  // Something was put in its APC list: ends its alertable wait, or the next one.
+  void HintApc();
   runtime::ThreadState* thread_state() { return thread_state_.get(); }
 
   virtual bool Save(stream::ByteStream* stream) override;
@@ -442,6 +446,7 @@ class XThread : public XObject {
   uint32_t apc_lock_old_irql_ = 0;
 
   std::unique_ptr<rex::thread::Thread> thread_ = nullptr;
+  rex::thread::turns::Thread* turn_record_ = nullptr;
   rex::thread::Fiber* main_fiber_ = nullptr;
 };
 

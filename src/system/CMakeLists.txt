@@ -50,6 +50,10 @@ set(REXSYSTEM_SOURCES
     draw_list_request.cpp
     edram_layout.cpp
     frame_gate.cpp
+    guest_turns_dialog.cpp
+    guest_turns_link.cpp
+    guest_turns_log.cpp
+    guest_turns_session.cpp
     thread.cpp
     thread_state.cpp
     xex_module.cpp

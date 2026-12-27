@@ -870,3 +870,64 @@ TEST_CASE("cvar InvokeCommand dispatches commands", "[cvar]") {
     CHECK_FALSE(rex::cvar::InvokeCommand("does_not_exist", ""));
   }
 }
+
+TEST_CASE("cvar held for a session", "[cvar]") {
+  using rex::cvar::HoldForSession;
+  using rex::cvar::ReadForSession;
+  rex::cvar::testing::ResetAllForTesting();
+
+  SECTION("nothing changes it, and the settings file keeps the player's own value") {
+    REQUIRE(rex::cvar::SetFlagByName("test_int32_flag", "7"));
+    REQUIRE(HoldForSession({"test_int32_flag", true, "9"}));
+    CHECK(REXCVAR_GET(test_int32_flag) == 9);
+    CHECK(rex::cvar::IsHeldForSession("test_int32_flag"));
+    CHECK_FALSE(rex::cvar::SetFlagByName("test_int32_flag", "8"));
+    CHECK_FALSE(rex::cvar::SetFlagAsProgramDefault("test_int32_flag", "8"));
+    rex::cvar::ResetToDefault("test_int32_flag");
+    CHECK(REXCVAR_GET(test_int32_flag) == 9);
+    // Twice: still the player's own one behind it.
+    REQUIRE(HoldForSession({"test_int32_flag", true, "10"}));
+
+    const auto path = std::filesystem::temp_directory_path() / "test_held_cvars.toml";
+    rex::cvar::SaveConfig(path);
+    std::ifstream file(path);
+    const std::string content((std::istreambuf_iterator<char>(file)),
+                              std::istreambuf_iterator<char>());
+    file.close();
+    std::filesystem::remove(path);
+    CHECK(content.find("test_int32_flag = 7") != std::string::npos);
+    CHECK(content.find("test_int32_flag = 10") == std::string::npos);
+  }
+
+  SECTION("a value the player never had isn't saved") {
+    REQUIRE(HoldForSession({"test_string_flag", true, "theirs"}));
+    const std::string saved = rex::cvar::SerializeUserSettingsToTOML();
+    CHECK(saved.find("test_string_flag") == std::string::npos);
+  }
+
+  SECTION("where nobody chose, the program's default still applies") {
+    REQUIRE(rex::cvar::SetFlagByName("test_int32_flag", "7"));
+    REQUIRE(HoldForSession({"test_int32_flag", false, "42"}));
+    CHECK(REXCVAR_GET(test_int32_flag) == 42);
+    CHECK(rex::cvar::SetFlagAsProgramDefault("test_int32_flag", "43"));
+    CHECK(REXCVAR_GET(test_int32_flag) == 43);
+    CHECK_FALSE(rex::cvar::SetFlagByName("test_int32_flag", "44"));
+  }
+
+  SECTION("a value it doesn't take") {
+    CHECK_FALSE(HoldForSession({"test_ranged_flag", true, "11"}));
+    CHECK_FALSE(HoldForSession({"test_enum_flag", true, "none"}));
+    CHECK_FALSE(HoldForSession({"test_bool_flag", true, "perhaps"}));
+    CHECK_FALSE(rex::cvar::IsHeldForSession("test_ranged_flag"));
+  }
+
+  SECTION("what is read") {
+    CHECK_FALSE(ReadForSession("test_int32_flag").chosen);
+    CHECK(ReadForSession("test_int32_flag").value == "42");
+    REQUIRE(rex::cvar::SetFlagByName("test_int32_flag", "7"));
+    CHECK(ReadForSession("test_int32_flag").chosen);
+    CHECK(ReadForSession("test_int32_flag").value == "7");
+    CHECK_FALSE(ReadForSession("test_not_there").chosen);
+  }
+  rex::cvar::testing::ResetAllForTesting();
+}

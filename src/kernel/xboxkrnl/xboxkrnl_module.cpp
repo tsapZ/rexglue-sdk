@@ -35,6 +35,7 @@
 #include <rex/system/kernel_state.h>
 #include <rex/system/user_module.h>
 #include <rex/system/xthread.h>
+#include <rex/thread/guest_turns.h>
 
 REXCVAR_DEFINE_BOOL(log_high_frequency_kernel_calls, false, "Kernel",
                     "Log kernel calls with the kHighFrequency tag");
@@ -192,8 +193,16 @@ XboxkrnlModule::XboxkrnlModule(Runtime* emulator, KernelState* kernel_state)
   memory::store_and_swap<uint32_t>(lpKeTimeStampBundle + 16,
                                    chrono::Clock::QueryGuestUptimeMillis());
   memory::store_and_swap<uint32_t>(lpKeTimeStampBundle + 20, 0);
+  // Guest threads in turn: written by whoever moves the guest's clock, not by a host timer.
+  rex::thread::turns::SetClockListener(
+      [](void* bundle, uint64_t now) {
+        memory::store_and_swap<uint32_t>(static_cast<uint8_t*>(bundle) + 16,
+                                         uint32_t(now / rex::thread::turns::kTicksPerMs));
+      },
+      lpKeTimeStampBundle);
   timestamp_timer_ = rex::thread::HighResolutionTimer::CreateRepeating(
       std::chrono::milliseconds(1), [lpKeTimeStampBundle]() {
+        if (rex::thread::turns::On()) return;
         memory::store_and_swap<uint32_t>(lpKeTimeStampBundle + 16,
                                          chrono::Clock::QueryGuestUptimeMillis());
       });

@@ -13,6 +13,7 @@
 #include <rex/runtime.h>
 #include <rex/string.h>
 #include <rex/system/flags.h>
+#include <rex/system/guest_turns_dialog.h>
 #include <rex/system/kernel_state.h>
 
 #include <imgui.h>
@@ -24,6 +25,7 @@ REXCVAR_DEFINE_BOOL(headless, false, "Kernel",
 #include <rex/types.h>
 #include <rex/system/xtypes.h>
 #include <rex/thread.h>
+#include <rex/thread/guest_turns.h>
 #include <rex/ui/imgui_dialog.h>
 #include <rex/ui/imgui_drawer.h>
 #include <rex/ui/window.h>
@@ -90,6 +92,7 @@ X_RESULT xeXamDispatchDialog(T* dialog, std::function<X_RESULT(T*)> close_callba
     rex::thread::Fence fence;
     rex::ui::WindowedAppContext* app_context = REX_KERNEL_STATE()->emulator()->app_context();
     if (app_context) {
+      rex::thread::turns::Away away;  // the player takes as long as it takes
       // Counted (xam_dialogs_shown_), and the game's input held, before the UI thread shows it: from the dialog's
       // first frame on (xam_input.cpp, HideInputDuringDialog).
       XamInputDialogOpened();
@@ -108,7 +111,7 @@ X_RESULT xeXamDispatchDialog(T* dialog, std::function<X_RESULT(T*)> close_callba
     return result;
   };
   auto post = []() {
-    rex::thread::Sleep(std::chrono::milliseconds(100));
+    rex::thread::turns::SleepFor(std::chrono::milliseconds(100));
     // Broadcast XN_SYS_UI = false
     REX_KERNEL_STATE()->BroadcastNotification(0x9, false);
   };
@@ -139,6 +142,7 @@ X_RESULT xeXamDispatchDialogEx(T* dialog,
     });
     rex::thread::Fence fence;
     if (app_context) {
+      rex::thread::turns::Away away;  // the player takes as long as it takes
       // Counted, and the game's input held, before the UI thread shows it (see xeXamDispatchDialog).
       XamInputDialogOpened();
       const bool shown =
@@ -156,7 +160,7 @@ X_RESULT xeXamDispatchDialogEx(T* dialog,
     return result;
   };
   auto post = []() {
-    rex::thread::Sleep(std::chrono::milliseconds(100));
+    rex::thread::turns::SleepFor(std::chrono::milliseconds(100));
     // Broadcast XN_SYS_UI = false
     REX_KERNEL_STATE()->BroadcastNotification(0x9, false);
   };
@@ -180,7 +184,7 @@ X_RESULT xeXamDispatchHeadless(std::function<X_RESULT()> run_callback, uint32_t 
     REX_KERNEL_STATE()->BroadcastNotification(0x9, true);
   };
   auto post = []() {
-    rex::thread::Sleep(std::chrono::milliseconds(100));
+    rex::thread::turns::SleepFor(std::chrono::milliseconds(100));
     REXKRNL_DEBUG("xeXamDispatchHeadless: Broadcasting XN_SYS_UI = false");
     // Broadcast XN_SYS_UI = false
     REX_KERNEL_STATE()->BroadcastNotification(0x9, false);
@@ -203,7 +207,7 @@ X_RESULT xeXamDispatchHeadlessEx(std::function<X_RESULT(uint32_t&, uint32_t&)> r
     REX_KERNEL_STATE()->BroadcastNotification(0x9, true);
   };
   auto post = []() {
-    rex::thread::Sleep(std::chrono::milliseconds(100));
+    rex::thread::turns::SleepFor(std::chrono::milliseconds(100));
     // Broadcast XN_SYS_UI = false
     REX_KERNEL_STATE()->BroadcastNotification(0x9, false);
   };
@@ -218,6 +222,29 @@ X_RESULT xeXamDispatchHeadlessEx(std::function<X_RESULT(uint32_t&, uint32_t&)> r
     REX_KERNEL_STATE()->CompleteOverlappedDeferredEx(run_callback, overlapped, pre, post);
     return X_ERROR_IO_PENDING;
   }
+}
+
+// Two linked copies of a game (guest_turns_link): one player's window, the same answer in both
+// (guest_turns_dialog.h). Everything the game can see happens in both at the same guest time: the
+// notifications and delays around it, that the console has the controllers (XamIsUIActive,
+// xam_input.cpp), the answer. `make` makes the dialog, on the UI thread. None: the title ends, and
+// the game's memory is left alone.
+std::optional<GuestTurnsAnswer> AskLinked(
+    GuestTurnsQuestion question, uint32_t user,
+    const std::function<void(ui::ImGuiDrawer*, std::function<void(const GuestTurnsAnswer&)>)>&
+        make) {
+  const auto show = [&make](std::function<void(const GuestTurnsAnswer&)> done) {
+    const Runtime* emulator = REX_KERNEL_STATE()->emulator();
+    ui::ImGuiDrawer* drawer = emulator->imgui_drawer();
+    ui::WindowedAppContext* app_context = emulator->app_context();
+    if (REXCVAR_GET(headless) || !drawer || !app_context) return false;
+    // Not waited for: this thread stays in the order of the guest's.
+    return app_context->CallInUIThreadDeferred([make, drawer, done] { make(drawer, done); });
+  };
+  XamInputDialogOpened();
+  std::optional<GuestTurnsAnswer> answer = GuestTurnsAsk(question, user, show);
+  XamInputDialogClosed(true);
+  return answer;
 }
 
 u32 XamIsUIActive_entry() {
@@ -307,6 +334,26 @@ u32 XamShowMessageBoxUI_entry(u32 user_index, mapped_wstring title_ptr, mapped_w
     auto button = rex::memory::load_and_swap<std::u16string>(
         REX_KERNEL_MEMORY()->TranslateVirtual(button_ptr));
     buttons.push_back(rex::string::to_utf8(button));
+  }
+
+  if (GuestTurnsAskBoth()) {
+    const uint32_t user = user_index, focused = active_button;
+    auto run = [=]() -> X_RESULT {
+      const auto answer = AskLinked(
+          GuestTurnsQuestion::kMessageBox, user, [=](ui::ImGuiDrawer* drawer, const auto& done) {
+            auto* dialog = new MessageBoxDialog(drawer, title, text_str, buttons, focused);
+            dialog->set_close_callback([dialog, done] {
+              done({.kind = GuestTurnsAnswer::Kind::kButton, .button = dialog->chosen_button()});
+            });
+          });
+      if (!answer) return X_ERROR_FUNCTION_FAILED;
+      // Only a button there is: the number may come from the other copy.
+      const bool chosen =
+          answer->kind == GuestTurnsAnswer::Kind::kButton && answer->button < buttons.size();
+      *result_ptr = chosen ? answer->button : focused;
+      return X_ERROR_SUCCESS;
+    };
+    return xeXamDispatchHeadless(run, overlapped.guest_address());
   }
 
   X_RESULT result;
@@ -448,6 +495,46 @@ u32 XamShowKeyboardUI_entry(u32 user_index, u32 flags, mapped_wstring default_te
   assert_true(overlapped.guest_address() != 0);
 
   auto buffer_size = static_cast<size_t>(buffer_length) * 2;
+
+  if (GuestTurnsAskBoth()) {
+    const auto text_at = [](uint32_t address) {
+      return address ? rex::string::to_utf8(rex::memory::load_and_swap<std::u16string>(
+                           REX_KERNEL_MEMORY()->TranslateVirtual(address)))
+                     : std::string();
+    };
+    const uint32_t user = user_index, most = buffer_length;
+    auto run = [=, title_str = text_at(title.guest_address()),
+                desc_str = text_at(description.guest_address()),
+                def_text_str = text_at(default_text.guest_address())](
+                   uint32_t& extended_error, uint32_t& length) -> X_RESULT {
+      extended_error = X_ERROR_SUCCESS;
+      length = 0;
+      const auto answer = AskLinked(
+          GuestTurnsQuestion::kKeyboard, user, [=](ui::ImGuiDrawer* drawer, const auto& done) {
+            auto* dialog =
+                new KeyboardInputDialog(drawer, title_str, desc_str, def_text_str, most + 1);
+            dialog->set_close_callback([dialog, done] {
+              if (dialog->cancelled()) {
+                done({.kind = GuestTurnsAnswer::Kind::kCancelled});
+              } else {
+                // Without the zeros of the dialog's buffer.
+                done({.kind = GuestTurnsAnswer::Kind::kText, .text = dialog->text().c_str()});
+              }
+            });
+          });
+      if (!answer) return X_ERROR_FUNCTION_FAILED;
+      if (answer->kind == GuestTurnsAnswer::Kind::kCancelled) {
+        extended_error = X_ERROR_CANCELLED;
+        return X_ERROR_SUCCESS;
+      }
+      const bool typed = answer->kind == GuestTurnsAnswer::Kind::kText;
+      std::memset(buffer, 0, buffer_size);
+      rex::string::copy_and_swap_truncating(
+          buffer, rex::string::to_utf16(typed ? answer->text : def_text_str), most);
+      return X_ERROR_SUCCESS;
+    };
+    return xeXamDispatchHeadlessEx(run, overlapped.guest_address());
+  }
 
   X_RESULT result;
   if (REXCVAR_GET(headless)) {

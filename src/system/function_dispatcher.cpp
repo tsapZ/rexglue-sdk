@@ -22,6 +22,7 @@
 #include <rex/runtime.h>
 #include <rex/system/function_dispatcher.h>
 #include <rex/system/thread_state.h>
+#include <rex/thread/guest_turns.h>
 
 namespace rex::runtime {
 
@@ -66,6 +67,9 @@ bool FunctionDispatcher::Execute(ThreadState* thread_state, uint32_t address) {
     REXCPU_ERROR("Execute({:08X}): function not in function table", address);
     return false;
   }
+
+  // Guest threads in turn: a host thread takes a turn for the guest code it runs.
+  rex::thread::turns::Hold turn;
 
   auto* ctx = thread_state->context();
   auto* previous_thread_state = ThreadState::Get();
@@ -144,8 +148,11 @@ uint64_t FunctionDispatcher::ExecuteInterrupt(ThreadState* thread_state, uint32_
   SCOPE_profile_cpu_f("cpu");
   PROFILE_INTERRUPT_DISPATCHED();
 
-  // Hold the global lock during interrupt dispatch.
-  auto global_lock = global_critical_region_.Acquire();
+  // Hold the global lock during interrupt dispatch. Not with guest threads in turn: having the turn
+  // keeps everybody else out, and an interrupt routine that gives it up must not keep this lock.
+  rex::thread::turns::Hold turn;
+  auto global_lock = global_critical_region_.AcquireDeferred();
+  if (!rex::thread::turns::On()) global_lock.lock();
 
   auto* ctx = thread_state->context();
   assert_true(arg_count <= 5);

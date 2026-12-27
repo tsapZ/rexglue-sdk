@@ -12,8 +12,11 @@
 #include <rex/logging.h>
 #include <rex/stream.h>
 #include <rex/system/xevent.h>
+#include <rex/thread/guest_turns.h>
 
 namespace rex::system {
+
+namespace turns = rex::thread::turns;
 
 XEvent::XEvent(KernelState* kernel_state) : XObject(kernel_state, kObjectType) {}
 
@@ -30,6 +33,13 @@ void XEvent::Initialize(bool manual_reset, bool initial_state) {
     event_ = rex::thread::Event::CreateAutoResetEvent(initial_state);
   }
   assert_not_null(event_);
+  MakeTurnObject(manual_reset, initial_state);
+}
+
+void XEvent::MakeTurnObject(bool manual_reset, bool initial_state) {
+  if (!turns::On()) return;
+  turn_object_ = turns::NewObject(
+      manual_reset ? turns::Kind::kManualEvent : turns::Kind::kAutoEvent, initial_state, 1);
 }
 
 void XEvent::InitializeNative(void* native_ptr, X_DISPATCH_HEADER* header) {
@@ -54,13 +64,16 @@ void XEvent::InitializeNative(void* native_ptr, X_DISPATCH_HEADER* header) {
     event_ = rex::thread::Event::CreateAutoResetEvent(initial_state);
   }
   assert_not_null(event_);
+  MakeTurnObject(manual_reset_, initial_state);
 }
 
 void XEvent::Query(uint32_t* out_type, uint32_t* out_state) {
   if (out_type) {
     *out_type = manual_reset_ ? 0x00 : 0x01;
   }
-  if (out_state) {
+  if (out_state && turn_object_ && turns::On()) {
+    *out_state = turn_object_->count;
+  } else if (out_state) {
     // Query the live host event, not the stale guest header
     auto result = rex::thread::Wait(event_.get(), false, std::chrono::milliseconds(0));
     if (result == rex::thread::WaitResult::kSuccess) {
@@ -74,22 +87,34 @@ void XEvent::Query(uint32_t* out_type, uint32_t* out_state) {
 }
 
 int32_t XEvent::Set(uint32_t priority_increment, bool wait) {
+  if (turn_object_ && turns::On()) {
+    turns::SetEvent(turn_object_);
+    return 1;
+  }
   event_->Set();
   return 1;
 }
 
 int32_t XEvent::Pulse(uint32_t priority_increment, bool wait) {
+  if (turn_object_ && turns::On()) {
+    turns::PulseEvent(turn_object_);
+    return 1;
+  }
   event_->Pulse();
   return 1;
 }
 
 int32_t XEvent::Reset() {
+  if (turn_object_ && turns::On()) {
+    turns::ResetEvent(turn_object_);
+    return 1;
+  }
   event_->Reset();
   return 1;
 }
 
 void XEvent::Clear() {
-  event_->Reset();
+  Reset();
 }
 
 bool XEvent::Save(stream::ByteStream* stream) {

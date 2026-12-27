@@ -11,6 +11,7 @@ add_library(rexcore OBJECT
     exception_handler.cpp
     filesystem.cpp
     filesystem_wildcard.cpp
+    guest_turns.cpp
     hash.cpp
     logging.cpp
     memory.cpp
@@ -19,6 +20,7 @@ add_library(rexcore OBJECT
     string_buffer.cpp
     threading.cpp
     timer_queue.cpp
+    turn_order.cpp
     utf8.cpp
     wait_stats.cpp
     vec128.cpp

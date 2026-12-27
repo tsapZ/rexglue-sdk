@@ -28,6 +28,7 @@
 #include <rex/system/xsymboliclink.h>
 #include <rex/system/xthread.h>
 #include <rex/system/xtypes.h>
+#include <rex/thread/guest_turns.h>
 #include <rex/thread/mutex.h>
 
 namespace rex::kernel::xboxkrnl {
@@ -186,6 +187,16 @@ u32 NtOpenFile_entry(mapped_u32 handle_out, u32 desired_access,
                             open_options);
 }
 
+namespace {
+// Guest threads in turn: file work is done on the calling thread before the call returns, however
+// long the disk took. The guest sees a fixed time for it: 20 us and 400 MB/s, a fast disk.
+void ChargeFileTime(uint32_t bytes) {
+  if (!rex::thread::turns::On()) return;
+  using rex::thread::turns::kTicksPerSecond;
+  rex::thread::turns::Charge(kTicksPerSecond / 50000 + bytes / (400'000'000 / kTicksPerSecond));
+}
+}  // namespace
+
 u32 NtReadFile_entry(u32 file_handle, u32 event_handle, mapped_void apc_routine_ptr,
                      mapped_void apc_context, ppc_ptr_t<X_IO_STATUS_BLOCK> io_status_block,
                      mapped_void buffer, u32 buffer_length, mapped_u64 byte_offset_ptr) {
@@ -295,6 +306,7 @@ u32 NtReadFile_entry(u32 file_handle, u32 event_handle, mapped_void apc_routine_
     REXKRNL_IMPORT_RESULT("NtReadFile", "{:#x} (apc_requested={}, apc_queued={})", result,
                           apc_requested, apc_queued);
   }
+  ChargeFileTime(buffer_length);
   return result;
 }
 
@@ -378,6 +390,7 @@ u32 NtReadFileScatter_entry(u32 file_handle, u32 event_handle, mapped_void apc_r
     ev->Set(0, false);
   }
 
+  ChargeFileTime(length);
   return result;
 }
 
@@ -452,6 +465,7 @@ u32 NtWriteFile_entry(u32 file_handle, u32 event_handle, u32 apc_routine, mapped
     ev->Set(0, false);
   }
 
+  ChargeFileTime(buffer_length);
   return result;
 }
 

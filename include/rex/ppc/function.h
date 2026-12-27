@@ -28,6 +28,7 @@
 #include <rex/system/kernel_state.h>
 #include <rex/system/thread_state.h>
 #include <rex/system/xmemory.h>
+#include <rex/thread/guest_turns.h>
 #include <rex/types.h>
 
 namespace rex::ppc {
@@ -405,6 +406,9 @@ void _translate_args_to_guest(PPCContext& ctx, uint8_t* base, std::tuple<TArgs..
 template <auto Func>
 __attribute__((noinline)) void HostToGuestFunction(PPCContext& ctx, uint8_t* base) {
   using ret_t = decltype(std::apply(Func, function_args(Func)));
+
+  // A kernel call has its place in the order (BesideBegin).
+  if (rex::thread::turns::On()) rex::thread::turns::InOrder();
 
   auto args = function_args(Func);
   _translate_args_to_host<Func>(ctx, base, args);

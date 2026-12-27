@@ -21,6 +21,7 @@
 #include <rex/system/function_dispatcher.h>
 #include <rex/system/thread_state.h>
 #include <rex/system/xthread.h>
+#include <rex/thread/guest_turns.h>
 
 extern "C" {
 #include "libavutil/log.h"
@@ -275,6 +276,7 @@ uint32_t XmaDecoder::ReadRegister(uint32_t addr) {
 }
 
 void XmaDecoder::WriteRegister(uint32_t addr, uint32_t value) {
+  if (rex::thread::turns::On()) rex::thread::turns::InOrder();
   SCOPE_profile_cpu_f("apu");
 
   uint32_t r = (addr & 0xFFFF) / 4;
@@ -310,7 +312,9 @@ void XmaDecoder::WriteRegister(uint32_t addr, uint32_t value) {
         }
       }
     }
-    work_event_->Set();
+    // The work above is all of it (Work() takes the context's enable back), so guest threads in
+    // turn leave the worker asleep: it would write to guest memory at any time.
+    if (!rex::thread::turns::On()) work_event_->Set();
   } else if (r >= XmaRegister::Context0Lock && r <= XmaRegister::Context9Lock) {
     // Context lock command.
     // This requests a lock by flagging the context.

@@ -14,8 +14,11 @@
 #include <rex/stream.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/xnotifylistener.h>
+#include <rex/thread/guest_turns.h>
 
 namespace rex::system {
+
+namespace turns = rex::thread::turns;
 
 XNotifyListener::XNotifyListener(KernelState* kernel_state) : XObject(kernel_state, kObjectType) {}
 
@@ -26,6 +29,7 @@ void XNotifyListener::Initialize(uint64_t mask, uint32_t max_version) {
 
   wait_handle_ = rex::thread::Event::CreateManualResetEvent(false);
   assert_not_null(wait_handle_);
+  if (turns::On()) turn_object_ = turns::NewObject(turns::Kind::kManualEvent, 0, 1);
   mask_ = mask;
   max_version_ = max_version;
 
@@ -44,7 +48,17 @@ void XNotifyListener::EnqueueNotification(XNotificationID id, uint32_t data) {
   }
   auto global_lock = global_critical_region_.Acquire();
   notifications_.push_back(std::pair<XNotificationID, uint32_t>(id, data));
-  wait_handle_->Set();
+  SetWaitHandle(true);
+}
+
+void XNotifyListener::SetWaitHandle(bool signalled) {
+  if (turn_object_ && turns::On()) {
+    signalled ? turns::SetEvent(turn_object_) : turns::ResetEvent(turn_object_);
+  } else if (signalled) {
+    wait_handle_->Set();
+  } else {
+    wait_handle_->Reset();
+  }
 }
 
 bool XNotifyListener::DequeueNotification(XNotificationID* out_id, uint32_t* out_data) {
@@ -57,7 +71,7 @@ bool XNotifyListener::DequeueNotification(XNotificationID* out_id, uint32_t* out
     *out_data = it->second;
     notifications_.erase(it);
     if (!notifications_.size()) {
-      wait_handle_->Reset();
+      SetWaitHandle(false);
     }
   }
   return dequeued;
@@ -77,7 +91,7 @@ bool XNotifyListener::DequeueNotification(XNotificationID id, uint32_t* out_data
     *out_data = it->second;
     notifications_.erase(it);
     if (!notifications_.size()) {
-      wait_handle_->Reset();
+      SetWaitHandle(false);
     }
     break;
   }

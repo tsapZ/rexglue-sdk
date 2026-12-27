@@ -46,6 +46,8 @@ class XEvent : public XObject {
   rex::thread::WaitHandle* GetWaitHandle() override { return event_.get(); }
 
  private:
+  void MakeTurnObject(bool manual_reset, bool initial_state);
+
   bool manual_reset_ = false;
   std::unique_ptr<rex::thread::Event> event_;
 };

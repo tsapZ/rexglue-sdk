@@ -42,6 +42,9 @@ class XTimer : public XObject {
                     bool resume);
   X_STATUS Cancel();
 
+  // Guest threads in turn: the timer fired; on the thread that set it.
+  void EnqueueCallback();
+
  protected:
   rex::thread::WaitHandle* GetWaitHandle() override { return timer_.get(); }
 

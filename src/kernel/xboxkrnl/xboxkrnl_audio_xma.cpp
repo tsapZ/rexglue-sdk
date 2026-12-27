@@ -19,6 +19,7 @@
 #include <rex/audio/xma/decoder.h>
 #include <rex/kernel/xboxkrnl/private.h>
 #include <rex/logging.h>
+#include <rex/thread/guest_turns.h>
 #include <rex/hook.h>
 #include <rex/types.h>
 #include <rex/runtime.h>
@@ -347,7 +348,7 @@ u32 XMABlockWhileInUse_entry(mapped_void context_ptr) {
     if (!context.work_buffer_ptr) {
       break;
     }
-    rex::thread::Sleep(std::chrono::milliseconds(1));
+    rex::thread::turns::SleepFor(std::chrono::milliseconds(1));
   } while (true);
   return 0;
 }

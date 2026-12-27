@@ -31,14 +31,16 @@ bool build_attn(BuilderContext& ctx) {
 }
 
 bool build_sync(BuilderContext& ctx) {
-  // Memory barrier, x86 has strong ordering so this is a no-op
-  (void)ctx;
+  // Memory barrier, x86 has strong ordering so this is a no-op. Guest threads in turn: a thread that runs
+  // beside the others may have something to tell them here (rex/thread/guest_turns.h, BesideBegin).
+  ctx.println("\tREX_SYNC_POINT();");
   return true;
 }
 
 bool build_lwsync(BuilderContext& ctx) {
-  // Lightweight memory barrier, x86 has strong ordering so this is a no-op
-  (void)ctx;
+  // Lightweight memory barrier, x86 has strong ordering so this is a no-op; for guest threads in turn see
+  // build_sync
+  ctx.println("\tREX_SYNC_POINT();");
   return true;
 }
 
@@ -49,8 +51,9 @@ bool build_eieio(BuilderContext& ctx) {
 }
 
 bool build_db16cyc(BuilderContext& ctx) {
-  // Xenon-specific 16-cycle delay hint, no effect in recompiled code
-  (void)ctx;
+  // Xenon "wait 16 cycles", in loops that wait for another thread. No effect in recompiled code,
+  // except that guest threads in turn (rex/thread/guest_turns.h) must give up their turn there.
+  ctx.println("\tREX_SPIN_HINT(0x{:08X});", ctx.base);
   return true;
 }
 

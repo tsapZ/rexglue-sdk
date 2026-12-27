@@ -77,6 +77,9 @@
 
 namespace rex {
 class Runtime;
+namespace thread::turns {
+struct Object;
+}  // namespace thread::turns
 namespace stream {
 class ByteStream;
 }  // namespace stream
@@ -399,6 +402,8 @@ class KernelState {
   // Must be guarded by the global critical region.
   util::NativeList dpc_list_;
   std::condition_variable_any dispatch_cond_;
+  // With guest threads in turn: counts the queue in place of dispatch_cond_.
+  thread::turns::Object* dispatch_turn_ = nullptr;
   std::list<std::function<void()>> dispatch_queue_;
 
   friend class XObject;

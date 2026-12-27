@@ -14,8 +14,11 @@
 #include <rex/system/kernel_state.h>
 #include <rex/system/xmutant.h>
 #include <rex/system/xthread.h>
+#include <rex/thread/guest_turns.h>
 
 namespace rex::system {
+
+namespace turns = rex::thread::turns;
 
 XMutant::XMutant(KernelState* kernel_state) : XObject(kernel_state, kObjectType) {}
 
@@ -28,6 +31,10 @@ void XMutant::Initialize(bool initial_owner) {
 
   mutant_ = rex::thread::Mutant::Create(initial_owner);
   assert_not_null(mutant_);
+  if (turns::On()) {
+    turn_object_ = turns::NewObject(turns::Kind::kMutex, 0, 1);
+    if (initial_owner) turns::TakeMutex(turn_object_);
+  }
 }
 
 void XMutant::InitializeNative(void* native_ptr, X_DISPATCH_HEADER* header) {
@@ -45,7 +52,7 @@ X_STATUS XMutant::ReleaseMutant(uint32_t priority_increment, bool abandon, bool 
 
   // TODO(benvanik): abandoning.
   assert_false(abandon);
-  if (mutant_->Release()) {
+  if (turn_object_ && turns::On() ? turns::ReleaseMutex(turn_object_) : mutant_->Release()) {
     return X_STATUS_SUCCESS;
   } else {
     return X_STATUS_MUTANT_NOT_OWNED;

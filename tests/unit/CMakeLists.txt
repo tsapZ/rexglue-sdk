@@ -18,12 +18,16 @@ add_executable(unit_tests
     core/log_redact_test.cpp
     core/stream_test.cpp
     core/chrono_test.cpp
+    core/turn_order_test.cpp
     core/wait_multiple_test.cpp
     ppc/context_test.cpp
     ppc/import_function_test.cpp
     ppc/log2_estimate_test.cpp
     ppc/stack_test.cpp
     system/guest_path_test.cpp
+    system/guest_turns_dialog_test.cpp
+    system/guest_turns_host_test.cpp
+    system/guest_turns_session_test.cpp
     system/achievement_manager_test.cpp
     system/function_dispatcher_test.cpp
     system/gpu_start_guard_test.cpp

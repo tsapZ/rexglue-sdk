@@ -29,6 +29,9 @@
 #include <rex/kernel/xboxkrnl/video.h>
 #include <rex/logging.h>
 #include <rex/system/frame_gate.h>
+#include <rex/system/guest_turns_link.h>
+#include <rex/system/guest_turns_log.h>
+#include <rex/thread/guest_turns.h>
 #include <rex/hook.h>
 #include <rex/types.h>
 #include <rex/runtime.h>
@@ -82,7 +85,16 @@ constexpr uint32_t kDisplayGammaType = 2;
 // Display gamma power (used with gamma type 3)
 constexpr double kDisplayGammaPower = 2.22222233;
 
+// What the game sees of the screen follows the window's size (resolution), which is each player's own:
+// two copies that calculate the same (guest_turns_link) both see the console's usual 1280x720 at 60 Hz. So does every
+// run in turns, or a log or saved input of one PC says nothing about another one's (with a window of 1920x1080 the
+// game's first frames already differ, 2026-12-27).
+bool SameScreenForBoth() {
+  return rex::thread::turns::On() || rex::system::GuestTurnsLink::Wanted();
+}
+
 uint32_t GetConfiguredVideoModeWidth() {
+  if (SameScreenForBoth()) return 1280;
   int32_t configured_width = REXCVAR_GET(video_mode_width);
   if (!rex::cvar::HasNonDefaultValue("video_mode_width")) {
     if (rex::cvar::HasNonDefaultValue("window_width") && REXCVAR_GET(window_width) > 0) {
@@ -100,6 +112,7 @@ uint32_t GetConfiguredVideoModeWidth() {
 }
 
 uint32_t GetConfiguredVideoModeHeight() {
+  if (SameScreenForBoth()) return 720;
   int32_t configured_height = REXCVAR_GET(video_mode_height);
   if (!rex::cvar::HasNonDefaultValue("video_mode_height")) {
     if (rex::cvar::HasNonDefaultValue("window_height") && REXCVAR_GET(window_height) > 0) {
@@ -117,6 +130,7 @@ uint32_t GetConfiguredVideoModeHeight() {
 }
 
 float GetConfiguredVideoModeRefreshRate() {
+  if (SameScreenForBoth()) return 60.0f;
   double refresh_rate_hz = std::clamp(REXCVAR_GET(video_mode_refresh_rate), 24.0, 240.0);
   return float(refresh_rate_hz);
 }
@@ -584,7 +598,13 @@ void VdSwap_entry(mapped_void buffer_ptr,      // ptr into primary ringbuffer
 
   // A menu holding the game still (frame_gate.h): the render thread waits here, before it hands
   // over the frame, holding nothing else.
-  rex::system::WaitWhileGuestFramesHeld();
+  if (rex::thread::turns::On()) {
+    while (rex::system::GuestFramesHeld() && rex::thread::turns::On()) {
+      rex::thread::turns::SleepFor(std::chrono::milliseconds(10));
+    }
+  } else {
+    rex::system::WaitWhileGuestFramesHeld();
+  }
 
   namespace xenos = rex::graphics::xenos;
 
@@ -655,6 +675,13 @@ void VdSwap_entry(mapped_void buffer_ptr,      // ptr into primary ringbuffer
   // See the frame_rate_limit comment near the top of this file: this reproduces the implicit
   // vblank-wait real Present() had, since nothing else in the guest's synchronous
   // Update+Render+Present loop otherwise waits on real time or vblank.
+  if (rex::thread::turns::On()) {
+    // Guest threads in turn: the same wait on the counted clock.
+    rex::system::GuestTurnsFrame(REX_KERNEL_STATE());
+    const int32_t limit = REXCVAR_GET(frame_rate_limit);
+    rex::thread::turns::FrameEnd(limit > 0 ? double(limit) : 30.0);
+    return;
+  }
   ThrottleGuestTickRate();
 }
 

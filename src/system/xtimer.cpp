@@ -14,8 +14,11 @@
 #include <rex/logging.h>
 #include <rex/system/xthread.h>
 #include <rex/system/xtimer.h>
+#include <rex/thread/guest_turns.h>
 
 namespace rex::system {
+
+namespace turns = rex::thread::turns;
 
 XTimer::XTimer(KernelState* kernel_state) : XObject(kernel_state, kObjectType) {}
 
@@ -35,6 +38,17 @@ void XTimer::Initialize(uint32_t timer_type) {
       break;
   }
   assert_not_null(timer_);
+  if (turns::On()) {
+    turn_object_ = turns::NewObject(
+        timer_type ? turns::Kind::kAutoEvent : turns::Kind::kManualEvent, 0, 1);
+  }
+}
+
+void XTimer::EnqueueCallback() {
+  if (!callback_routine_) return;
+  const uint64_t time = rex::chrono::Clock::QueryGuestSystemTime();
+  callback_thread_->EnqueueApc(callback_routine_, callback_routine_arg_, uint32_t(time),
+                               uint32_t(time >> 32));
 }
 
 X_STATUS XTimer::SetTimer(int64_t due_time, uint32_t period_ms, uint32_t routine,
@@ -44,6 +58,18 @@ X_STATUS XTimer::SetTimer(int64_t due_time, uint32_t period_ms, uint32_t routine
   // Caller is checking for STATUS_TIMER_RESUME_IGNORED.
   if (resume) {
     return X_STATUS_TIMER_RESUME_IGNORED;
+  }
+
+  if (turn_object_ && turns::On()) {
+    // It fires on the counted clock, and its routine is queued by its thread itself
+    // (XThread::DeliverAPCs), not by whoever moves the clock.
+    callback_thread_ = XThread::GetCurrentThread();
+    callback_routine_ = routine;
+    callback_routine_arg_ = routine_arg;
+    turns::SetTimer(turn_object_, turns::FromGuestTimeout(&due_time),
+                    uint64_t(period_ms) * turns::kTicksPerMs,
+                    routine ? callback_thread_->turn_record() : nullptr, this);
+    return X_STATUS_SUCCESS;
   }
 
   period_ms = chrono::Clock::ScaleGuestDurationMillis(period_ms);
@@ -89,6 +115,10 @@ X_STATUS XTimer::SetTimer(int64_t due_time, uint32_t period_ms, uint32_t routine
 }
 
 X_STATUS XTimer::Cancel() {
+  if (turn_object_ && turns::On()) {
+    turns::CancelTimer(turn_object_);
+    return X_STATUS_SUCCESS;
+  }
   return timer_->Cancel() ? X_STATUS_SUCCESS : X_STATUS_UNSUCCESSFUL;
 }
 

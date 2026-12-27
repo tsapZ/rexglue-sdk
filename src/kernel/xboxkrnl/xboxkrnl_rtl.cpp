@@ -30,6 +30,7 @@
 #include <rex/system/xthread.h>
 #include <rex/thread.h>
 #include <rex/thread/atomic.h>
+#include <rex/thread/guest_turns.h>
 
 namespace rex::kernel::xboxkrnl {
 using namespace rex::system;
@@ -379,6 +380,12 @@ u32 RtlInitializeCriticalSectionAndSpinCount_entry(ppc_ptr_t<X_RTL_CRITICAL_SECT
 void RtlEnterCriticalSection_entry(ppc_ptr_t<X_RTL_CRITICAL_SECTION> cs) {
   uint32_t cur_thread = XThread::GetCurrentThread()->guest_object();
   uint32_t spin_count = cs->header.absolute * 256;
+  if (rex::thread::turns::On()) {
+    // The owner can't let go while this thread has the turn: no spinning, straight to the wait.
+    // And a loop of enter, look, leave has to let the others on some time.
+    spin_count = 0;
+    rex::thread::turns::Look(1);
+  }
 
   if (cs->owning_thread == cur_thread) {
     // We already own the lock.
@@ -423,6 +430,7 @@ u32 RtlTryEnterCriticalSection_entry(ppc_ptr_t<X_RTL_CRITICAL_SECTION> cs) {
   }
 
   // Failed to acquire lock.
+  if (rex::thread::turns::On()) rex::thread::turns::Look(rex::thread::turns::kFailedLook);
   return 0;
 }
 
