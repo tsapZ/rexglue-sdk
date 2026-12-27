@@ -20,6 +20,7 @@
 #include <rex/system/thread_state.h>
 #include <rex/system/util/native_list.h>
 #include <rex/system/xmutant.h>
+#include <rex/system/guest_priority.h>
 #include <rex/system/xobject.h>
 #include <rex/system/xsemaphore.h>
 #include <rex/system/xtimer.h>
@@ -430,6 +431,8 @@ class XThread : public XObject {
   std::unique_ptr<runtime::ThreadState> thread_state_;
 
   int32_t priority_ = 0;
+  // The priority SetPriority last gave the host thread (HostPriority's kNormal: none yet).
+  HostPriority host_priority_ = HostPriority::kNormal;
 
 #if REX_PLATFORM_LINUX || REX_PLATFORM_MAC
   std::mutex suspend_mutex_;
