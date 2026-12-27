@@ -180,10 +180,10 @@ bool SDLAudioDriver::OpenDevice() {
   // The endpoint layout decides which mix the callback runs, and it is the
   // first thing worth knowing when a report says the balance is wrong on one
   // speaker setup and right on another.
-  const char* device_name = SDL_GetAudioDeviceName(sdl_device);
-  REXAPU_INFO("audio endpoint '{}': {} ch, {} Hz, format 0x{:04X}, {} samples per request; "
+  // Without the device's name: headphones often carry their owner's.
+  REXAPU_INFO("audio endpoint '<name>': {} ch, {} Hz, format 0x{:04X}, {} samples per request; "
               "submitting {} ch, through {}",
-              device_name ? device_name : "?", obtained_spec.channels, obtained_spec.freq,
+              obtained_spec.channels, obtained_spec.freq,
               static_cast<uint32_t>(obtained_spec.format), device_sample_frames_,
               static_cast<int>(sdl_device_channels_),
               SDL_GetCurrentAudioDriver() ? SDL_GetCurrentAudioDriver() : "?");
@@ -267,6 +267,17 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
     REXAPU_ERROR("SDLAudioDriver::SDLCallback failed to allocate {} samples", sample_count);
     return;
   }
+  if (driver->started_) {
+    const uint64_t now_ns = SDL_GetTicksNS();
+    driver->largest_request_ =
+        std::max(driver->largest_request_, additional_amount / (len / static_cast<int>(channel_samples_)));
+    if (driver->last_request_ns_) {
+      const uint64_t since = now_ns - driver->last_request_ns_;
+      driver->longest_wait_ns_ = std::max(driver->longest_wait_ns_, since);
+      if (since < 1000000) ++driver->requests_at_once_;
+    }
+    driver->last_request_ns_ = now_ns;
+  }
   // Snapshot once. A change mid-callback would split the frame across two mixes.
   const StereoFold fold = GetStereoFold();
   const SurroundMix mix = GetSurroundMix();
@@ -342,6 +353,18 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
                     "played silence in the last minute ({} samples per request)",
                     driver->starved_callbacks_, driver->callbacks_, driver->device_sample_frames_);
       }
+      // The first minute always, as the normal picture; after it only with a gap line. Pieces that come at once, or a long
+      // wait and then many, are what a title's mixer has trouble with (callback_pace.h).
+      if (!driver->requests_logged_ || driver->starved_callbacks_ >= 10) {
+        driver->requests_logged_ = true;
+        REXAPU_INFO("audio: the output asked {} times in the last minute, for {} samples at most, {:.1f} ms apart at most, "
+                    "{} times within 1 ms of the time before",
+                    driver->callbacks_, driver->largest_request_, driver->longest_wait_ns_ / 1e6,
+                    driver->requests_at_once_);
+      }
+      driver->largest_request_ = 0;
+      driver->longest_wait_ns_ = 0;
+      driver->requests_at_once_ = 0;
       driver->starved_callbacks_ = 0;
       driver->callbacks_ = 0;
       driver->starved_minute_start_ms_ = now;

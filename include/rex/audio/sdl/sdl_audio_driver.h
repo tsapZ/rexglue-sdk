@@ -60,6 +60,13 @@ class SDLAudioDriver : public AudioDriver {
   uint32_t starved_callbacks_ = 0;
   uint32_t callbacks_ = 0;
   uint64_t starved_minute_start_ms_ = 0;
+  // How the endpoint asked in the same minute: the most samples at a time, the longest time between two requests, and how
+  // many came right after another one (an output that takes several pieces in one go).
+  int largest_request_ = 0;
+  uint64_t last_request_ns_ = 0;
+  uint64_t longest_wait_ns_ = 0;
+  uint32_t requests_at_once_ = 0;
+  bool requests_logged_ = false;
 
   static const uint32_t frame_frequency_ = 48000;
   static const uint32_t frame_channels_ = 6;
