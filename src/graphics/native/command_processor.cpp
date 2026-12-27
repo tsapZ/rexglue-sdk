@@ -5791,6 +5791,7 @@ bool NativeCommandProcessor::RecordDraws(std::span<const FrameCommand> commands,
       // Its pipeline was still being created at the deadline. The draw is skipped for this frame
       // only; the pipeline creation keeps running and a later frame records it.
       ++stats_.draws_deferred;
+      ++left_out_.draws;
       continue;
     }
     if (result == DrawPass::RecordResult::kDropped) {
@@ -6185,10 +6186,37 @@ void NativeCommandProcessor::WaitForAllSubmissions() {
   InvalidateConstantState();
 }
 
+void NativeCommandProcessor::LogLeftOutDraws() {
+  if (!left_out_.draws) {
+    return;
+  }
+  using namespace std::chrono;
+  const auto now = steady_clock::now();
+  if (left_out_.draws != left_out_.draws_seen) {
+    if (!left_out_.draws_seen) {
+      left_out_.first = now;
+    }
+    left_out_.draws_seen = left_out_.draws;
+    left_out_.last = now;
+    if (!left_out_.still_logged && now - left_out_.first >= seconds(60)) {
+      left_out_.still_logged = true;
+      REXGPU_INFO(
+          "Native Vulkan: draws are left out since 60 s, their pipelines aren't made yet ({} so far)",
+          left_out_.draws);
+    }
+  } else if (now - left_out_.last >= seconds(5)) {
+    REXGPU_INFO(
+        "Native Vulkan: {} draws were left out within {:.1f} s until their pipelines were made",
+        left_out_.draws, duration<double>(left_out_.last - left_out_.first).count());
+    left_out_ = {};
+  }
+}
+
 void NativeCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t width, uint32_t height) {
   // Every guest swap counts as a frame, the ones that present nothing too (the guest's frame rate).
   ++gpu_wait_frames_;
   LogGpuWait();
+  LogLeftOutDraws();
   if (texture_cache_) {
     texture_cache_->TrimResolveImages();
     texture_cache_->UpdatePatchedTextures();
