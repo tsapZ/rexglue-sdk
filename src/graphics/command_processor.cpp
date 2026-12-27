@@ -656,6 +656,14 @@ void CommandProcessor::HandOutGuestEffects() {
   guest_effects_.clear();
 }
 
+void CommandProcessor::GiveReadPointerAtWait() {
+  // Otherwise it is only written once all that was submitted when a round began is worked off. How much that is depends
+  // on how fast this thread was, so a wait packet in between left the game with another read pointer on another PC.
+  if (read_ptr_writeback_ptr_) {
+    GiveToGuest({GuestEffect::Kind::kStore, read_ptr_writeback_ptr_, rex::byte_swap(primary_packet_index_)});
+  }
+}
+
 uint32_t CommandProcessor::LoadWithGuestEffects(uint32_t address) {
   for (auto effect = guest_effects_.rbegin(); effect != guest_effects_.rend(); ++effect) {
     if (effect->address != address) {
@@ -1145,6 +1153,7 @@ uint32_t CommandProcessor::ExecutePrimaryBuffer(uint32_t read_index, uint32_t wr
   reader.set_read_offset(read_index * sizeof(uint32_t));
   reader.set_write_offset(write_index * sizeof(uint32_t));
   do {
+    primary_packet_index_ = uint32_t(reader.read_offset() / sizeof(uint32_t));
     if (!ExecutePacket(&reader)) {
       if (!worker_running_) {
         // A wait packet stopped because the worker is shutting down: not a bad packet.
@@ -1584,8 +1593,10 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
         // Guest threads in turn: nothing changes before a guest thread had a turn.
         namespace turns = rex::thread::turns;
         if (!turns::GpuBeside()) {
+          GiveReadPointerAtWait();
           turns::GpuStall();
         } else if (turns::GpuMayHandOut(turns::GpuSeen())) {
+          GiveReadPointerAtWait();
           HandOutGuestEffects();
           turns::GpuStall();
         }
