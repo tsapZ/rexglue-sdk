@@ -12,6 +12,7 @@ set(REXUI_CORE_SOURCES
     keybinds.cpp
     menu_item.cpp
     presenter.cpp
+    session_health.cpp
     renderdoc_api.cpp
     sdl_virtual_key.cpp
     window.cpp
