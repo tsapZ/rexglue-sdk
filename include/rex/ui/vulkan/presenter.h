@@ -129,6 +129,8 @@ class VulkanPresenter final : public Presenter {
   Surface::TypeFlags GetSupportedSurfaceTypes() const override;
 
   bool CaptureGuestOutput(RawImage& image_out) override;
+  bool StartSmallCapture(uint32_t max_width) override;
+  bool TakeSmallCapture(RawImage& image_out) override;
 
   void AwaitUISubmissionCompletionFromUIThread(uint64_t submission_index) {
     ui_submission_tracker_.AwaitSubmissionCompletion(submission_index);
@@ -472,6 +474,35 @@ class VulkanPresenter final : public Presenter {
   uint64_t guest_output_image_next_version_ = 0;
   std::array<GuestOutputImageInstance, kGuestOutputMailboxSize> guest_output_images_;
   VulkanSubmissionTracker guest_output_image_refresher_submission_tracker_;
+
+  // What StartSmallCapture and TakeSmallCapture need, made with the first one and used only by their
+  // thread (vulkan_small_capture.cpp). A command buffer and a fence of its own, so painting never
+  // waits for it.
+  struct SmallCapture {
+    explicit SmallCapture(const VulkanDevice* device)
+        : vulkan_device(device), submission_tracker(device) {}
+    ~SmallCapture();
+    void DestroyImage();
+
+    const VulkanDevice* vulkan_device;
+    VkCommandPool command_pool = VK_NULL_HANDLE;
+    VkCommandBuffer command_buffer = VK_NULL_HANDLE;
+    // The guest output being read, kept until the GPU is done.
+    std::shared_ptr<GuestOutputImage> source;
+    // kGuestOutputFormat.
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory image_memory = VK_NULL_HANDLE;
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory buffer_memory = VK_NULL_HANDLE;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint64_t submission = 0;  // 0: nothing to take
+    VulkanSubmissionTracker submission_tracker;
+  };
+  std::unique_ptr<SmallCapture> small_capture_;
+  bool small_capture_failed_ = false;  // said once, not twice a second
+  std::unique_ptr<SmallCapture> CreateSmallCapture() const;
+  bool ResizeSmallCapture(SmallCapture& capture, uint32_t width, uint32_t height) const;
 
   // UI submission tracker with the submission index that can be given to UI
   // drawers (accessible from the UI thread only, at any time).

@@ -103,6 +103,8 @@ class D3D12Presenter final : public Presenter {
   Surface::TypeFlags GetSupportedSurfaceTypes() const override;
 
   bool CaptureGuestOutput(RawImage& image_out) override;
+  bool StartSmallCapture(uint32_t max_width) override;
+  bool TakeSmallCapture(RawImage& image_out) override;
 
   void AwaitUISubmissionCompletionFromUIThread(UINT64 submission_index) {
     ui_submission_tracker_.AwaitSubmissionCompletion(submission_index);
@@ -326,6 +328,31 @@ class D3D12Presenter final : public Presenter {
   // The refresher thread's last refresher submission (its signal may still be pending).
   UINT64 guest_output_refresh_last_submission_ = 0;
   void AwaitGuestOutputEnqueued(UINT64 submission);
+
+  // What StartSmallCapture and TakeSmallCapture need, made with the first one and used only by their
+  // thread (d3d12_small_capture.cpp). A command list, descriptor heaps and a fence of its own, so
+  // painting never waits for it.
+  struct SmallCapture {
+    Microsoft::WRL::ComPtr<ID3D12CommandAllocator> command_allocator;
+    Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> command_list;
+    Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> rtv_heap;
+    Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> view_heap;
+    // The guest output being read, kept until the GPU is done.
+    Microsoft::WRL::ComPtr<ID3D12Resource> source;
+    // kSwapChainFormat, in the copy source state between the captures.
+    Microsoft::WRL::ComPtr<ID3D12Resource> texture;
+    Microsoft::WRL::ComPtr<ID3D12Resource> buffer;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint = {};
+    uint32_t width = 0;
+    uint32_t height = 0;
+    UINT64 submission = 0;  // 0: nothing to take
+    // The last member: destroyed first, which waits for the GPU.
+    D3D12SubmissionTracker submission_tracker;
+  };
+  std::unique_ptr<SmallCapture> small_capture_;
+  bool small_capture_failed_ = false;  // said once, not twice a second
+  std::unique_ptr<SmallCapture> CreateSmallCapture() const;
+  bool ResizeSmallCapture(SmallCapture& capture, uint32_t width, uint32_t height) const;
 
   // UI submission tracker with the submission index that can be given to UI
   // drawers (accessible from the UI thread only, at any time).

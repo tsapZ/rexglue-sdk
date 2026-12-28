@@ -366,6 +366,14 @@ class Presenter {
   // multiple at the same time, and it should acquire the latest guest output
   // image via ConsumeGuestOutput.
   virtual bool CaptureGuestOutput(RawImage& image_out) = 0;
+  // A small copy now and then while the game runs (a problem report's last seconds), without anybody
+  // waiting for the GPU: Start puts the scaling down to `max_width` and the copy on the queue, Take
+  // gives the picture (R8 G8 B8 X8) once the GPU is done with it, some frames later, and false until
+  // then. One at a time: Start does nothing while the one before hasn't been taken. Both from one
+  // thread, whichever, which must be done with it before the presenter is destroyed.
+#define REX_PRESENTER_SMALL_CAPTURE 1
+  virtual bool StartSmallCapture(uint32_t max_width) = 0;
+  virtual bool TakeSmallCapture(RawImage& image_out) = 0;
   const GuestOutputPaintConfig& GetGuestOutputPaintConfigFromUIThread() const {
     return guest_output_paint_config_;
   }
@@ -694,6 +702,16 @@ class Presenter {
   // queue only later (the D3D12 command processor's submit thread), so painting it would wait for
   // them. Then the UI thread paints it even where the guest output thread would paint at once.
   bool guest_output_refresh_enqueued_later_ = false;
+
+  // The size of a small capture: the guest output's shape, at most `max_width` wide, never larger.
+  static std::pair<uint32_t, uint32_t> SmallCaptureSize(uint32_t width, uint32_t height,
+                                                        uint32_t max_width) {
+    if (!max_width || width <= max_width) {
+      return {width, height};
+    }
+    return {max_width,
+            std::max(uint32_t(1), uint32_t((uint64_t(height) * max_width + width / 2) / width))};
+  }
 
   // For guest output capturing (for debugging use thus - shouldn't be adding
   // any noise like dithering that's not present in the original image),
