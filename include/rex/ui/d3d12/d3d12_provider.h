@@ -148,6 +148,8 @@ class D3D12Provider : public GraphicsProvider {
 
   static bool EnableIncreaseBasePriorityPrivilege();
   bool Initialize();
+  // Why Initialize failed, for the player; empty: only the log knows more.
+  std::string failure_text_;
 
   typedef HRESULT(WINAPI* PFNCreateDXGIFactory2)(UINT Flags, REFIID riid,
                                                  _COM_Outptr_ void** ppFactory);
