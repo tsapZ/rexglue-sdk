@@ -440,6 +440,12 @@ class VulkanCommandProcessor : public CommandProcessor {
   bool ReadBackResolvedRange(uint32_t address, uint32_t length, uint32_t bits_per_pixel,
                              bool scaled, uint32_t clip_start, uint32_t clip_end) override;
   bool IssueDraw_MemexportReadbackFullPath(uint32_t total_size);
+
+  // The refresh test (util/refresh_test.h).
+  uint64_t RefreshMark() override;
+  void RefreshCompareAndReload(bool compare, uint64_t mark, const std::vector<RefreshRange>& buffers,
+                               RefreshResult& result) override;
+
   bool IssueDraw_MemexportReadbackFastPath(uint32_t total_size);
 
   void SplitPendingBarrier();

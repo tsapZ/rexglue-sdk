@@ -445,6 +445,7 @@ bool TextureCache::CommitPreparedTextureLoad(const PendingTextureLoad& pending_l
 
   Texture& texture = *pending_load.texture;
   TextureKey texture_key = texture.key();
+  CopyAttempt attempt(shared_memory().copy_steps(), CopyStep::kMemoryToTexture, CopySkip::kNoRoom);
   if (pending_load.load_base) {
     (texture_key.scaled_resolve ? load_report_resolved_ : load_report_other_)
         .fetch_add(1, std::memory_order_relaxed);
@@ -464,8 +465,10 @@ bool TextureCache::CommitPreparedTextureLoad(const PendingTextureLoad& pending_l
     }
   }
 
+  load_skip_ = CopySkip::kFailed;
   if (!LoadTextureDataFromResidentMemoryImpl(texture, pending_load.load_base,
                                              pending_load.load_mips)) {
+    attempt.why = load_skip_;
     return false;
   }
 
@@ -475,6 +478,12 @@ bool TextureCache::CommitPreparedTextureLoad(const PendingTextureLoad& pending_l
   // not up to date anymore.
   texture.MakeUpToDateAndWatch(global_critical_region_.Acquire());
   texture.LogAction("Loaded");
+  if (texture.outdated_mask()) {
+    attempt.why = CopySkip::kChanged;
+  } else {
+    attempt.Done(uint64_t(pending_load.load_base ? texture.GetGuestBaseSize() : 0) +
+                 (pending_load.load_mips ? texture.GetGuestMipsSize() : 0));
+  }
 
   return true;
 }
@@ -1059,6 +1068,8 @@ bool TextureCache::LoadTextureData(Texture& texture) {
     pending_range_pairs[i] = std::make_pair(pending_ranges[i].start, pending_ranges[i].length);
   }
   if (!shared_memory().RequestRanges(pending_range_pairs, pending_range_count)) {
+    // The line of the step before says why.
+    shared_memory().copy_steps().Skip(CopyStep::kMemoryToTexture, CopySkip::kNothing);
     return false;
   }
 

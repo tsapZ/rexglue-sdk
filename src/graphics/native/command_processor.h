@@ -192,7 +192,25 @@ class NativeCommandProcessor : public CommandProcessor {
   std::optional<uint32_t>& presented_resolve_address() {
     return texture_cache_->presented_resolve_address();
   }
+  // The refresh test (util/refresh_test.h), refresh.cpp.
+  uint64_t RefreshMark() override { return clock_.next; }
+  void RefreshCompareAndReload(bool compare, uint64_t mark, const std::vector<RefreshRange>& buffers, RefreshResult& result) override;
+  void RefreshCompareVertices(const std::vector<RefreshRange>& buffers, RefreshResult& result);
+  void RefreshCompareTextures(uint64_t mark, RefreshResult& result);
+  // Runs `record` in a submission of its own, waits for it and hands the `bytes` it copied into the buffer to `read`.
+  bool RefreshCopy(uint64_t bytes, const std::function<void(VkBuffer)>& record, const std::function<void(const uint8_t*)>& read);
+  // The pages of shared_vertex_ a shader wrote since the game did: the game's memory may lack that.
+  std::vector<uint64_t> memexport_pages_;
+  void NoteMemexportPages(uint32_t start, uint32_t length) {
+    if (memexport_pages_.empty()) memexport_pages_.assign((kSharedVertexPageCount + 63) / 64, 0);
+    const auto [first_page, page_count] = GetPhysicalPageRange(start, length);
+    SetPageRangeBits(memexport_pages_, first_page, page_count);
+  }
   void InvalidateSharedVertices(uint32_t start, uint32_t length) {
+    if (!memexport_pages_.empty()) {
+      const auto [first_page, page_count] = GetPhysicalPageRange(start, length);
+      ClearPageRangeBits(memexport_pages_, first_page, page_count);
+    }
     if (shared_vertex_) {
       shared_vertex_->Invalidate(start, length);
     }

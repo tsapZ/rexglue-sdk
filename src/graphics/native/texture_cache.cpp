@@ -1975,7 +1975,9 @@ bool NativeTextureCache::ReadTexture(const SlotSubresourceCache& slot_info, Draw
       image.arrayLayers = view_layers;
       image.samples = VK_SAMPLE_COUNT_1_BIT;
       image.tiling = VK_IMAGE_TILING_OPTIMAL;
-      image.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+      // A transfer source for the refresh test (refresh.cpp).
+      image.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                    VK_IMAGE_USAGE_SAMPLED_BIT;
       if (cube) {
         image.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
       }
@@ -2038,9 +2040,17 @@ bool NativeTextureCache::ReadTexture(const SlotSubresourceCache& slot_info, Draw
       upload = false;
     }
   }
-  if (upload && !DecodeTextureLevels(fetch, info, layout, address, mip_page, signed_variant,
-                                     texture, uploads, submission)) {
-    return false;
+  if (upload) {
+    if (!DecodeTextureLevels(fetch, info, layout, address, mip_page, signed_variant, texture,
+                             uploads, submission)) {
+      if (copy_steps_) {
+        copy_steps_->Skip(CopyStep::kMemoryToTexture, CopySkip::kNothing);
+      }
+      return false;
+    }
+    if (copy_steps_) {
+      copy_steps_->Done(CopyStep::kMemoryToTexture, uint64_t(base_length) + mip_length);
+    }
   }
 
   if (!entry) {

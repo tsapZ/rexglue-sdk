@@ -35,6 +35,10 @@ class SharedVertexMemory {
   VkResult FlushBinds(VkSemaphore semaphore, bool& signaled);
   void Invalidate(uint32_t start, uint32_t length);
   void InvalidateAll() { std::fill(valid_pages_.begin(), valid_pages_.end(), 0); }
+  // All pages but the ones set in `keep` (the refresh test).
+  void InvalidateExcept(const std::vector<uint64_t>& keep) {
+    for (size_t i = 0; i < valid_pages_.size(); ++i) valid_pages_[i] &= i < keep.size() ? keep[i] : 0;
+  }
   bool ArePagesValid(uint32_t address, uint32_t size) const {
     if (valid_pages_.empty() || !IsPhysicalRange(address, size)) {
       return false;

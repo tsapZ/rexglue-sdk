@@ -9,6 +9,7 @@
 #include <rex/graphics/command_processor.h>
 #include <rex/graphics/pipeline/shader/shader.h>
 #include <rex/graphics/register_file.h>
+#include <rex/graphics/util/copy_steps.h>
 #include <rex/graphics/xenos.h>
 #include <rex/logging.h>
 
@@ -66,12 +67,15 @@ std::vector<RefreshRange> RefreshTest::Ranges() {
   return ranges;
 }
 
-void RefreshTest::AfterSwap(uint64_t left_out) {
+void RefreshTest::AfterSwap(uint64_t left_out, const CopySteps& copies) {
   if (std::exchange(starting_, false)) left_out_at_start_ = left_out;
   if (!std::exchange(counted_, false)) return;
   state_ = State::kIdle;
+  const std::string copied = copies.Text();
+  REXGPU_INFO("{}", copied);
   FinishGpuRefresh(request_, fmt::format("Draws in the frame of the picture: {}, left out because they weren't ready: {}, failed: {}\n",
-                                         draws_, left_out - left_out_at_start_, failed_));
+                                         draws_, left_out - left_out_at_start_, failed_) +
+                                 copied);
 }
 
 void RefreshTest::Swap(CommandProcessor& processor) {
@@ -102,6 +106,7 @@ void RefreshTest::Swap(CommandProcessor& processor) {
       if (result_.old_count > result_.old.size()) text += fmt::format("  and {} more\n", result_.old_count - result_.old.size());
       text += fmt::format("Compared in {} ms: {} buffers, {} textures; not comparable: {} textures\n", took_ms_, result_.buffers,
                           result_.textures, result_.skipped);
+      if (result_.left_out) text += fmt::format("Not looked at on this renderer: {}\n", result_.left_out);
       REXGPU_INFO("Refresh test: {} old, {} buffers and {} textures compared in {} ms", result_.old_count, result_.buffers,
                   result_.textures, took_ms_);
     } else {

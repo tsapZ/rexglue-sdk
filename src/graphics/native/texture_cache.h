@@ -18,6 +18,8 @@
 #include <rex/system/xmemory.h>
 #include <rex/ui/vulkan/device.h>
 
+#include <rex/graphics/util/copy_steps.h>
+
 #include "color_image.h"
 #include "draw_pass.h"
 #include "texture_patches.h"
@@ -128,6 +130,8 @@ class NativeTextureCache {
   // Marks guest pages as holding cached resolve data.
   void MarkCachedPages(uint32_t start, uint32_t length);
   void set_view_purger(const DrawBindingsViewPurger* purger) { view_purger_ = purger; }
+  // Where the decoded textures are counted for a report.
+  void set_copy_steps(CopySteps* steps) { copy_steps_ = steps; }
   void set_keep_alive_texture(KeepAliveTextureFn fn) { keep_alive_texture_ = std::move(fn); }
   void set_keep_alive_image(KeepAliveImageFn fn) { keep_alive_image_ = std::move(fn); }
   // Lock-free atomic read of a 256 KiB block's GPU-resolved-page mask.
@@ -138,6 +142,25 @@ class NativeTextureCache {
                ? std::atomic_ref<uint64_t>(const_cast<uint64_t&>(resolved_pages_[block]))
                      .load(std::memory_order_acquire)
                : 0;
+  }
+
+  // The refresh test (util/refresh_test.h): a texture decoded from the game's memory, and the copy of all its levels, tightly packed
+  // from offset 0 on, as they are decoded.
+  struct RefreshTexture {
+    GuestTextureKey key;
+    std::shared_ptr<CachedTexture> texture;
+    uint64_t bytes = 0;
+    std::vector<VkBufferImageCopy> regions;
+  };
+  // The ones on the card that were used since submission `mark`. `skipped` counts the ones that can't be compared: replaced by a texture
+  // patch, or where the card itself wrote (resolves).
+  std::vector<RefreshTexture> RefreshTextures(uint64_t mark, uint32_t& skipped);
+  // The levels as the game's memory has them now, in the order of the regions. False when it can't be read.
+  bool DecodeForRefresh(const RefreshTexture& texture, std::vector<std::vector<uint8_t>>& levels);
+  // False once a write of the game took it out of the cache.
+  bool IsStillCached(const RefreshTexture& texture) const {
+    const auto found = cached_textures_.find(texture.key);
+    return found != cached_textures_.end() && found->second.texture == texture.texture;
   }
 
   std::unordered_map<uint32_t, CachedResolve>& resolved_images() {
@@ -358,6 +381,7 @@ class NativeTextureCache {
   std::vector<uint64_t> scratch_resolved_pages_;
   std::vector<uint8_t> decode_row_scratch_;
   DecodeStats decode_stats_;
+  CopySteps* copy_steps_ = nullptr;
   static constexpr size_t kSamplerFastCacheSize = 32;
   struct SamplerFastSlot {
     uint64_t epoch = 0;

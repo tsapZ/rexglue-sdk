@@ -15,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+#include <rex/graphics/util/copy_steps.h>
 #include <rex/memory.h>
 #include <rex/thread/mutex.h>
 
@@ -42,6 +43,7 @@ class SharedMemory {
   bool HasGpuWrittenPage(uint32_t start, uint32_t length);
   // Counts up whenever a request had something to upload.
   uint64_t upload_count() const { return upload_count_; }
+  CopySteps& copy_steps() const { return copy_steps_; }
 
   typedef void (*GlobalWatchCallback)(const std::unique_lock<std::recursive_mutex>& global_lock,
                                       void* context, uint32_t address_first, uint32_t address_last,
@@ -123,7 +125,7 @@ class SharedMemory {
   void RangeWrittenByGpu(uint32_t start, uint32_t length);
 
  protected:
-  SharedMemory(memory::Memory& memory);
+  SharedMemory(memory::Memory& memory, CopySteps& copy_steps);
   // Call in implementation-specific initialization.
   void InitializeCommon();
   void InitializeSparseHostGpuMemory(uint32_t granularity_log2);
@@ -169,6 +171,7 @@ class SharedMemory {
 
  private:
   memory::Memory& memory_;
+  CopySteps& copy_steps_;
 
   // Log2 of invalidation granularity (the system page size, but the dependency
   // on it is not hard - the access callback takes a range as an argument, and

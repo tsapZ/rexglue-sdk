@@ -2982,6 +2982,9 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
           IssueDraw_MemexportReadbackFullPath(memexport_total_size);
         }
       }
+    } else {
+      copy_steps_.Skip(CopyStep::kShaderToGame,
+                       memexport_ranges_.empty() ? CopySkip::kKind : CopySkip::kSettings);
     }
   }
 
@@ -2993,8 +2996,10 @@ bool D3D12CommandProcessor::IssueDraw_MemexportReadbackFullPath(uint32_t total_s
     return true;
   }
 
+  CopyAttempt attempt(copy_steps_, CopyStep::kShaderToGame, CopySkip::kFailed);
   ID3D12Resource* readback_buffer = RequestReadbackBuffer(total_size);
   if (!readback_buffer) {
+    attempt.why = CopySkip::kNoRoom;
     return true;
   }
 
@@ -3030,6 +3035,7 @@ bool D3D12CommandProcessor::IssueDraw_MemexportReadbackFullPath(uint32_t total_s
 
   D3D12_RANGE readback_write_range = {};
   readback_buffer->Unmap(0, &readback_write_range);
+  attempt.Done(total_size);
   return true;
 }
 
@@ -3125,6 +3131,7 @@ bool D3D12CommandProcessor::IssueDraw_MemexportReadbackFastPath(uint32_t total_s
     readback_bytes += memexport_range.size_bytes;
   }
   readback.current_index = read_index;
+  copy_steps_.Done(CopyStep::kShaderToGame, total_size);
   return true;
 }
 
@@ -3144,6 +3151,9 @@ bool D3D12CommandProcessor::IssueCopy() {
       return false;
     }
     NoteResolvedRange(written_address, written_length, ResolveCopyBitsPerPixel(), written_scaled);
+    if (written_length) {
+      copy_steps_.Skip(CopyStep::kPictureToGame, CopySkip::kSettings);
+    }
     return true;
   }
   return IssueCopy_ReadbackResolvePath();
@@ -3160,14 +3170,17 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
   if (!written_length) {
     return true;
   }
+  CopyAttempt attempt(copy_steps_, CopyStep::kPictureToGame, CopySkip::kFailed);
   NoteResolvedRange(written_address, written_length, ResolveCopyBitsPerPixel(), written_scaled);
   // Only the resolves the settings ask for (readback_resolve_max_size / _addresses): the
   // full-screen ones are the costly copies, and a game usually reads one known result.
   if (!IsResolveReadbackWanted(written_address, written_length)) {
+    attempt.why = CopySkip::kSettings;
     return true;
   }
 
   if (!memory_->TranslatePhysical(written_address)) {
+    attempt.why = CopySkip::kLocked;
     return true;
   }
 
@@ -3188,6 +3201,7 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
             &ui::d3d12::util::kHeapPropertiesReadback, provider.GetHeapFlagCreateNotZeroed(),
             &buffer_desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&buffer)))) {
       REXGPU_ERROR("Failed to create a {} MB readback buffer", size >> 20);
+      attempt.why = CopySkip::kNoRoom;
       return true;
     }
     if (rb.buffers[write_index]) {
@@ -3242,7 +3256,12 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
     uint8_t* destination = memory_->TranslatePhysical(written_address);
     if (destination) {
       std::memcpy(destination, static_cast<uint8_t*>(rb.mapped_data[read_index]), written_length);
+      attempt.Done(written_length);
     }
+  }
+
+  if (!should_copy) {
+    attempt.why = CopySkip::kSettings;
   }
 
   rb.current_index = 1 - rb.current_index;

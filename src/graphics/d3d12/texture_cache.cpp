@@ -1859,8 +1859,10 @@ void D3D12TextureCache::PrepareLazyResolveCopiesForResolve(const LazyResolveCopy
       ++lazy_dropped_;
     } else if (RebuildLazyResolveCopy(pending.copy, *pending.mirror)) {
       ++lazy_rebuilt_;
+      shared_memory().copy_steps().Done(CopyStep::kPictureToMemory, pending.copy.extent_length);
     } else {
       ++lazy_failed_;
+      shared_memory().copy_steps().Skip(CopyStep::kPictureToMemory, CopySkip::kFailed);
     }
     EraseLazyResolveCopy(i);
   }
@@ -1925,8 +1927,10 @@ void D3D12TextureCache::MaterializeLazyResolveCopies(uint32_t start, uint32_t le
     }
     if (RebuildLazyResolveCopy(pending.copy, *pending.mirror)) {
       ++lazy_rebuilt_;
+      shared_memory().copy_steps().Done(CopyStep::kPictureToMemory, pending.copy.extent_length);
     } else {
       ++lazy_failed_;
+      shared_memory().copy_steps().Skip(CopyStep::kPictureToMemory, CopySkip::kFailed);
     }
     EraseLazyResolveCopy(i);
   }
@@ -2346,6 +2350,7 @@ bool D3D12TextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture, 
   // Get the pipeline.
   LoadShaderIndex load_shader = GetLoadShaderIndex(texture_key);
   if (load_shader == kLoadShaderIndexUnknown) {
+    load_skip_ = CopySkip::kNoShader;
     return false;
   }
   bool texture_resolution_scaled = texture_key.scaled_resolve;
@@ -2353,6 +2358,7 @@ bool D3D12TextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture, 
                                       ? load_pipelines_scaled_[load_shader].Get()
                                       : load_pipelines_[load_shader].Get();
   if (pipeline == nullptr) {
+    load_skip_ = CopySkip::kNoShader;
     return false;
   }
   const LoadShaderInfo& load_shader_info = GetLoadShaderInfo(load_shader);
@@ -2470,6 +2476,7 @@ bool D3D12TextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture, 
   ID3D12Resource* copy_buffer =
       command_processor_.RequestScratchGPUBuffer(uint32_t(copy_buffer_size), copy_buffer_state);
   if (copy_buffer == nullptr) {
+    load_skip_ = CopySkip::kNoRoom;
     return false;
   }
 
@@ -2492,6 +2499,7 @@ bool D3D12TextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture, 
   ui::d3d12::util::DescriptorCpuGpuHandlePair descriptors_allocated[3];
   if (!command_processor_.RequestOneUseSingleViewDescriptors(descriptor_count,
                                                              descriptors_allocated)) {
+    load_skip_ = CopySkip::kNoRoom;
     command_processor_.ReleaseScratchGPUBuffer(copy_buffer, copy_buffer_state);
     return false;
   }

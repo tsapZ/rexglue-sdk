@@ -20,6 +20,7 @@ class Shader;
 class SharedMemory;
 class TextureCache;
 class CommandProcessor;
+class CopySteps;
 
 enum class GpuRefresh : uint32_t {
   kNothing,
@@ -54,6 +55,7 @@ struct RefreshResult {
   uint32_t buffers = 0, textures = 0;  // compared
   uint32_t skipped = 0;  // not comparable: written by the card itself, changed that very moment, or over the limit
   bool cannot = false;  // not made for this renderer yet: nothing was compared or loaded
+  const char* left_out = nullptr;  // a kind of data this renderer's comparison leaves out
   static constexpr size_t kMostNamed = 12;
   void Old(std::string line) {
     ++old_count;
@@ -101,7 +103,8 @@ class RefreshTest {
   // At every swap, before IssueSwap.
   void Swap(CommandProcessor& processor);
   // After IssueSwap, with CommandProcessor::left_out_draws_: New Vulkan leaves a frame's last draws out only in there.
-  void AfterSwap(uint64_t left_out);
+  // `copies` go into the answer of a kCount.
+  void AfterSwap(uint64_t left_out, const CopySteps& copies);
   // After the backend has had the draw. `succeeded`: IssueDraw's answer.
   void Draw(const RegisterFile& regs, const Shader* vertex_shader, uint32_t index_base, uint32_t index_bytes, bool succeeded);
 

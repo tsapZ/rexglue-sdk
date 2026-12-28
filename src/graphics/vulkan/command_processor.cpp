@@ -4231,15 +4231,78 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
         IssueDraw_MemexportReadbackFullPath(memexport_total_size);
       }
     }
+  } else if (memexport_writes_possible) {
+    copy_steps_.Skip(CopyStep::kShaderToGame,
+                     memexport_ranges_.empty() ? CopySkip::kKind : CopySkip::kSettings);
   }
 
   return true;
+}
+
+uint64_t VulkanCommandProcessor::RefreshMark() { return texture_cache_->current_submission_index(); }
+
+void VulkanCommandProcessor::RefreshCompareAndReload(bool compare, uint64_t mark, const std::vector<RefreshRange>& buffers,
+                                                     RefreshResult& result) {
+  // A buffer of its own, gone afterwards: the ones of the readbacks would stay this big.
+  class Card final : public RefreshCard {
+   public:
+    explicit Card(VulkanCommandProcessor& processor) : processor_(processor), device_(processor.GetVulkanDevice()) {}
+    ~Card() override { Release(); }
+    bool Begin(uint64_t bytes) override {
+      Release();
+      return buffer_ == VK_NULL_HANDLE &&
+             ui::vulkan::util::CreateDedicatedAllocationBuffer(device_, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                                               ui::vulkan::util::MemoryPurpose::kReadback, buffer_, memory_,
+                                                               &memory_type_) &&
+             processor_.BeginSubmission(true);
+    }
+    void CopyPages(uint32_t address, uint32_t size, uint64_t offset) override {
+      processor_.shared_memory_->Use(VulkanSharedMemory::Usage::kRead);
+      processor_.SubmitBarriers(true);
+      const VkBufferCopy region{address, offset, size};
+      processor_.deferred_command_buffer_.CmdVkCopyBuffer(processor_.shared_memory_->buffer(), buffer_, 1, &region);
+    }
+    void* buffer() override { return reinterpret_cast<void*>(buffer_); }
+    const uint8_t* End() override {
+      processor_.PushBufferMemoryBarrier(buffer_, 0, VK_WHOLE_SIZE, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                                         VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+      processor_.SubmitBarriers(true);
+      const ui::vulkan::VulkanDevice::Functions& dfn = device_->functions();
+      void* mapping = nullptr;
+      if (!processor_.AwaitAllQueueOperationsCompletion() ||
+          dfn.vkMapMemory(device_->device(), memory_, 0, VK_WHOLE_SIZE, 0, &mapping) != VK_SUCCESS) {
+        return nullptr;
+      }
+      if (!(device_->memory_types().host_coherent & (uint32_t(1) << memory_type_))) {
+        const VkMappedMemoryRange whole{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, memory_, 0, VK_WHOLE_SIZE};
+        dfn.vkInvalidateMappedMemoryRanges(device_->device(), 1, &whole);
+      }
+      return static_cast<const uint8_t*>(mapping);
+    }
+
+   private:
+    void Release() {
+      if (buffer_ == VK_NULL_HANDLE) return;
+      // Copies that were recorded but not waited for still use it. If even that wait fails, it is left alone. Freeing unmaps.
+      if (!processor_.AwaitAllQueueOperationsCompletion()) return;
+      const ui::vulkan::VulkanDevice::Functions& dfn = device_->functions();
+      ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyBuffer, device_->device(), buffer_);
+      ui::vulkan::util::DestroyAndNullHandle(dfn.vkFreeMemory, device_->device(), memory_);
+    }
+    VulkanCommandProcessor& processor_;
+    const ui::vulkan::VulkanDevice* device_;
+    VkBuffer buffer_ = VK_NULL_HANDLE;
+    VkDeviceMemory memory_ = VK_NULL_HANDLE;
+    uint32_t memory_type_ = 0;
+  } card(*this);
+  RefreshShared(*shared_memory_, *texture_cache_, card, compare, mark, buffers, result);
 }
 
 bool VulkanCommandProcessor::IssueDraw_MemexportReadbackFullPath(uint32_t total_size) {
   if (!total_size || memexport_ranges_.empty()) {
     return true;
   }
+  CopyAttempt attempt(copy_steps_, CopyStep::kShaderToGame, CopySkip::kFailed);
 
   const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
@@ -4254,6 +4317,7 @@ bool VulkanCommandProcessor::IssueDraw_MemexportReadbackFullPath(uint32_t total_
           ui::vulkan::util::MemoryPurpose::kReadback, readback_buffer, readback_memory,
           &readback_memory_type, &readback_memory_size)) {
     REXGPU_ERROR("Failed to create a Vulkan memexport readback buffer");
+    attempt.why = CopySkip::kNoRoom;
     return true;
   }
 
@@ -4307,6 +4371,7 @@ bool VulkanCommandProcessor::IssueDraw_MemexportReadbackFullPath(uint32_t total_
                 readback_bytes, memexport_range.size_bytes);
     readback_bytes += memexport_range.size_bytes;
   }
+  attempt.Done(total_size);
   dfn.vkUnmapMemory(device, readback_memory);
   dfn.vkDestroyBuffer(device, readback_buffer, nullptr);
   dfn.vkFreeMemory(device, readback_memory, nullptr);
@@ -4429,6 +4494,7 @@ bool VulkanCommandProcessor::IssueDraw_MemexportReadbackFastPath(uint32_t total_
     readback_bytes += memexport_range.size_bytes;
   }
 
+  copy_steps_.Done(CopyStep::kShaderToGame, total_size);
   readback.current_index = read_index;
   return true;
 }
@@ -4452,6 +4518,9 @@ bool VulkanCommandProcessor::IssueCopy() {
     // This backend has no draw_resolution_scale_threshold: with scaling, every resolve is scaled.
     NoteResolvedRange(written_address, written_length, ResolveCopyBitsPerPixel(),
                       texture_cache_->IsDrawResolutionScaled());
+    if (written_length) {
+      copy_steps_.Skip(CopyStep::kPictureToGame, CopySkip::kSettings);
+    }
     return true;
   }
 
@@ -4472,15 +4541,18 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
   if (!written_length) {
     return true;
   }
+  CopyAttempt attempt(copy_steps_, CopyStep::kPictureToGame, CopySkip::kFailed);
   NoteResolvedRange(written_address, written_length, ResolveCopyBitsPerPixel(),
                     texture_cache_->IsDrawResolutionScaled());
   // Only the resolves the settings ask for (readback_resolve_max_size / _addresses): the
   // full-screen ones are the costly copies, and a game usually reads one known result.
   if (!IsResolveReadbackWanted(written_address, written_length)) {
+    attempt.why = CopySkip::kSettings;
     return true;
   }
 
   if (!memory_->TranslatePhysical(written_address)) {
+    attempt.why = CopySkip::kLocked;
     return true;
   }
 
@@ -4544,6 +4616,7 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
   uint32_t write_index = readback.current_index;
   uint32_t readback_size = AlignReadbackBufferSize(written_length);
   if (!ensure_readback_slot(readback, write_index, readback_size)) {
+    attempt.why = CopySkip::kNoRoom;
     return true;
   }
 
@@ -4585,7 +4658,12 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
     uint8_t* destination = memory_->TranslatePhysical(written_address);
     if (destination) {
       std::memcpy(destination, readback.mapped_data[read_index], written_length);
+      attempt.Done(written_length);
     }
+  }
+
+  if (!should_copy) {
+    attempt.why = CopySkip::kSettings;
   }
 
   readback.current_index = 1 - readback.current_index;

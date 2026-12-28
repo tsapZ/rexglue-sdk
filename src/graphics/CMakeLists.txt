@@ -18,6 +18,7 @@ set(REXGPU_NATIVE_BASE_SOURCES
     graphics_system.cpp
     command_processor.cpp
     util/draw.cpp
+    util/copy_steps.cpp
     util/draw_list.cpp
     util/refresh_test.cpp
     pipeline/shader/translator.cpp
@@ -193,6 +194,7 @@ if(REXGLUE_BUILD_NATIVE_GPU)
         native/pipeline_creation.cpp
         native/pipeline_storage.cpp
         native/image_readback.cpp
+        native/refresh.cpp
         native/shared_vertex_memory.cpp
         native/target_cache.cpp
         native/texture_cache.cpp

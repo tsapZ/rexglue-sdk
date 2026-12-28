@@ -503,7 +503,7 @@ void CommandProcessor::NoteResolvedRange(uint32_t address, uint32_t length,
 
 bool CommandProcessor::ReadBackNotedResolves(uint32_t address, uint32_t length) {
   const uint64_t frame = guest_frame_count_.load(std::memory_order_relaxed);
-  bool any = false;
+  bool any = false, noted = false;
   // Oldest first, each copied the way it was laid out and only its part inside the range: where
   // resolves overlap, the newest one's bytes end up in guest memory, as on the console.
   for (const ResolvedRange& r : resolved_ranges_) {
@@ -511,10 +511,18 @@ bool CommandProcessor::ReadBackNotedResolves(uint32_t address, uint32_t length) 
         frame - r.frame > kResolvedRangeFrames) {
       continue;
     }
+    noted = true;
     if (ReadBackResolvedRange(r.start, r.length, r.bits_per_pixel, r.scaled, address,
                               address + length)) {
       any = true;
+      copy_steps_.Done(CopyStep::kPictureToGame,
+                       std::min(r.start + r.length, address + length) - std::max(r.start, address));
+    } else {
+      copy_steps_.Skip(CopyStep::kPictureToGame, CopySkip::kFailed);
     }
+  }
+  if (!noted) {
+    copy_steps_.Skip(CopyStep::kPictureToGame, CopySkip::kNothing);
   }
   return any;
 }
@@ -1441,7 +1449,10 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader, ui
   draw_list_.Swap(frontbuffer_width, frontbuffer_height);
   refresh_test_.Swap(*this);
   IssueSwap(frontbuffer_ptr, frontbuffer_width, frontbuffer_height);
-  refresh_test_.AfterSwap(left_out_draws_);
+  copy_steps_.Swap(uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now().time_since_epoch())
+                                .count()));
+  refresh_test_.AfterSwap(left_out_draws_, copy_steps_);
 
   ++counter_;
   // Dedicated presented-guest-frame counter for FPS/frametime reporting --

@@ -579,6 +579,8 @@ class TextureCache {
   // shared memory or the scaled resolve memory. The shared memory management is
   // done outside this function, the implementation just needs to load the data
   // into the texture object.
+  // Why the next one returned false, for the report (util/copy_steps.h). Set to kFailed before the call.
+  CopySkip load_skip_ = CopySkip::kFailed;
   virtual bool LoadTextureDataFromResidentMemoryImpl(Texture& texture, bool load_base,
                                                      bool load_mips) = 0;
 

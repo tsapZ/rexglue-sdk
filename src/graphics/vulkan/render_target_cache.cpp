@@ -1138,6 +1138,9 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
 
   bool draw_resolution_scaled = IsDrawResolutionScaled();
 
+  // For a report: left out for the `why` of the moment, unless it gets to the copy.
+  CopyAttempt attempt(command_processor_.copy_steps(), CopyStep::kPictureToMemory, CopySkip::kKind);
+
   draw_util::ResolveInfo resolve_info;
   if (!draw_util::GetResolveInfo(register_file(), memory, draw_resolution_scale_x(),
                                  draw_resolution_scale_y(), IsFixedRG16TruncatedToMinus1To1(),
@@ -1148,6 +1151,7 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
 
   // Nothing to copy/clear.
   if (!resolve_info.coordinate_info.width_div_8 || !resolve_info.height_div_8) {
+    attempt.Nothing();
     return true;
   }
 
@@ -1189,11 +1193,13 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
           resolve_info.GetCopyEdramTileSpan(dump_base, dump_row_length_used, dump_rows, dump_pitch);
           if (!DumpRenderTargets(dump_base, dump_row_length_used, dump_rows, dump_pitch)) {
             REXGPU_ERROR("VulkanRenderTargetCache: Failed to dump host render targets for resolve");
+            attempt.why = CopySkip::kFailed;
             return false;
           }
         }
       }
 
+      attempt.why = CopySkip::kNoRoom;
       uint32_t copy_dest_range_unscaled = resolve_info.copy_dest_extent_start -
                                           resolve_info.copy_dest_base +
                                           resolve_info.copy_dest_extent_length;
@@ -1298,6 +1304,7 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
           written_address_out = resolve_info.copy_dest_extent_start;
           written_length_out = resolve_info.copy_dest_extent_length;
           copied = true;
+          attempt.Done(resolve_info.copy_dest_extent_length);
         }
       }
     }
