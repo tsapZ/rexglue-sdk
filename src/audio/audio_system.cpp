@@ -306,6 +306,7 @@ void AudioSystem::WaitForCall(size_t index, CallbackPace& pace, bool* waited) {
     }
     const bool few = queued < few_frames;
     const auto now = CallbackPace::Clock::now();
+    if (few) system::title_mixer::Watch().SoundIsShort(now);
     // The calls are counted together, so with a second client they say nothing about the ring.
     const Answer answer = clients == 1 && REXCVAR_GET(audio_wait_for_mixer) ? system::title_mixer::Watch().Ask(now)
                                                                             : Answer::kNoMixer;
