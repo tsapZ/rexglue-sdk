@@ -427,6 +427,14 @@ class VulkanCommandProcessor : public CommandProcessor {
 
   void ClearTransientDescriptorPools();
   bool IssueCopy_ReadbackResolvePath();
+  // Bits per pixel of the copy format of the resolve being issued (RB_COPY_DEST_INFO).
+  uint32_t ResolveCopyBitsPerPixel() const;
+  // Records the copy of a resolved guest range into `destination` (a readback buffer of at least
+  // `length` bytes), and the barrier for the host to read it. scaled: the range is in the scaled
+  // resolve buffer (downscaled to 1x for the copy), else in shared memory. Needs an open
+  // submission and never ends it. False, with nothing recorded, if it can't.
+  bool RecordResolveReadbackCopy(uint32_t address, uint32_t length, uint32_t bits_per_pixel,
+                                 bool scaled, VkBuffer destination);
   bool IssueDraw_MemexportReadbackFullPath(uint32_t total_size);
   bool IssueDraw_MemexportReadbackFastPath(uint32_t total_size);
 
