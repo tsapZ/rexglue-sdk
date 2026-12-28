@@ -46,6 +46,7 @@ set(REXUI_VULKAN_SOURCES
     vulkan/vulkan_mem_alloc.cpp
     vulkan/vulkan_presenter.cpp
     vulkan/vulkan_provider.cpp
+    vulkan/vulkan_small_capture.cpp
     vulkan/vulkan_submission_tracker.cpp
     vulkan/vulkan_upload_buffer_pool.cpp
     vulkan/vulkan_util.cpp
@@ -60,6 +61,7 @@ if(REXGLUE_USE_D3D12)
         d3d12/d3d12_immediate_drawer.cpp
         d3d12/d3d12_presenter.cpp
         d3d12/d3d12_provider.cpp
+        d3d12/d3d12_small_capture.cpp
         d3d12/d3d12_submission_tracker.cpp
         d3d12/d3d12_upload_buffer_pool.cpp
         d3d12/d3d12_util.cpp
