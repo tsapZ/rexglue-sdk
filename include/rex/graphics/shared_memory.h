@@ -271,6 +271,13 @@ class SharedMemory {
   // Triggers the watches (global and per-range), removing triggered range
   // watches.
   void FireWatches(uint32_t page_first, uint32_t page_last, bool invalidated_by_gpu);
+
+  // One log line (the first few of a session) when memory that was just handed
+  // out still has valid pages here: without the invalidation the GPU would have
+  // drawn the previous owner's data. Called with the global lock held.
+  void LogStaleNewAllocation(uint32_t page_first, uint32_t page_last);
+  static constexpr uint32_t kMaxStaleNewAllocationLines = 20;
+  uint32_t stale_new_allocations_ = 0;
   // Unlinks and frees the range and its nodes. Call this in the global critical
   // region.
   void UnlinkWatchRange(WatchRange* range);

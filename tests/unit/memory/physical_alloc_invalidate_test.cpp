@@ -53,6 +53,8 @@ class Recorder {
 
   std::vector<std::pair<uint32_t, uint32_t>> calls;
   bool all_exact = true;
+  bool all_new = true;   // every call said it was for memory just handed out
+  bool none_new = true;  // no call did
 
  private:
   static std::pair<uint32_t, uint32_t> Callback(void* context, uint32_t physical_address_start,
@@ -60,6 +62,9 @@ class Recorder {
     auto& recorder = *static_cast<Recorder*>(context);
     recorder.calls.emplace_back(physical_address_start, length);
     recorder.all_exact &= exact_range;
+    const bool is_new = recorder.memory_.IsAnnouncingNewAllocation();
+    recorder.all_new &= is_new;
+    recorder.none_new &= !is_new;
     return {physical_address_start, length};
   }
 
@@ -98,11 +103,13 @@ TEST_CASE("A new physical allocation invalidates pages the GPU asked for after t
   memory.EnablePhysicalMemoryAccessCallbacks(physical, kSize, true, false);
   REQUIRE(heap->Release(a, nullptr));
   REQUIRE(recorder.Covered(physical, kSize));
+  CHECK(recorder.none_new);  // a release isn't a new allocation
 
   // The late draw: valid for the GPU again from here on, with no watch.
   memory.EnablePhysicalMemoryAccessCallbacks(physical, kSize, true, false);
   recorder.calls.clear();
   recorder.all_exact = true;
+  recorder.all_new = true;
 
   uint32_t b = 0;
   SECTION("Alloc") {
@@ -117,6 +124,8 @@ TEST_CASE("A new physical allocation invalidates pages the GPU asked for after t
   // Exact, and no further than the host pages of the allocation: GPU-written data next to it must
   // not be thrown away.
   CHECK(recorder.all_exact);
+  CHECK(recorder.all_new);
+  CHECK_FALSE(memory.IsAnnouncingNewAllocation());
   const uint32_t host_page_mask = uint32_t(rex::memory::page_size()) - 1;
   for (const auto& [first, size] : recorder.calls) {
     CHECK(first >= (physical & ~host_page_mask));

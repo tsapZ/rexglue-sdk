@@ -500,6 +500,12 @@ class Memory {
   // RegisterPhysicalMemoryInvalidationCallback.
   void UnregisterPhysicalMemoryInvalidationCallback(void* callback_handle);
 
+  // True inside an invalidation callback that announces memory just handed out
+  // to a new owner, who hasn't written to it yet (PhysicalHeap's allocations).
+  // Whatever a cache still holds there is the previous owner's. For the thread
+  // the callback runs on.
+  bool IsAnnouncingNewAllocation() const;
+
   // Enables physical memory access callbacks for the specified memory range,
   // snapped to system page boundaries.
   void EnablePhysicalMemoryAccessCallbacks(uint32_t physical_address, uint32_t length,
