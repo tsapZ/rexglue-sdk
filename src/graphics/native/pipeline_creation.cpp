@@ -7,6 +7,7 @@
 #include <rex/logging.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <mutex>
 #include <shared_mutex>
@@ -256,6 +257,7 @@ void CreatePendingPipelineJob(const ui::vulkan::VulkanDevice& vulkan_device, Pen
     }
   }
   VkPipeline pipeline = VK_NULL_HANDLE;
+  VkResult result = VK_SUCCESS;
   if (!failed) {
     job.stages[0].module = vs;
     job.stages[1].module = ps;
@@ -284,8 +286,8 @@ void CreatePendingPipelineJob(const ui::vulkan::VulkanDevice& vulkan_device, Pen
         info.pNext = &feedback;
       }
       // VK_PIPELINE_COMPILE_REQUIRED is a success code without a pipeline.
-      if (vk.vkCreateGraphicsPipelines(job.device, cache, 1, &info, nullptr, &pipeline) !=
-          VK_SUCCESS) {
+      result = vk.vkCreateGraphicsPipelines(job.device, cache, 1, &info, nullptr, &pipeline);
+      if (result != VK_SUCCESS) {
         pipeline = VK_NULL_HANDLE;
       }
       return pipeline != VK_NULL_HANDLE;
@@ -323,6 +325,16 @@ void CreatePendingPipelineJob(const ui::vulkan::VulkanDevice& vulkan_device, Pen
                     ms(whole), ms(stages[0]), job.vs_code.size(), ms(stages[1]),
                     job.stage_count == 2 ? job.ps_code.size() : 0);
       }
+    }
+  }
+  if (failed) {
+    // Its draws are left out for good.
+    static std::atomic<uint32_t> failures{0};
+    if (failures.fetch_add(1, std::memory_order_relaxed) < 20) {
+      REXGPU_ERROR(
+          "Native Vulkan: the driver could not make a pipeline (result {}, vertex shader {} bytes, "
+          "pixel shader {} bytes), what it draws stays missing",
+          int32_t(result), job.vs_code.size(), job.stage_count == 2 ? job.ps_code.size() : 0);
     }
   }
   if (vs) {

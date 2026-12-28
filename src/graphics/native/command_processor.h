@@ -402,6 +402,17 @@ class NativeCommandProcessor : public CommandProcessor {
   // IssueSwap still starts fresh on the next one.
   uint64_t pipeline_wait_used_us_ = 0;
   uint64_t pipeline_wait_budget_frame_ = 0;
+  // A stretch of time in which draws were left out because their pipelines weren't made yet:
+  // objects are black or missing then, and a player's log has to tell that from a real fault.
+  struct LeftOutDraws {
+    uint64_t draws = 0;
+    uint64_t draws_seen = 0;
+    std::chrono::steady_clock::time_point first{};
+    std::chrono::steady_clock::time_point last{};
+    bool still_logged = false;
+  };
+  LeftOutDraws left_out_;
+  void LogLeftOutDraws();
   // Pipelines created successfully and still cached. Written by the worker when it takes the
   // jobs' statistics (TakePipelineStats), read by FlushShaderStorage on the UI thread.
   std::atomic<size_t> pipeline_count_{0};
