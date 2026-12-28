@@ -820,6 +820,13 @@ void D3D12TextureCache::RequestTextures(uint32_t used_texture_mask) {
 
   TextureCache::RequestTextures(used_texture_mask);
 
+  // The guest wrote other data over a replaced texture that was drawn with in this frame already:
+  // without this the draws up to the end of the frame showed the old replacement.
+  if (loaded_into_new_resource_) {
+    loaded_into_new_resource_ = false;
+    UpdateTextureBindingsImpl(UINT32_MAX);
+  }
+
   // Pre-create 3D-as-2D wrappers before draw setup. Wrapper loading may bind
   // compute pipelines and must happen in the texture request phase.
   if (REXCVAR_GET(gpu_3d_to_2d_texture)) {
@@ -2295,6 +2302,7 @@ bool D3D12TextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture, 
       if (d3d12_texture.replaced_mip_levels()) {
         std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> retired;
         if (d3d12_texture.RevertReplacement(retired)) {
+          loaded_into_new_resource_ = true;
           const uint64_t submission = command_processor_.GetCurrentSubmission();
           for (auto& resource : retired) {
             retired_replacements_.emplace_back(submission, std::move(resource));
@@ -3214,6 +3222,7 @@ bool D3D12TextureCache::DumpOrReplaceTexture(D3D12Texture& texture, uint64_t* pr
   ReplacementResult result;
   if (!MakeReplacement(job, result)) return false;
   ApplyReplacement(texture, result, false);
+  loaded_into_new_resource_ = true;
   return true;
 }
 

@@ -358,6 +358,9 @@ class D3D12TextureCache final : public TextureCache {
   // are released once the submission they were retired in has completed.
   std::deque<std::pair<uint64_t, Microsoft::WRL::ComPtr<ID3D12Resource>>> retired_replacements_;
   void ReleaseRetiredReplacements();
+  // A load gave a texture another resource, so its descriptors are new: RequestTextures puts them
+  // into the bindings. The Texture stays the same, so the shared code sees no changed binding.
+  bool loaded_into_new_resource_ = false;
   // A replacement file to load (or a texture patch to run on the guest's data), and what came
   // of it.
   struct ReplacementJob {
