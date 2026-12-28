@@ -11,7 +11,9 @@
  *                by a crash in the graphics code (WhoseCrash), or the player closed a window that
  *                stayed without a picture.
  *              A crash elsewhere, a game ended from outside or a PC that was switched off during
- *              play changes nothing.
+ *              play changes nothing. A start that stopped while its window was opened is
+ *              forgiven once: that part is the window system's and the same for every Vulkan
+ *              renderer, so the next start tries this one again. The second in a row counts.
  *
  *              Who chose the renderer decides how long that lasts. If the program did (its
  *              "Automatic"): until the next build, and after a second failure without a good
@@ -64,6 +66,9 @@ class GpuStartGuard {
   void Starting();
   // After Starting: only the device was tried, and it works.
   void DeviceWorks();
+  // After Starting: the window is opened and connected to the graphics card; and it is up.
+  void WindowOpening();
+  void WindowReady();
   // This start does without the renderer, as ReasonToSkip said.
   void Skipped(bool by_hand);
   // It can't run on this PC as it is now; this start goes on without it.
@@ -81,15 +86,31 @@ class GpuStartGuard {
 
   GpuFailure failure() const { return failure_; }
   const std::string& reason() const { return reason_; }
+  // The last start stopped while its window was opened, and this one tries the renderer again.
+  bool forgiven() const { return forgiven_; }
   // True once after a failure, for telling the player.
   bool TakeNote();
 
  private:
-  enum class Phase { kIdle, kStarting, kRunning, kNoAnswer, kFailed, kUnable };
-  static constexpr const char* kPhaseNames[] = {"idle",    "starting", "running",
-                                                "waiting", "failed",   "unable"};
+  // kWindowAgain: opening the window, after a start that stopped there.
+  enum class Phase {
+    kIdle,
+    kStarting,
+    kRunning,
+    kNoAnswer,
+    kFailed,
+    kUnable,
+    kWindow,
+    kWindowAgain
+  };
+  static constexpr const char* kPhaseNames[] = {"idle",   "starting", "running", "waiting",
+                                                "failed", "unable",   "window",  "window-again"};
   // Without a good session in between; then builds don't matter any more.
   static constexpr uint32_t kMaxFailures = 2;
+  // Started, and no picture yet.
+  static constexpr bool IsStarting(Phase phase) {
+    return phase == Phase::kStarting || phase == Phase::kWindow || phase == Phase::kWindowAgain;
+  }
   void Load();
   void Store(Phase phase);
   void Count(GpuFailure failure, std::string_view reason, bool at_start);
@@ -103,6 +124,7 @@ class GpuStartGuard {
   uint32_t failures_ = 0;
   bool at_start_ = false;          // the last failure came before the first picture
   bool told_ = false;              // the player knows about it
+  bool forgiven_ = false;          // the last start stopped while its window was opened
   bool skipped_for_hand_ = false;  // the one start a renderer chosen by hand is left out of is over
 };
 
@@ -126,6 +148,9 @@ void SetGpuStartGuardFile(const std::filesystem::path& file, std::string_view bu
 void SetGpuDeviceCheck(std::function<bool()> check);
 // Before the graphics system the host chose sets up its presentation.
 void NoteGpuStarting();
+// The window is opened and connected to the presenter; it is up.
+void NoteGpuWindowOpening();
+void NoteGpuWindowReady();
 // The game itself begins (a setup window may have been open before).
 void NoteGpuGameLaunched();
 void NoteGpuRunning();
