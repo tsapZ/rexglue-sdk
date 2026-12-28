@@ -898,6 +898,12 @@ bool D3D12TextureCache::AreActiveTextureSRVKeysUpToDate(
         key.swizzled_signs != binding->swizzled_signs) {
       return false;
     }
+    const D3D12TextureBinding& d3d12_binding =
+        d3d12_texture_bindings_[host_shader_bindings[i].fetch_constant];
+    if (key.descriptor_index != d3d12_binding.descriptor_index ||
+        key.descriptor_index_signed != d3d12_binding.descriptor_index_signed) {
+      return false;
+    }
   }
   return true;
 }
@@ -912,11 +918,17 @@ void D3D12TextureCache::WriteActiveTextureSRVKeys(
       key.key.MakeInvalid();
       key.host_swizzle = xenos::XE_GPU_TEXTURE_SWIZZLE_0000;
       key.swizzled_signs = kSwizzledSignsUnsigned;
+      key.descriptor_index = UINT32_MAX;
+      key.descriptor_index_signed = UINT32_MAX;
       continue;
     }
     key.key = binding->key;
     key.host_swizzle = binding->host_swizzle;
     key.swizzled_signs = binding->swizzled_signs;
+    const D3D12TextureBinding& d3d12_binding =
+        d3d12_texture_bindings_[host_shader_bindings[i].fetch_constant];
+    key.descriptor_index = d3d12_binding.descriptor_index;
+    key.descriptor_index_signed = d3d12_binding.descriptor_index_signed;
   }
 }
 

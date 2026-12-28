@@ -47,6 +47,11 @@ class D3D12TextureCache final : public TextureCache {
     TextureKey key;
     uint32_t host_swizzle;
     uint8_t swizzled_signs;
+    // The same key can lead to another Texture later in the frame (a scaled resolve and an unscaled
+    // copy of the same memory, a texture evicted and created again, a replacement), and the freed
+    // descriptor is given to the next view. Without the indices, draws would keep reading it.
+    uint32_t descriptor_index;
+    uint32_t descriptor_index_signed;
   };
 
   // Sampler parameters that can be directly converted to a host sampler or used
