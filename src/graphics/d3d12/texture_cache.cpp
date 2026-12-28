@@ -820,6 +820,13 @@ void D3D12TextureCache::RequestTextures(uint32_t used_texture_mask) {
 
   TextureCache::RequestTextures(used_texture_mask);
 
+  // The guest wrote other data over a replaced texture that was drawn with in this frame already:
+  // without this the draws up to the end of the frame showed the old replacement.
+  if (loaded_into_new_resource_) {
+    loaded_into_new_resource_ = false;
+    UpdateTextureBindingsImpl(UINT32_MAX);
+  }
+
   // Pre-create 3D-as-2D wrappers before draw setup. Wrapper loading may bind
   // compute pipelines and must happen in the texture request phase.
   if (REXCVAR_GET(gpu_3d_to_2d_texture)) {
@@ -898,6 +905,22 @@ bool D3D12TextureCache::AreActiveTextureSRVKeysUpToDate(
         key.swizzled_signs != binding->swizzled_signs) {
       return false;
     }
+    const D3D12TextureBinding& d3d12_binding =
+        d3d12_texture_bindings_[host_shader_bindings[i].fetch_constant];
+    if (key.descriptor_index != d3d12_binding.descriptor_index ||
+        key.descriptor_index_signed != d3d12_binding.descriptor_index_signed) {
+      if (REXCVAR_GET(gpu_texture_load_report)) {
+        static int reported = 0;
+        if (reported < 40) {
+          ++reported;
+          REXGPU_INFO("Texture descriptor replaced under the same key: {}x{} at {:08X}, {} -> {}",
+                      binding->key.GetWidth(), binding->key.GetHeight(),
+                      uint32_t(binding->key.base_page) << 12, key.descriptor_index,
+                      d3d12_binding.descriptor_index);
+        }
+      }
+      return false;
+    }
   }
   return true;
 }
@@ -912,11 +935,17 @@ void D3D12TextureCache::WriteActiveTextureSRVKeys(
       key.key.MakeInvalid();
       key.host_swizzle = xenos::XE_GPU_TEXTURE_SWIZZLE_0000;
       key.swizzled_signs = kSwizzledSignsUnsigned;
+      key.descriptor_index = UINT32_MAX;
+      key.descriptor_index_signed = UINT32_MAX;
       continue;
     }
     key.key = binding->key;
     key.host_swizzle = binding->host_swizzle;
     key.swizzled_signs = binding->swizzled_signs;
+    const D3D12TextureBinding& d3d12_binding =
+        d3d12_texture_bindings_[host_shader_bindings[i].fetch_constant];
+    key.descriptor_index = d3d12_binding.descriptor_index;
+    key.descriptor_index_signed = d3d12_binding.descriptor_index_signed;
   }
 }
 
@@ -2273,6 +2302,7 @@ bool D3D12TextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture, 
       if (d3d12_texture.replaced_mip_levels()) {
         std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> retired;
         if (d3d12_texture.RevertReplacement(retired)) {
+          loaded_into_new_resource_ = true;
           const uint64_t submission = command_processor_.GetCurrentSubmission();
           for (auto& resource : retired) {
             retired_replacements_.emplace_back(submission, std::move(resource));
@@ -3192,6 +3222,7 @@ bool D3D12TextureCache::DumpOrReplaceTexture(D3D12Texture& texture, uint64_t* pr
   ReplacementResult result;
   if (!MakeReplacement(job, result)) return false;
   ApplyReplacement(texture, result, false);
+  loaded_into_new_resource_ = true;
   return true;
 }
 

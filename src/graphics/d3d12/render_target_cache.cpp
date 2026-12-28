@@ -5678,7 +5678,8 @@ void D3D12RenderTargetCache::PerformTransfersAndResolveClears(
                   ? dest_d3d12_rt.descriptor_load_separate().GetHandle()
                   : dest_d3d12_rt.descriptor_draw().GetHandle();
           command_list.D3DOMSetRenderTargets(1, &clear_rtv_handle, FALSE, nullptr);
-          are_current_command_list_render_targets_valid_ = true;
+          // The target bound here is the cleared one, not the guest's: the next draw binds its own again.
+          are_current_command_list_render_targets_valid_ = false;
           D3D12_VIEWPORT clear_viewport;
           clear_viewport.TopLeftX = float(clear_rect.left);
           clear_viewport.TopLeftY = float(clear_rect.top);
@@ -5696,6 +5697,7 @@ void D3D12RenderTargetCache::PerformTransfersAndResolveClears(
               dest_rt_key.GetColorFormat() ==
               xenos::ColorRenderTargetFormat::k_32_32_FLOAT)][size_t(dest_rt_key.msaa_samples)]);
           command_processor_.SetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+          command_processor_.SubmitBarriers();
           command_list.D3DDrawInstanced(3, 1, 0, 0);
         } else {
           command_processor_.SubmitBarriers();
