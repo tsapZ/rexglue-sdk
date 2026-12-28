@@ -1680,6 +1680,9 @@ bool D3D12RenderTargetCache::Resolve(const memory::Memory& memory, D3D12SharedMe
 
   bool draw_resolution_scaled = IsDrawResolutionScaled();
 
+  // For a report: left out for the `why` of the moment, unless it gets to the copy.
+  CopyAttempt attempt(command_processor_.copy_steps(), CopyStep::kPictureToMemory, CopySkip::kKind);
+
   draw_util::ResolveInfo resolve_info;
   bool fixed_16_truncated_to_minus_1_to_1 = IsFixed16TruncatedToMinus1To1();
   if (!draw_util::GetResolveInfo(register_file(), memory, draw_resolution_scale_x(),
@@ -1691,6 +1694,7 @@ bool D3D12RenderTargetCache::Resolve(const memory::Memory& memory, D3D12SharedMe
 
   // Nothing to copy/clear.
   if (!resolve_info.coordinate_info.width_div_8 || !resolve_info.height_div_8) {
+    attempt.Nothing();
     return true;
   }
 
@@ -1805,6 +1809,7 @@ bool D3D12RenderTargetCache::Resolve(const memory::Memory& memory, D3D12SharedMe
           if (!DumpRenderTargets(dump_base, dump_row_length_used, dump_rows, dump_pitch,
                                  copy_native)) {
             REXGPU_ERROR("D3D12RenderTargetCache: Failed to dump host render targets for resolve");
+            attempt.why = CopySkip::kFailed;
             return false;
           }
         }
@@ -1948,6 +1953,7 @@ bool D3D12RenderTargetCache::Resolve(const memory::Memory& memory, D3D12SharedMe
         }
       }
 
+      attempt.why = copied ? CopySkip::kPutOff : CopySkip::kNoRoom;
       // Make sure there is memory to write to.
       bool copy_dest_committed = false;
       if (copied) {
@@ -2276,6 +2282,7 @@ bool D3D12RenderTargetCache::Resolve(const memory::Memory& memory, D3D12SharedMe
             *written_scaled_out = copy_dest_scaled;
           }
           copied = true;
+          attempt.Done(resolve_info.copy_dest_extent_length);
         }
       } else if (!copied) {
         REXGPU_ERROR(

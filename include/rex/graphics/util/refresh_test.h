@@ -20,6 +20,7 @@ class Shader;
 class SharedMemory;
 class TextureCache;
 class CommandProcessor;
+class CopySteps;
 
 enum class GpuRefresh : uint32_t {
   kNothing,
@@ -102,7 +103,8 @@ class RefreshTest {
   // At every swap, before IssueSwap.
   void Swap(CommandProcessor& processor);
   // After IssueSwap, with CommandProcessor::left_out_draws_: New Vulkan leaves a frame's last draws out only in there.
-  void AfterSwap(uint64_t left_out);
+  // `copies` go into the answer of a kCount.
+  void AfterSwap(uint64_t left_out, const CopySteps& copies);
   // After the backend has had the draw. `succeeded`: IssueDraw's answer.
   void Draw(const RegisterFile& regs, const Shader* vertex_shader, uint32_t index_base, uint32_t index_bytes, bool succeeded);
 

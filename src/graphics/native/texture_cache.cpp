@@ -2040,9 +2040,17 @@ bool NativeTextureCache::ReadTexture(const SlotSubresourceCache& slot_info, Draw
       upload = false;
     }
   }
-  if (upload && !DecodeTextureLevels(fetch, info, layout, address, mip_page, signed_variant,
-                                     texture, uploads, submission)) {
-    return false;
+  if (upload) {
+    if (!DecodeTextureLevels(fetch, info, layout, address, mip_page, signed_variant, texture,
+                             uploads, submission)) {
+      if (copy_steps_) {
+        copy_steps_->Skip(CopyStep::kMemoryToTexture, CopySkip::kNothing);
+      }
+      return false;
+    }
+    if (copy_steps_) {
+      copy_steps_->Done(CopyStep::kMemoryToTexture, uint64_t(base_length) + mip_length);
+    }
   }
 
   if (!entry) {

@@ -23,7 +23,8 @@
 
 namespace rex::graphics {
 
-SharedMemory::SharedMemory(memory::Memory& memory) : memory_(memory) {
+SharedMemory::SharedMemory(memory::Memory& memory, CopySteps& copy_steps)
+    : memory_(memory), copy_steps_(copy_steps) {
   page_size_log2_ = rex::log2_ceil(uint32_t(rex::memory::page_size()));
 }
 
@@ -393,6 +394,7 @@ bool SharedMemory::RequestRanges(const std::pair<uint32_t, uint32_t>* ranges, si
       continue;
     }
     if (start > kBufferSize || (kBufferSize - start) < length) {
+      copy_steps_.Skip(CopyStep::kMemoryToCard, CopySkip::kNothing);
       return false;
     }
     merged_ranges.emplace_back(start, length);
@@ -426,6 +428,7 @@ bool SharedMemory::RequestRanges(const std::pair<uint32_t, uint32_t>* ranges, si
 
   for (const std::pair<uint32_t, uint32_t>& range : merged_ranges) {
     if (!EnsureHostGpuMemoryAllocated(range.first, range.second)) {
+      copy_steps_.Skip(CopyStep::kMemoryToCard, CopySkip::kNoRoom);
       return false;
     }
   }
@@ -468,6 +471,7 @@ bool SharedMemory::RequestRanges(const std::pair<uint32_t, uint32_t>* ranges, si
       }
     }
     if (all_valid) {
+      copy_steps_.Current(CopyStep::kMemoryToCard);
       COUNT_profile_set("gpu/shared_memory/request_ranges_count", uint32_t(count));
       return true;
     }
@@ -550,7 +554,16 @@ bool SharedMemory::RequestRanges(const std::pair<uint32_t, uint32_t>* ranges, si
     return true;
   }
 
-  return UploadRanges(upload_ranges_);
+  if (!UploadRanges(upload_ranges_)) {
+    copy_steps_.Skip(CopyStep::kMemoryToCard, CopySkip::kNoRoom);
+    return false;
+  }
+  uint64_t upload_pages = 0;
+  for (const std::pair<uint32_t, uint32_t>& range : upload_ranges_) {
+    upload_pages += range.second;
+  }
+  copy_steps_.Done(CopyStep::kMemoryToCard, upload_pages << page_size_log2_);
+  return true;
 }
 
 bool SharedMemory::RequestRange(uint32_t start, uint32_t length) {

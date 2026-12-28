@@ -1288,11 +1288,13 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
       host_format_is_signed ? host_format_pair.format_signed : host_format_pair.format_unsigned;
   LoadShaderIndex load_shader = host_format.load_shader;
   if (load_shader == kLoadShaderIndexUnknown) {
+    load_skip_ = CopySkip::kNoShader;
     return false;
   }
   VkPipeline pipeline = texture_key.scaled_resolve ? load_pipelines_scaled_[load_shader]
                                                    : load_pipelines_[load_shader];
   if (pipeline == VK_NULL_HANDLE) {
+    load_skip_ = CopySkip::kNoShader;
     return false;
   }
   const LoadShaderInfo& load_shader_info = GetLoadShaderInfo(load_shader);
@@ -1318,6 +1320,7 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
                                  ? load_pipelines_scaled_[load_shader_float_convert]
                                  : load_pipelines_[load_shader_float_convert];
     if (pipeline_float_convert == VK_NULL_HANDLE) {
+      load_skip_ = CopySkip::kNoShader;
       return false;
     }
     load_shader_info_float_convert = &GetLoadShaderInfo(load_shader_float_convert);
@@ -1427,6 +1430,7 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
           host_buffer_size, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT));
   VkBuffer scratch_buffer = scratch_buffer_acquisition.buffer();
   if (scratch_buffer == VK_NULL_HANDLE) {
+    load_skip_ = CopySkip::kNoRoom;
     return false;
   }
 
@@ -1442,6 +1446,7 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
   VkDescriptorSet descriptor_set_dest = command_processor_.AllocateSingleTransientDescriptor(
       VulkanCommandProcessor::SingleTransientDescriptorLayout ::kStorageBufferCompute);
   if (!descriptor_set_dest) {
+    load_skip_ = CopySkip::kNoRoom;
     return false;
   }
   VkDescriptorBufferInfo write_descriptor_set_dest_buffer_info;
@@ -1476,6 +1481,7 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
     descriptor_set_source_base = command_processor_.AllocateSingleTransientDescriptor(
         VulkanCommandProcessor::SingleTransientDescriptorLayout ::kStorageBufferCompute);
     if (!descriptor_set_source_base) {
+      load_skip_ = CopySkip::kNoRoom;
       return false;
     }
     uint32_t source_base_start_unscaled = texture_key.base_page << 12;
@@ -1516,6 +1522,7 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
     descriptor_set_source_mips = command_processor_.AllocateSingleTransientDescriptor(
         VulkanCommandProcessor::SingleTransientDescriptorLayout ::kStorageBufferCompute);
     if (!descriptor_set_source_mips) {
+      load_skip_ = CopySkip::kNoRoom;
       return false;
     }
     uint32_t source_mips_start_unscaled = texture_key.mip_page << 12;

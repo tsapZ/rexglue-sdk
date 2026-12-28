@@ -18,6 +18,8 @@
 #include <rex/system/xmemory.h>
 #include <rex/ui/vulkan/device.h>
 
+#include <rex/graphics/util/copy_steps.h>
+
 #include "color_image.h"
 #include "draw_pass.h"
 #include "texture_patches.h"
@@ -128,6 +130,8 @@ class NativeTextureCache {
   // Marks guest pages as holding cached resolve data.
   void MarkCachedPages(uint32_t start, uint32_t length);
   void set_view_purger(const DrawBindingsViewPurger* purger) { view_purger_ = purger; }
+  // Where the decoded textures are counted for a report.
+  void set_copy_steps(CopySteps* steps) { copy_steps_ = steps; }
   void set_keep_alive_texture(KeepAliveTextureFn fn) { keep_alive_texture_ = std::move(fn); }
   void set_keep_alive_image(KeepAliveImageFn fn) { keep_alive_image_ = std::move(fn); }
   // Lock-free atomic read of a 256 KiB block's GPU-resolved-page mask.
@@ -377,6 +381,7 @@ class NativeTextureCache {
   std::vector<uint64_t> scratch_resolved_pages_;
   std::vector<uint8_t> decode_row_scratch_;
   DecodeStats decode_stats_;
+  CopySteps* copy_steps_ = nullptr;
   static constexpr size_t kSamplerFastCacheSize = 32;
   struct SamplerFastSlot {
     uint64_t epoch = 0;

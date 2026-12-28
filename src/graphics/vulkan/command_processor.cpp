@@ -4208,6 +4208,9 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
         IssueDraw_MemexportReadbackFullPath(memexport_total_size);
       }
     }
+  } else if (memexport_writes_possible) {
+    copy_steps_.Skip(CopyStep::kShaderToGame,
+                     memexport_ranges_.empty() ? CopySkip::kKind : CopySkip::kSettings);
   }
 
   return true;
@@ -4276,6 +4279,7 @@ bool VulkanCommandProcessor::IssueDraw_MemexportReadbackFullPath(uint32_t total_
   if (!total_size || memexport_ranges_.empty()) {
     return true;
   }
+  CopyAttempt attempt(copy_steps_, CopyStep::kShaderToGame, CopySkip::kFailed);
 
   const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
@@ -4290,6 +4294,7 @@ bool VulkanCommandProcessor::IssueDraw_MemexportReadbackFullPath(uint32_t total_
           ui::vulkan::util::MemoryPurpose::kReadback, readback_buffer, readback_memory,
           &readback_memory_type, &readback_memory_size)) {
     REXGPU_ERROR("Failed to create a Vulkan memexport readback buffer");
+    attempt.why = CopySkip::kNoRoom;
     return true;
   }
 
@@ -4343,6 +4348,7 @@ bool VulkanCommandProcessor::IssueDraw_MemexportReadbackFullPath(uint32_t total_
                 readback_bytes, memexport_range.size_bytes);
     readback_bytes += memexport_range.size_bytes;
   }
+  attempt.Done(total_size);
   dfn.vkUnmapMemory(device, readback_memory);
   dfn.vkDestroyBuffer(device, readback_buffer, nullptr);
   dfn.vkFreeMemory(device, readback_memory, nullptr);
@@ -4465,6 +4471,7 @@ bool VulkanCommandProcessor::IssueDraw_MemexportReadbackFastPath(uint32_t total_
     readback_bytes += memexport_range.size_bytes;
   }
 
+  copy_steps_.Done(CopyStep::kShaderToGame, total_size);
   readback.current_index = read_index;
   return true;
 }
@@ -4481,8 +4488,12 @@ bool VulkanCommandProcessor::IssueCopy() {
   ReadbackResolveMode readback_mode = GetReadbackResolveMode(REXCVAR_GET(vulkan_readback_resolve));
   if (readback_mode == ReadbackResolveMode::kDisabled) {
     uint32_t written_address, written_length;
-    return render_target_cache_->Resolve(*memory_, *shared_memory_, *texture_cache_,
-                                         written_address, written_length);
+    const bool resolved = render_target_cache_->Resolve(*memory_, *shared_memory_, *texture_cache_,
+                                                        written_address, written_length);
+    if (written_length) {
+      copy_steps_.Skip(CopyStep::kPictureToGame, CopySkip::kSettings);
+    }
+    return resolved;
   }
 
   return IssueCopy_ReadbackResolvePath();
@@ -4502,13 +4513,16 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
   if (!written_length) {
     return true;
   }
+  CopyAttempt attempt(copy_steps_, CopyStep::kPictureToGame, CopySkip::kFailed);
   // Only the resolves the settings ask for (readback_resolve_max_size / _addresses): the
   // full-screen ones are the costly copies, and a game usually reads one known result.
   if (!IsResolveReadbackWanted(written_address, written_length)) {
+    attempt.why = CopySkip::kSettings;
     return true;
   }
 
   if (!memory_->TranslatePhysical(written_address)) {
+    attempt.why = CopySkip::kLocked;
     return true;
   }
 
@@ -4572,6 +4586,7 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
   uint32_t write_index = readback.current_index;
   uint32_t readback_size = AlignReadbackBufferSize(written_length);
   if (!ensure_readback_slot(readback, write_index, readback_size)) {
+    attempt.why = CopySkip::kNoRoom;
     return true;
   }
 
@@ -4585,6 +4600,7 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
     uint32_t bits_per_pixel = format_info->bits_per_pixel;
     if (bits_per_pixel != 8 && bits_per_pixel != 16 && bits_per_pixel != 32 &&
         bits_per_pixel != 64) {
+      attempt.why = CopySkip::kKind;
       return true;
     }
 
@@ -4775,7 +4791,12 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
     uint8_t* destination = memory_->TranslatePhysical(written_address);
     if (destination) {
       std::memcpy(destination, readback.mapped_data[read_index], written_length);
+      attempt.Done(written_length);
     }
+  }
+
+  if (!should_copy) {
+    attempt.why = CopySkip::kSettings;
   }
 
   readback.current_index = 1 - readback.current_index;

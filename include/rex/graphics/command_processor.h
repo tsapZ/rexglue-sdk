@@ -23,6 +23,7 @@
 #include <vector>
 
 #include <rex/graphics/register_file.h>
+#include <rex/graphics/util/copy_steps.h>
 #include <rex/graphics/util/draw_list.h>
 #include <rex/graphics/util/refresh_test.h>
 #include <rex/graphics/registers.h>
@@ -132,6 +133,8 @@ class CommandProcessor {
 
   // The refresh test (util/refresh_test.h), all at a guest swap before IssueSwap.
   memory::Memory* guest_memory() const { return memory_; }
+  // What the caches count for the report's lines about them (util/copy_steps.h).
+  CopySteps& copy_steps() { return copy_steps_; }
   // Where the frame begins, for telling later which textures it used.
   virtual uint64_t RefreshMark() { return 0; }
   // Compares what the frame since `mark` drew with (`buffers` and its textures), if asked to, and has everything that came from the
@@ -357,6 +360,7 @@ class CommandProcessor {
   Shader* active_pixel_shader_ = nullptr;
   DrawList draw_list_;  // gpu_draw_list
   RefreshTest refresh_test_;
+  CopySteps copy_steps_;
   // Draws the backend took as done but left out, as their pipeline or a picture they need wasn't ready.
   uint64_t left_out_draws_ = 0;
 

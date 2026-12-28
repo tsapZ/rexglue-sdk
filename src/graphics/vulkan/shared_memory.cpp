@@ -28,7 +28,7 @@ namespace rex::graphics::vulkan {
 VulkanSharedMemory::VulkanSharedMemory(VulkanCommandProcessor& command_processor,
                                        memory::Memory& memory,
                                        VkPipelineStageFlags guest_shader_pipeline_stages)
-    : SharedMemory(memory),
+    : SharedMemory(memory, command_processor.copy_steps()),
       command_processor_(command_processor),
       guest_shader_pipeline_stages_(guest_shader_pipeline_stages) {}
 

@@ -35,6 +35,7 @@ add_executable(unit_tests
     input/steam_pairs_test.cpp
     graphics/shader_constant_overrides_test.cpp
     graphics/blend_constant_test.cpp
+    graphics/copy_steps_test.cpp
     graphics/edram_layout_test.cpp
     graphics/index_cache_range_test.cpp
     graphics/frame_pacing_test.cpp
@@ -70,6 +71,8 @@ if(REXGLUE_USE_VULKAN)
 endif()
 
 target_sources(unit_tests PRIVATE
+    # In the graphics plugins, which the tests don't link; text and numbers only.
+    ${PROJECT_SOURCE_DIR}/src/graphics/util/copy_steps.cpp
     ${PROJECT_SOURCE_DIR}/src/rexglue/ui/ui.cpp
     ${PROJECT_SOURCE_DIR}/src/rexglue/ui/progress.cpp
 )

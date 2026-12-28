@@ -501,6 +501,7 @@ bool NativeCommandProcessor::SetupContext() {
                                                         clock_, draw_resolution_scale_x_,
                                                         draw_resolution_scale_y_, watch_cb);
   texture_cache_->set_view_purger(&view_purger_);
+  texture_cache_->set_copy_steps(&copy_steps_);
   target_cache_ = std::make_unique<NativeTargetCache>(
       *vulkan_device_, vma_allocator_, clock_, draw_resolution_scale_x_, draw_resolution_scale_y_,
       depth_unorm24_supported,
@@ -1842,12 +1843,14 @@ bool NativeCommandProcessor::EnsureSharedVertexRange(uint32_t address, uint32_t 
     return false;
   }
   if (shared_vertex_->ArePagesValid(address, size)) {
+    copy_steps_.Current(CopyStep::kMemoryToCard);
     return true;
   }
   if (ReadPhysical(address, size).empty()) {
+    copy_steps_.Skip(CopyStep::kMemoryToCard, CopySkip::kNothing);
     return false;
   }
-  return shared_vertex_->EnsureRange(
+  const bool ensured = shared_vertex_->EnsureRange(
       address, size, uint32_t(kDrawUploadPageSize), [&](uint32_t chunk_addr, uint32_t chunk_size) {
         const auto bytes = ReadPhysical(chunk_addr, chunk_size);
         if (bytes.empty()) {
@@ -1865,6 +1868,7 @@ bool NativeCommandProcessor::EnsureSharedVertexRange(uint32_t address, uint32_t 
         std::memcpy(dst, bytes.data(), chunk_size);
         ++stats_.vertex_uploads;
         stats_.vertex_upload_bytes += chunk_size;
+        copy_steps_.Done(CopyStep::kMemoryToCard, chunk_size);
         // A refill that needs memexport output restored stays in order with the restore.
         const bool memexport_newer = memexport_gpu_newer_.Overlaps(chunk_addr, chunk_size);
         const bool hoist_safe =
@@ -1914,6 +1918,10 @@ bool NativeCommandProcessor::EnsureSharedVertexRange(uint32_t address, uint32_t 
         }
         return true;
       });
+  if (!ensured) {
+    copy_steps_.Skip(CopyStep::kMemoryToCard, CopySkip::kNoRoom);
+  }
+  return ensured;
 }
 
 std::pair<uint32_t, uint32_t> NativeCommandProcessor::MemoryInvalidationCallbackThunk(
@@ -2729,6 +2737,7 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
                                     queued_upload, uploaded, true)) {
         if (uploaded) {
           ++stats_.index_cached;
+          copy_steps_.Done(CopyStep::kMemoryToCard, queued_upload.size);
           pending_.emplace_back(QueuedIndexUpload{queued_upload.src_buffer, queued_upload.src_offset,
                                                   queued_upload.dst_buffer, queued_upload.dst_offset,
                                                   queued_upload.size});
@@ -2738,6 +2747,7 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
       stats_.index_streamed_count += index_count;
       const VkDeviceSize host_stride = use_uint16 ? sizeof(uint16_t) : sizeof(uint32_t);
       const VkDeviceSize host_bytes = VkDeviceSize(index_count) * host_stride;
+      copy_steps_.Done(CopyStep::kMemoryToCard, host_bytes);
       VkBuffer up_buf = VK_NULL_HANDLE;
       VkDeviceSize up_off = 0;
       uint8_t* dst =
@@ -3144,6 +3154,9 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
         if (!ok) {
           return false;
         }
+      } else {
+        copy_steps_.Skip(CopyStep::kShaderToGame,
+                         memexport_ranges.empty() ? CopySkip::kKind : CopySkip::kSettings);
       }
     }
   }
@@ -3686,11 +3699,14 @@ bool NativeCommandProcessor::IssueCopy() {
   const bool copy_scaled =
       !copy_native_1x && (draw_resolution_scale_x_ > 1 || draw_resolution_scale_y_ > 1);
   const EdramLayout layout = ActiveEdramLayout();
+  // For a report: left out for the `why` of the moment, unless the copy is queued.
+  CopyAttempt attempt(copy_steps_, CopyStep::kPictureToMemory, CopySkip::kKind);
   draw_util::ResolveInfo copy;
   if (!draw_util::GetResolveInfo(regs, *memory_, sx, sy, false, false, layout, copy)) {
     return false;
   }
   if (!copy.coordinate_info.width_div_8 || !copy.height_div_8) {
+    attempt.Nothing();
     return true;
   }
   std::optional<QueuedTargetClear> depth_clear;
@@ -3782,6 +3798,7 @@ bool NativeCommandProcessor::IssueCopy() {
     return false;
   };
   if (depth_clear_failed) {
+    attempt.why = CopySkip::kFailed;
     return fail_keeping_clears();
   }
   const auto samples = surface_info.msaa_samples;
@@ -3831,6 +3848,7 @@ bool NativeCommandProcessor::IssueCopy() {
                                    color_format, VK_IMAGE_ASPECT_COLOR_BIT, color_is_64bpp, 0,
                                    copy_scaled);
   if (!source) {
+    attempt.why = CopySkip::kFailed;
     return fail_keeping_clears();
   }
   const auto source_extent = source->extent();
@@ -3952,6 +3970,7 @@ bool NativeCommandProcessor::IssueCopy() {
                                                          address != presented_resolve_address();
                                                 });
       if (!victim) {
+        attempt.why = CopySkip::kNoRoom;
         return fail_keeping_clears();
       }
       const auto victim_it = resolved_images().find(*victim);
@@ -3965,6 +3984,7 @@ bool NativeCommandProcessor::IssueCopy() {
     destination = texture_cache_->AcquireResolveImage(target_extent, output_format, dest_layers,
                                                       need_storage);
     if (!destination || (need_storage && !destination->storage_enabled())) {
+      attempt.why = CopySkip::kNoRoom;
       // Storage usage is dropped for formats without storage support, and the depth and compute
       // resolves write the destination as a storage image.
       return fail_keeping_clears();
@@ -3979,6 +3999,7 @@ bool NativeCommandProcessor::IssueCopy() {
     if (color_descriptor != SIZE_MAX) {
       color_resolve_->Free(color_descriptor);
     }
+    attempt.why = CopySkip::kNoRoom;
     return fail_keeping_clears();
   }
   texture_cache_->InvalidateTextures(copy.copy_dest_extent_start, copy.copy_dest_extent_length);
@@ -4096,6 +4117,7 @@ bool NativeCommandProcessor::IssueCopy() {
                     format_convert,
                     std::ldexp(1.0f, exp_bias),
                     dest_array ? copy.copy_dest_info.copy_dest_slice : 0u});
+  attempt.Done(copy.copy_dest_extent_length);
   ResetCurrentRunVertexReads();
   // "full": every eligible resolve, read back at once (waiting for the GPU). "fast" and "some": only
   // the ones readback_resolve_addresses lists, the few a game's CPU reads, without waiting: the copy
@@ -4105,14 +4127,17 @@ bool NativeCommandProcessor::IssueCopy() {
   // A depth clear that comes with the resolve goes in after the readback: its stencil copy reads
   // the source the resolve read, not the cleared one.
   bool result = true;
+  const ReadbackResolveMode readback_mode = GetReadbackResolveMode(false);
+  const bool listed = (readback_mode == ReadbackResolveMode::kFast ||
+                       readback_mode == ReadbackResolveMode::kSome) &&
+                      !REXCVAR_GET(readback_resolve_addresses).empty();
+  const bool wanted =
+      (readback_mode == ReadbackResolveMode::kFull || listed) &&
+      IsResolveReadbackWanted(copy.copy_dest_extent_start, copy.copy_dest_extent_length);
+  if (!wanted) {
+    copy_steps_.Skip(CopyStep::kPictureToGame, CopySkip::kSettings);
+  }
   if (rgba8_readback_eligible || depth_readback_eligible) {
-    const ReadbackResolveMode readback_mode = GetReadbackResolveMode(false);
-    const bool listed = (readback_mode == ReadbackResolveMode::kFast ||
-                         readback_mode == ReadbackResolveMode::kSome) &&
-                        !REXCVAR_GET(readback_resolve_addresses).empty();
-    const bool wanted =
-        (readback_mode == ReadbackResolveMode::kFull || listed) &&
-        IsResolveReadbackWanted(copy.copy_dest_extent_start, copy.copy_dest_extent_length);
     // ReadBackResolvedMemory finds RGBA8 resolves by these notes; only the waiting readback
     // below already put the current pixels in guest memory.
     if (rgba8_readback_eligible && !(wanted && !listed)) {
@@ -4133,6 +4158,8 @@ bool NativeCommandProcessor::IssueCopy() {
                                  resolve.source, resolve.source_offset);
       }
     }
+  } else if (wanted) {
+    copy_steps_.Skip(CopyStep::kPictureToGame, CopySkip::kKind);
   }
   if (depth_clear) {
     pending_.emplace_back(std::move(*depth_clear));
@@ -4660,6 +4687,7 @@ bool NativeCommandProcessor::ReadBackMemexportFast(
     return source.key == key && source.slot == best_read;
   });
   ++stats_.memexport_fast;
+  copy_steps_.Done(CopyStep::kShaderToGame, total_size);
   return true;
 }
 
@@ -4673,6 +4701,7 @@ bool NativeCommandProcessor::ReadBackMemexport(
   if (!total_size) {
     return true;
   }
+  CopyAttempt attempt(copy_steps_, CopyStep::kShaderToGame, CopySkip::kFailed);
   const auto& vk = vulkan_device_->functions();
   const VkDevice device = vulkan_device_->device();
   VkBuffer buffer = VK_NULL_HANDLE;
@@ -4683,6 +4712,7 @@ bool NativeCommandProcessor::ReadBackMemexport(
           ui::vulkan::util::MemoryPurpose::kReadback, buffer, memory, &mem_type)) {
     REXLOG_ERROR("Native Vulkan: could not create a {} byte memexport readback buffer",
                  total_size);
+    attempt.why = CopySkip::kNoRoom;
     return false;
   }
   // Released only once no submission can use the buffer.
@@ -4735,13 +4765,19 @@ bool NativeCommandProcessor::ReadBackMemexport(
   }
   // The CPU writes guest memory directly, bypassing the access watches; the
   // shared vertex buffer already holds the same bytes.
+  bool all_stored = true;
   const auto* bytes = static_cast<const uint8_t*>(mapped);
   for (const auto& range : ranges) {
     const uint32_t address = range.base_address_dwords << 2;
-    CopyToGuest(address, bytes, range.size_bytes);
+    all_stored &= CopyToGuest(address, bytes, range.size_bytes);
     // Guest RAM now holds the newest output of these bytes.
     memexport_gpu_newer_.Erase(address, range.size_bytes);
     bytes += range.size_bytes;
+  }
+  if (all_stored) {
+    attempt.Done(total_size);
+  } else {
+    attempt.why = CopySkip::kLocked;
   }
   vk.vkUnmapMemory(device, memory);
   release();
@@ -4758,6 +4794,7 @@ bool NativeCommandProcessor::ReadBackResolve(const draw_util::ResolveInfo& copy,
   const uint32_t end = copy.copy_dest_extent_start + copy.copy_dest_extent_length;
   const auto access = memory_->GetPhysicalHeap()->QueryRangeAccess(address, end - 1);
   if (access != memory::PageAccess::kReadWrite && access != memory::PageAccess::kExecuteReadWrite) {
+    copy_steps_.Skip(CopyStep::kPictureToGame, CopySkip::kLocked);
     return true;
   }
   std::vector<uint8_t> pixels;
@@ -4765,6 +4802,7 @@ bool NativeCommandProcessor::ReadBackResolve(const draw_util::ResolveInfo& copy,
   if (!CaptureResolveImage(*destination, offset, extent, scale_x, scale_y, pixels,
                            depth ? depth_source.get() : nullptr, depth_source_offset,
                            depth ? &stencil : nullptr)) {
+    copy_steps_.Skip(CopyStep::kPictureToGame, CopySkip::kFailed);
     return false;
   }
   const ResolveRectangle rect{copy.copy_dest_x, copy.copy_dest_y, extent.width / scale_x,
@@ -4780,7 +4818,9 @@ bool NativeCommandProcessor::StoreResolvePixels(uint32_t address, uint32_t end, 
                                                 bool float_depth, std::span<const uint8_t> pixels,
                                                 std::span<const uint8_t> stencil) {
   const auto access = memory_->GetPhysicalHeap()->QueryRangeAccess(address, end - 1);
+  CopyAttempt attempt(copy_steps_, CopyStep::kPictureToGame, CopySkip::kFailed);
   if (access != memory::PageAccess::kReadWrite && access != memory::PageAccess::kExecuteReadWrite) {
+    attempt.why = CopySkip::kLocked;
     return true;
   }
   const std::span<uint8_t> guest{memory_->TranslatePhysical(address), end - address};
@@ -4814,6 +4854,7 @@ bool NativeCommandProcessor::StoreResolvePixels(uint32_t address, uint32_t end, 
     // so anything cached from the written range is stale now.
     texture_cache_->InvalidateTextures(address, end - address);
     InvalidateSharedVertices(address, end - address);
+    attempt.Done(end - address);
   }
   return stored;
 }
@@ -4896,6 +4937,7 @@ bool NativeCommandProcessor::StoreConvertedResolve(uint32_t address,
   }
   const auto access = memory_->GetPhysicalHeap()->QueryRangeAccess(address, slot.end - 1);
   if (access != memory::PageAccess::kReadWrite && access != memory::PageAccess::kExecuteReadWrite) {
+    copy_steps_.Skip(CopyStep::kPictureToGame, CopySkip::kLocked);
     // As StoreResolvePixels.
     return true;
   }
@@ -4919,6 +4961,7 @@ bool NativeCommandProcessor::StoreConvertedResolve(uint32_t address,
   texture_cache_->InvalidateTextures(address, slot.end - address);
   InvalidateSharedVertices(address, slot.end - address);
   ++stats_.resolves_converted;
+  copy_steps_.Done(CopyStep::kPictureToGame, conversion.rows.size);
   return true;
 }
 
@@ -4969,6 +5012,8 @@ bool NativeCommandProcessor::QueueResolveReadback(const draw_util::ResolveInfo& 
       if (debug_stats_enabled_) {
         stats_.resolve_store_ticks += ProfileTicks() - store_start;
       }
+    } else {
+      copy_steps_.Skip(CopyStep::kPictureToGame, CopySkip::kFailed);
     }
   }
   // This resolve's copy goes into a slot whose last copy is done; with all of them still in
@@ -4982,6 +5027,7 @@ bool NativeCommandProcessor::QueueResolveReadback(const draw_util::ResolveInfo& 
   }
   if (!slot) {
     if (entry.slots.size() >= kMaxResolveReadbackSlots) {
+      copy_steps_.Skip(CopyStep::kPictureToGame, CopySkip::kNotReady);
       return true;
     }
     slot = entry.slots.emplace_back(std::make_shared<ResolveReadbackSlot>());
@@ -4992,6 +5038,7 @@ bool NativeCommandProcessor::QueueResolveReadback(const draw_util::ResolveInfo& 
   }
   const bool scaled = scale_x > 1 || scale_y > 1;
   if (!guest_extent.width || !guest_extent.height || (scaled && !cmd_blit_image_)) {
+    copy_steps_.Skip(CopyStep::kPictureToGame, CopySkip::kKind);
     return true;
   }
   if (!scaled) {
@@ -5004,6 +5051,7 @@ bool NativeCommandProcessor::QueueResolveReadback(const draw_util::ResolveInfo& 
     if (!slot->downsampled->Initialize(guest_extent, image->format(), VK_SAMPLE_COUNT_1_BIT,
                                        VK_IMAGE_ASPECT_COLOR_BIT, 1, false)) {
       slot->downsampled.reset();
+      copy_steps_.Skip(CopyStep::kPictureToGame, CopySkip::kNoRoom);
       return true;
     }
   }
@@ -5016,6 +5064,7 @@ bool NativeCommandProcessor::QueueResolveReadback(const draw_util::ResolveInfo& 
     slot->pixels = std::make_unique<ImageReadback>(*vulkan_device_);
     if (!slot->pixels->Initialize(pixel_rect)) {
       slot->pixels.reset();
+      copy_steps_.Skip(CopyStep::kPictureToGame, CopySkip::kNoRoom);
       return true;
     }
   }
