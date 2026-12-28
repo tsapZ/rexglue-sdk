@@ -902,6 +902,16 @@ bool D3D12TextureCache::AreActiveTextureSRVKeysUpToDate(
         d3d12_texture_bindings_[host_shader_bindings[i].fetch_constant];
     if (key.descriptor_index != d3d12_binding.descriptor_index ||
         key.descriptor_index_signed != d3d12_binding.descriptor_index_signed) {
+      if (REXCVAR_GET(gpu_texture_load_report)) {
+        static int reported = 0;
+        if (reported < 40) {
+          ++reported;
+          REXGPU_INFO("Texture descriptor replaced under the same key: {}x{} at {:08X}, {} -> {}",
+                      binding->key.GetWidth(), binding->key.GetHeight(),
+                      uint32_t(binding->key.base_page) << 12, key.descriptor_index,
+                      d3d12_binding.descriptor_index);
+        }
+      }
       return false;
     }
   }
