@@ -48,8 +48,14 @@
 #include <imgui.h>
 
 #include <algorithm>
+#include <chrono>
+#include <condition_variable>
 #include <filesystem>
+#include <mutex>
+#include <optional>
 #include <string_view>
+#include <system_error>
+#include <thread>
 
 REXCVAR_DEFINE_STRING(gpu_plugin, "", "GPU",
                       "GPU emulation plugin to load at startup (e.g. 'xenos'); empty disables "
@@ -324,6 +330,57 @@ bool ReXApp::ConstructRuntime(const PathConfig& paths) {
   return true;
 }
 
+namespace {
+
+// Tells a window that hangs from one that crashes, in the log alone: the UI thread is the one that
+// is stuck, so a thread of its own writes a line while it lasts. A crash ends the log without one.
+class WindowWatch {
+ public:
+  WindowWatch() {
+    try {
+      thread_ = std::thread([this] { Watch(); });
+    } catch (const std::system_error&) {
+      // Only the lines are missing then.
+    }
+  }
+  ~WindowWatch() {
+    {
+      std::lock_guard lock(mutex_);
+      done_ = true;
+    }
+    done_changed_.notify_all();
+    if (thread_.joinable()) {
+      thread_.join();
+    }
+  }
+  int64_t ElapsedMs() const {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
+                                                                 start_)
+        .count();
+  }
+
+ private:
+  void Watch() {
+    std::unique_lock lock(mutex_);
+    for (const int seconds : {3, 10, 30}) {
+      if (done_changed_.wait_until(lock, start_ + std::chrono::seconds(seconds),
+                                   [this] { return done_; })) {
+        return;
+      }
+      REXLOG_WARN("Window: not up after {} s, the start is stuck behind the last line before this",
+                  seconds);
+    }
+  }
+
+  const std::chrono::steady_clock::time_point start_ = std::chrono::steady_clock::now();
+  std::mutex mutex_;
+  std::condition_variable done_changed_;
+  bool done_ = false;
+  std::thread thread_;
+};
+
+}  // namespace
+
 bool ReXApp::SetupPresentation() {
   config_.gpu_plugin = REXCVAR_GET(gpu_plugin);
   config_.audio_factory = REX_AUDIO_BACKEND(rex::audio::sdl::SDLAudioSystem);
@@ -370,6 +427,11 @@ bool ReXApp::SetupPresentation() {
     }
   }
 
+  // To the end of this function: three starts on an Adreno driver stopped in here (Core of Light
+  // #275).
+  WindowWatch watch;
+  rex::system::NoteGpuWindowOpening();
+
   // Create window
   window_ = rex::ui::Window::Create(app_context(), GetName(), 1280, 720);
   if (!window_) {
@@ -393,6 +455,7 @@ bool ReXApp::SetupPresentation() {
     }
   });
   window_->Open();
+  const int64_t opened_ms = watch.ElapsedMs();
   if (REXCVAR_GET(hide_idle_cursor)) {
     window_->SetCursorAutoHideDelayMs(3000);
     window_->SetCursorVisibility(rex::ui::Window::CursorVisibility::kAutoHidden);
@@ -410,6 +473,14 @@ bool ReXApp::SetupPresentation() {
         SetupOverlays(presenter, immediate_drawer_.get());
       }
     }
+    // The usual times are in the log this way: the starts that stopped had been slow before it.
+    REXLOG_INFO("Window: opened after {} ms, the menus ready after {} ms", opened_ms,
+                watch.ElapsedMs());
+    if (rex::system::GpuFailTestFrame("window")) {
+      // As a stuck driver call that the player ends from outside.
+      std::this_thread::sleep_for(std::chrono::seconds(12));
+      std::_Exit(1);
+    }
     window_->SetPresenter(presenter);
   } else if (!graphics_system) {
     // Detached mode: the app brings its own renderer and drives its own paint
@@ -422,6 +493,7 @@ bool ReXApp::SetupPresentation() {
     }
   }
 
+  rex::system::NoteGpuWindowReady();
   return true;
 }
 

@@ -146,6 +146,82 @@ TEST_CASE("start guard: ends without a word", "[gpu_start_guard]") {
   CHECK_FALSE(Skips(file));
 }
 
+TEST_CASE("start guard: one start that stops at its window is forgiven", "[gpu_start_guard]") {
+  TempFile file;
+  const auto stop_at_window = [&] {
+    GpuStartGuard guard = Start(file);
+    guard.Starting();
+    guard.DeviceWorks();
+    guard.Starting();
+    guard.WindowOpening();
+  };
+  stop_at_window();
+  // A launcher that reads the settings in between tries the device: that uses nothing up.
+  for (int look = 0; look < 3; ++look) {
+    CHECK_FALSE(Skips(file));
+    CHECK_FALSE(Skips(file, kByHand));
+    CHECK_FALSE(Start(file).TakeNote());
+    GpuStartGuard guard = Start(file);
+    CHECK(guard.forgiven());
+    guard.Starting();
+    guard.DeviceWorks();
+  }
+  // The second in a row counts; a renderer chosen by hand is left out once, as before.
+  stop_at_window();
+  CHECK(Start(file).failure() == GpuFailure::kNoPicture);
+  CHECK_FALSE(Start(file).forgiven());
+  CHECK(Skips(file));
+  CHECK(Skips(file, kByHand));
+  std::filesystem::remove(file.path);
+
+  // With the window up it is the renderer's again, also right after a forgiven one.
+  stop_at_window();
+  {
+    GpuStartGuard guard = Start(file);
+    guard.Starting();
+    guard.WindowOpening();
+    guard.WindowReady();
+    CHECK_FALSE(guard.forgiven());
+  }
+  CHECK(Skips(file));
+  std::filesystem::remove(file.path);
+
+  // After a good session the next one is the first again.
+  stop_at_window();
+  {
+    GpuStartGuard good = Start(file);
+    good.Starting();
+    good.WindowOpening();
+    good.WindowReady();
+    good.Running();
+    good.Closed(true);
+  }
+  CHECK_FALSE(std::filesystem::exists(file.path));
+  stop_at_window();
+  CHECK_FALSE(Skips(file));
+  std::filesystem::remove(file.path);
+
+  // A crash known to be the driver's counts at once, the program's own never.
+  for (const CrashPlace place : {CrashPlace::kGraphics, CrashPlace::kProgram}) {
+    {
+      GpuStartGuard guard = Start(file);
+      guard.Starting();
+      guard.WindowOpening();
+      guard.Crashed(place);
+    }
+    CHECK(Skips(file) == (place == CrashPlace::kGraphics));
+    std::filesystem::remove(file.path);
+  }
+  // Closed by the player before the window was up.
+  {
+    GpuStartGuard guard = Start(file);
+    guard.Starting();
+    guard.WindowOpening();
+    guard.Closed(false);
+  }
+  CHECK_FALSE(std::filesystem::exists(file.path));
+}
+
 TEST_CASE("start guard: the graphics card does not answer", "[gpu_start_guard]") {
   TempFile file;
   {

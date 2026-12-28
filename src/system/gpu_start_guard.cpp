@@ -25,7 +25,8 @@ REXCVAR_DEFINE_BOOL(
 REXCVAR_DEFINE_STRING(
     native_fail_test, "", "GPU/Native",
     "Only for tests: a fault the Native renderer makes up. device and presenter: "
-    "at the start; lost:N, crash:N, hang:N and slow:N: at frame N the graphics "
+    "at the start; window: the start hangs for 12 seconds while its window opens and "
+    "ends without a word; lost:N, crash:N, hang:N and slow:N: at frame N the graphics "
     "device is lost, the renderer crashes, stops for good or stops for 15 seconds")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
@@ -74,6 +75,17 @@ void GpuStartGuard::Load() {
     case Phase::kStarting:
       // The last start ended without a word: a crash in the driver, or a hang the player ended.
       Count(GpuFailure::kNoPicture, "the last start with it ended before it showed a picture",
+            true);
+      break;
+    case Phase::kWindow:
+      // It stopped before the game or a pipeline of this renderer was there, in code that every
+      // Vulkan renderer runs. Counted, the next start ran on the slower one although a new start
+      // is all it takes (Adreno under Wine, Core of Light #275).
+      forgiven_ = true;
+      phase_ = Phase::kIdle;
+      break;
+    case Phase::kWindowAgain:
+      Count(GpuFailure::kNoPicture, "the last two starts with it stopped while the window opened",
             true);
       break;
     case Phase::kNoAnswer:
@@ -132,8 +144,24 @@ void GpuStartGuard::Starting() {
 
 void GpuStartGuard::DeviceWorks() {
   if (phase_ == Phase::kStarting) {
-    // "unable" is over with this.
-    Store(phase_before_ == Phase::kUnable ? Phase::kIdle : phase_before_);
+    // A launcher that reads the settings gets here too, and no further: what was forgiven stays in
+    // the file. "unable" is over with this.
+    Store(forgiven_                         ? Phase::kWindow
+          : phase_before_ == Phase::kUnable ? Phase::kIdle
+                                            : phase_before_);
+  }
+}
+
+void GpuStartGuard::WindowOpening() {
+  if (phase_ == Phase::kStarting) {
+    Store(forgiven_ ? Phase::kWindowAgain : Phase::kWindow);
+  }
+}
+
+void GpuStartGuard::WindowReady() {
+  if (phase_ == Phase::kWindow || phase_ == Phase::kWindowAgain) {
+    forgiven_ = false;
+    Store(Phase::kStarting);
   }
 }
 
@@ -172,8 +200,8 @@ void GpuStartGuard::Answering(bool answers) {
 
 void GpuStartGuard::Failed(GpuFailure failure, std::string_view reason) {
   const Phase phase = phase_ == Phase::kNoAnswer ? phase_before_ : phase_;
-  if (phase == Phase::kStarting || phase == Phase::kRunning) {
-    Count(failure, reason, phase == Phase::kStarting);
+  if (IsStarting(phase) || phase == Phase::kRunning) {
+    Count(failure, reason, IsStarting(phase));
     Store(Phase::kFailed);
   }
 }
@@ -182,7 +210,7 @@ void GpuStartGuard::Crashed(CrashPlace place) {
   if (place == CrashPlace::kGraphics) {
     Failed(GpuFailure::kCrash, "the game crashed in the graphics code");
   } else if (place == CrashPlace::kProgram &&
-             (phase_ == Phase::kStarting || phase_ == Phase::kNoAnswer)) {
+             (IsStarting(phase_) || phase_ == Phase::kNoAnswer)) {
     // It would look like a start without a picture. An unknown place stays one.
     Store(Phase::kIdle);
   }
@@ -193,9 +221,9 @@ void GpuStartGuard::Closed(bool waited) {
   if (phase_ == Phase::kRunning) {
     failures_ = 0;
     Store(Phase::kIdle);
-  } else if (phase_ == Phase::kStarting && waited) {
+  } else if (IsStarting(phase_) && waited) {
     Failed(GpuFailure::kNoPicture, "the window stayed without a picture until it was closed");
-  } else if (phase_ == Phase::kStarting) {
+  } else if (IsStarting(phase_)) {
     // Closed right away, by the player: says nothing about the renderer.
     Store(Phase::kIdle);
   }
@@ -348,6 +376,25 @@ void NoteGpuStarting() {
     guard->Starting();
   } else if (g_fallback && IsGuarding()) {
     g_guard->Skipped(g_fallback->by_hand);
+  }
+}
+
+void NoteGpuWindowOpening() {
+  std::lock_guard lock(g_mutex);
+  if (GpuStartGuard* const guard = ActiveGuard()) {
+    if (guard->forgiven()) {
+      REXSYS_WARN(
+          "The last start stopped while its window was opened: the Native renderer gets one more "
+          "try");
+    }
+    guard->WindowOpening();
+  }
+}
+
+void NoteGpuWindowReady() {
+  std::lock_guard lock(g_mutex);
+  if (GpuStartGuard* const guard = ActiveGuard()) {
+    guard->WindowReady();
   }
 }
 
