@@ -15,16 +15,18 @@
 #include <rex/platform/dynlib.h>
 
 // On by default: without it a PC whose Vulkan driver fails at every start could not play until the
-// player finds the renderer setting. It only ever skips the Native renderer, never another one.
+// player finds the renderer setting. It only ever skips a renderer on Vulkan, never Direct3D 12.
 REXCVAR_DEFINE_BOOL(
     gpu_start_guard, true, "GPU",
     "Start without the Native renderer after it failed to start, crashed or lost the "
-    "graphics device");
+    "graphics device, and on Windows once without the Vulkan renderer after a start "
+    "that ended before a picture");
 
 // Tests of the guard without harming the driver or the PC: each fault is only made up on our side.
 REXCVAR_DEFINE_STRING(
     native_fail_test, "", "GPU/Native",
-    "Only for tests: a fault the Native renderer makes up. device and presenter: "
+    "Only for tests: a fault the Native renderer makes up (presenter, window and "
+    "crash:N also the Vulkan renderer). device and presenter: "
     "at the start; window: the start hangs for 12 seconds while its window opens and "
     "ends without a word; lost:N, crash:N, hang:N and slow:N: at frame N the graphics "
     "device is lost, the renderer crashes, stops for good or stops for 15 seconds")
@@ -33,7 +35,12 @@ REXCVAR_DEFINE_STRING(
 namespace rex::system {
 namespace {
 
-constexpr std::string_view kGuardedPlugin = "native";
+constexpr std::string_view kNativePlugin = "native";
+// By GuardedRenderer: the value of gpu_backend or gpu_plugin that asks for it, its name in the log
+// and its file.
+constexpr const char* kSettingValues[] = {"native", "vulkan"};
+constexpr const char* kLogNames[] = {"Native", "Vulkan"};
+constexpr const char* kFileNames[] = {"native_renderer.txt", "vulkan_renderer.txt"};
 constexpr std::string_view kFileVersion = "v2";
 // The first pictures come within seconds of the game's launch; someone who closes the window after
 // this long without them had a black one.
@@ -274,54 +281,79 @@ CrashPlace WhoseCrash(std::span<const std::string> modules) {
 namespace {
 
 std::mutex g_mutex;
-std::optional<GpuStartGuard> g_guard;
+std::optional<GpuStartGuard> g_guards[std::size(kFileNames)];
 std::function<bool()> g_device_check;
+std::function<bool()> g_direct3d12_check;
 std::function<std::string()> g_start_failed_text;
-// The plugin loaded last, which the host uses.
-std::string g_plugin;
-// Native was asked for and left out of this start.
+// The renderer loaded last, which the host uses, if it is a guarded one.
+std::optional<GuardedRenderer> g_running;
+// A guarded one was asked for and left out of this start.
 std::optional<GpuFallback> g_fallback;
 bool g_crashed = false;
 std::optional<std::chrono::steady_clock::time_point> g_launched;
 
-// With g_mutex held. The program's "Automatic" asks for the plugin without these settings saying
-// so.
-bool IsChosenByHand() {
-  return rex::cvar::GetFlagByName("gpu_backend") == kGuardedPlugin ||
-         rex::cvar::GetFlagByName("gpu_plugin") == kGuardedPlugin;
+// All below with g_mutex held.
+std::optional<GuardedRenderer> GuardedBy(std::string_view plugin, std::string_view backend) {
+  if (plugin == kNativePlugin) {
+    return GuardedRenderer::kNative;
+  }
+  if (plugin == "xenos" && backend == "vulkan" && g_direct3d12_check) {
+    return GuardedRenderer::kVulkan;
+  }
+  return std::nullopt;
 }
 
-bool IsChosenForThisStart() {
+GpuStartGuard& GuardOf(GuardedRenderer renderer) {
+  return *g_guards[size_t(renderer)];
+}
+
+const char* LogName(GuardedRenderer renderer) {
+  return kLogNames[size_t(renderer)];
+}
+
+// The program's "Automatic" asks for the plugin without these settings saying so.
+bool IsChosenByHand(GuardedRenderer renderer) {
+  const char* const value = kSettingValues[size_t(renderer)];
+  return rex::cvar::GetFlagByName("gpu_backend") == value ||
+         rex::cvar::GetFlagByName("gpu_plugin") == value;
+}
+
+bool IsChosenForThisStart(GuardedRenderer renderer) {
   for (const char* flag : {"gpu_backend", "gpu_plugin"}) {
     const rex::cvar::Source source = rex::cvar::GetFlagSource(flag);
     if ((source == rex::cvar::Source::kCommandLine || source == rex::cvar::Source::kEnvironment) &&
-        rex::cvar::GetFlagByName(flag) == kGuardedPlugin) {
+        rex::cvar::GetFlagByName(flag) == kSettingValues[size_t(renderer)]) {
       return true;
     }
   }
   return false;
 }
 
-bool IsGuarding() {
-  return g_guard && REXCVAR_GET(gpu_start_guard) && !IsChosenForThisStart();
+bool IsGuarding(GuardedRenderer renderer) {
+  return g_guards[size_t(renderer)] && REXCVAR_GET(gpu_start_guard) &&
+         !IsChosenForThisStart(renderer);
 }
 
 GpuStartGuard* ActiveGuard() {
-  return IsGuarding() && g_plugin == kGuardedPlugin ? &*g_guard : nullptr;
+  return g_running && IsGuarding(*g_running) ? &GuardOf(*g_running) : nullptr;
 }
 
-// With g_mutex held. Says so in the log; false for MayLoadGpuPlugin.
-bool LeaveOut(GpuFailure failure, std::string reason) {
-  REXSYS_WARN("The Native renderer is left out of this start: {}", reason);
-  g_fallback = GpuFallback{failure, IsChosenByHand(), std::move(reason)};
+// Says so in the log; false for MayLoadGpuPlugin.
+bool LeaveOut(GuardedRenderer renderer, GpuFailure failure, std::string reason) {
+  REXSYS_WARN("The {} renderer is left out of this start: {}", LogName(renderer), reason);
+  g_fallback = GpuFallback{renderer, failure, IsChosenByHand(renderer), std::move(reason)};
   return false;
 }
 
 }  // namespace
 
-void SetGpuStartGuardFile(const std::filesystem::path& file, std::string_view build) {
+void SetGpuStartGuardFolder(const std::filesystem::path& folder, std::string_view build) {
   std::lock_guard lock(g_mutex);
-  g_guard.emplace(file, build);
+  for (size_t i = 0; i < std::size(g_guards); ++i) {
+    g_guards[i].emplace(folder / kFileNames[i], build);
+  }
+  g_running.reset();
+  g_fallback.reset();
 }
 
 void SetGpuDeviceCheck(std::function<bool()> check) {
@@ -329,16 +361,23 @@ void SetGpuDeviceCheck(std::function<bool()> check) {
   g_device_check = std::move(check);
 }
 
+void SetGpuDirect3D12Check(std::function<bool()> check) {
+  std::lock_guard lock(g_mutex);
+  g_direct3d12_check = std::move(check);
+}
+
 bool MayLoadGpuPlugin(std::string_view name) {
-  if (name != kGuardedPlugin) {
+  if (name != kNativePlugin) {
     return true;
   }
+  constexpr GuardedRenderer kNative = GuardedRenderer::kNative;
   std::lock_guard lock(g_mutex);
   g_fallback.reset();
-  const bool guarding = IsGuarding();
+  const bool guarding = IsGuarding(kNative);
   if (guarding) {
-    if (const auto reason = g_guard->ReasonToSkip(IsChosenByHand())) {
-      return LeaveOut(g_guard->failure(), *reason);
+    const GpuStartGuard& guard = GuardOf(kNative);
+    if (const auto reason = guard.ReasonToSkip(IsChosenByHand(kNative))) {
+      return LeaveOut(kNative, guard.failure(), *reason);
     }
   }
   // What this PC can't do at all is found before the plugin is loaded, since its settings would
@@ -346,9 +385,9 @@ bool MayLoadGpuPlugin(std::string_view name) {
   // can run in this very start.
   const auto unable = [&](GpuFailure failure, std::string_view reason) {
     if (guarding && g_device_check) {
-      g_guard->Unable(failure, reason);
+      GuardOf(kNative).Unable(failure, reason);
     }
-    return LeaveOut(failure, std::string(reason));
+    return LeaveOut(kNative, failure, std::string(reason));
   };
   platform::DynamicLibrary vulkan;
   if (!vulkan.Load(platform::lib_names::kVulkanLoader)) {
@@ -356,26 +395,50 @@ bool MayLoadGpuPlugin(std::string_view name) {
   }
   if (guarding && g_device_check) {
     // Written down first: a driver that crashes here would do it at every start.
-    g_guard->Starting();
+    GuardOf(kNative).Starting();
     if (GpuFailTestFrame("device") || !g_device_check()) {
       return unable(GpuFailure::kNoDevice, "no Vulkan device for it could be made");
     }
-    g_guard->DeviceWorks();
+    GuardOf(kNative).DeviceWorks();
   }
   return true;
 }
 
-void NoteGpuPluginLoaded(std::string_view name) {
+std::string_view GpuBackendForThisStart(std::string_view name, std::string_view backend) {
+  constexpr GuardedRenderer kVulkan = GuardedRenderer::kVulkan;
   std::lock_guard lock(g_mutex);
-  g_plugin = name;
+  if (GuardedBy(name, backend) != kVulkan || !IsGuarding(kVulkan)) {
+    return backend;
+  }
+  GpuStartGuard& guard = GuardOf(kVulkan);
+  const bool by_hand = IsChosenByHand(kVulkan);
+  const auto reason = guard.ReasonToSkip(by_hand);
+  if (!reason) {
+    return backend;
+  }
+  // Written down first: a Direct3D 12 driver that crashes in the check would do it at every start.
+  guard.Skipped(by_hand);
+  if (!g_direct3d12_check()) {
+    REXSYS_WARN("The Vulkan renderer is used again although it failed ({}): no Direct3D 12 here",
+                *reason);
+    return backend;
+  }
+  LeaveOut(kVulkan, guard.failure(), *reason);
+  return "d3d12";
+}
+
+void NoteGpuPluginLoaded(std::string_view name, std::string_view backend) {
+  std::lock_guard lock(g_mutex);
+  g_running = GuardedBy(name, backend);
 }
 
 void NoteGpuStarting() {
   std::lock_guard lock(g_mutex);
+  if (g_fallback && IsGuarding(g_fallback->renderer)) {
+    GuardOf(g_fallback->renderer).Skipped(g_fallback->by_hand);
+  }
   if (GpuStartGuard* const guard = ActiveGuard()) {
     guard->Starting();
-  } else if (g_fallback && IsGuarding()) {
-    g_guard->Skipped(g_fallback->by_hand);
   }
 }
 
@@ -384,8 +447,8 @@ void NoteGpuWindowOpening() {
   if (GpuStartGuard* const guard = ActiveGuard()) {
     if (guard->forgiven()) {
       REXSYS_WARN(
-          "The last start stopped while its window was opened: the Native renderer gets one more "
-          "try");
+          "The last start stopped while its window was opened: the {} renderer gets one more try",
+          LogName(*g_running));
     }
     guard->WindowOpening();
   }
@@ -421,7 +484,7 @@ bool NoteGpuFailed(GpuFailure failure, std::string_view reason) {
   std::lock_guard lock(g_mutex);
   if (GpuStartGuard* const guard = ActiveGuard()) {
     guard->Failed(failure, reason);
-    REXSYS_ERROR("The Native renderer failed: {}", reason);
+    REXSYS_ERROR("The {} renderer failed: {}", LogName(*g_running), reason);
     return true;
   }
   return false;
@@ -436,10 +499,11 @@ void NoteGpuCrash(std::span<const std::string> modules) {
   if (GpuStartGuard* const guard = ActiveGuard()) {
     const CrashPlace place = WhoseCrash(modules);
     guard->Crashed(place);
-    REXSYS_ERROR("The crash was {} the Native renderer or its driver",
+    REXSYS_ERROR("The crash was {} the {} renderer or its driver",
                  place == CrashPlace::kGraphics  ? "in"
                  : place == CrashPlace::kProgram ? "not in"
-                                                 : "maybe in");
+                                                 : "maybe in",
+                 LogName(*g_running));
   }
 }
 
@@ -457,7 +521,8 @@ std::optional<GpuFallback> GetGpuFallback() {
 
 bool TakeGpuFallbackNote() {
   std::lock_guard lock(g_mutex);
-  return g_fallback && IsGuarding() && g_guard->TakeNote();
+  return g_fallback && IsGuarding(g_fallback->renderer) &&
+         GuardOf(g_fallback->renderer).TakeNote();
 }
 
 void SetGpuStartFailedText(std::function<std::string()> text) {
@@ -468,16 +533,19 @@ void SetGpuStartFailedText(std::function<std::string()> text) {
 std::string GetGpuStartFailedText() {
   std::unique_lock lock(g_mutex);
   const auto text = g_start_failed_text;
+  const std::string name =
+      g_running == GuardedRenderer::kVulkan ? "\"Vulkan\"" : "\"Native\" (Vulkan)";
   lock.unlock();
   if (text) {
     return text();
   }
   if (rex::cvar::GetFlagByName("user_language") == "3") {  // XLanguage::kGerman, set by the game
-    return "Der Renderer \"Native\" (Vulkan) konnte auf diesem PC nicht starten. Starte das Spiel "
-           "noch einmal: Dann nimmt es den normalen Renderer.";
+    return "Der Renderer " + name +
+           " konnte auf diesem PC nicht starten. Starte das Spiel noch einmal: Dann nimmt es den "
+           "normalen Renderer.";
   }
-  return "The Native renderer (Vulkan) could not start on this PC. Start the game again: it uses "
-         "the standard renderer then.";
+  return "The renderer " + name +
+         " could not start on this PC. Start the game again: it uses the standard renderer then.";
 }
 
 std::optional<uint32_t> GpuFailTestFrame(std::string_view kind) {

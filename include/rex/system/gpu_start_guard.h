@@ -1,6 +1,6 @@
 /**
  * @file        system/gpu_start_guard.h
- * @brief       Starts without the Native renderer after it failed
+ * @brief       Starts without the Native or the Vulkan renderer after it failed
  *
  * @remarks     The Native renderer needs a Vulkan driver that works. LoadGpuPlugin("native") gives
  *              nothing, and the host loads the renderer it falls back to:
@@ -21,6 +21,13 @@
  *              native): Native stays, but for one start after one that showed no picture, so that
  *              the player can get at the settings. A session that ends in the normal way forgets
  *              the failures.
+ *
+ *              The Vulkan renderer (rexgpu-xenos on Vulkan) is guarded where Direct3D 12 can run
+ *              in its place, so not on Linux: a driver that crashes at its first pipelines did so
+ *              at every start (Core of Light #316, an Intel HD Graphics 520). It is always chosen
+ *              by hand: LoadGpuPlugin takes Direct3D 12 for the one start after a start without a
+ *              picture. Not when the PC can't do Direct3D 12: then nothing is better than before.
+ *              Each of the two renderers has a file of its own, so neither pays for the other.
  *
  *              A renderer named on the command line (or in the environment) is used as it is, so a
  *              test never measures another one. gpu_start_guard = false turns all this off.
@@ -47,6 +54,11 @@ enum class GpuFailure : uint8_t {
   kDeviceLost,  // the driver restarted, was updated or gave up on a command
   kNoAnswer,    // ended while the graphics card had not answered for seconds
   kCrash,       // a crash in the renderer or the driver
+};
+
+enum class GuardedRenderer : uint8_t {
+  kNative,  // rexgpu-native
+  kVulkan,  // rexgpu-xenos on Vulkan, with Direct3D 12 to run in its place
 };
 
 // Where a crash came from, by WhoseCrash.
@@ -140,12 +152,17 @@ inline constexpr std::string_view kProgramModule = "<program>";
 // counts like a start that ended without a word.
 CrashPlace WhoseCrash(std::span<const std::string> modules);
 
-// The program's guard. Without SetGpuStartGuardFile, or for any renderer but Native, the Note
-// functions do nothing. They may be called from any thread.
-void SetGpuStartGuardFile(const std::filesystem::path& file, std::string_view build);
+// The program's guards, one for each GuardedRenderer. Without SetGpuStartGuardFolder, or for any
+// other renderer, the Note functions do nothing. They may be called from any thread.
+// The files are native_renderer.txt and vulkan_renderer.txt.
+void SetGpuStartGuardFolder(const std::filesystem::path& folder, std::string_view build);
 // Tries whether a device for the Native renderer can be made, before its plugin is loaded. None:
 // not tried (a start that only writes the settings for a launcher).
 void SetGpuDeviceCheck(std::function<bool()> check);
+// Tries whether Direct3D 12 can run in the Vulkan renderer's place, asked only when that one is to
+// be left out. None: the Vulkan renderer is not guarded (Linux, or a start that only writes the
+// settings for a launcher).
+void SetGpuDirect3D12Check(std::function<bool()> check);
 // Before the graphics system the host chose sets up its presentation.
 void NoteGpuStarting();
 // The window is opened and connected to the presenter; it is up.
@@ -162,8 +179,9 @@ bool NoteGpuFailed(GpuFailure failure, std::string_view reason);
 void NoteGpuCrash(std::span<const std::string> modules);
 void NoteGpuClosed();
 
-// When this start does without the Native renderer although it was asked for.
+// When this start does without a guarded renderer although it was asked for.
 struct GpuFallback {
+  GuardedRenderer renderer = GuardedRenderer::kNative;
   GpuFailure failure = GpuFailure::kNone;
   bool by_hand = false;
   std::string reason;  // for the log and reports, English
@@ -180,7 +198,10 @@ std::string GetGpuStartFailedText();
 // For LoadGpuPlugin: whether this plugin may be loaded in this start (if not, the log says why), and
 // which one was.
 bool MayLoadGpuPlugin(std::string_view name);
-void NoteGpuPluginLoaded(std::string_view name);
+// The backend the plugin gets in this start: `backend`, or "d3d12" when the Vulkan renderer is left
+// out.
+std::string_view GpuBackendForThisStart(std::string_view name, std::string_view backend);
+void NoteGpuPluginLoaded(std::string_view name, std::string_view backend);
 
 // native_fail_test: the fault a test asked for if it is `kind`, with the frame it comes at.
 std::optional<uint32_t> GpuFailTestFrame(std::string_view kind);

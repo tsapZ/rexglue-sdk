@@ -1,5 +1,5 @@
-// The Native renderer's start guard: when a start goes without the renderer, when it is tried
-// again, and which crashes count. Every guard below is one start of the program.
+// The start guard of the Native and the Vulkan renderer: when a start goes without the renderer, when
+// it is tried again, and which crashes count. Every guard below is one start of the program.
 
 #include <filesystem>
 #include <fstream>
@@ -8,7 +8,11 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <rex/cvar.h>
 #include <rex/system/gpu_start_guard.h>
+
+// The games define it.
+REXCVAR_DEFINE_STRING(gpu_backend, "any", "Test", "Which renderer the player chose");
 
 using rex::system::GpuFailure;
 using rex::system::GpuStartGuard;
@@ -335,6 +339,163 @@ TEST_CASE("start guard: a broken file and one of an older build", "[gpu_start_gu
     std::ofstream(file.path, std::ios::trunc) << text;
     CHECK_FALSE(Skips(file));
   }
+}
+
+namespace {
+
+// Starts of a program with gpu_backend = vulkan in its settings file, through the functions the
+// plugin loader and ReXApp call. A start nothing is done with ended without a word before a picture.
+struct VulkanChosen {
+  TempFile file;
+  const std::filesystem::path folder = file.path.parent_path();
+  const std::filesystem::path state = folder / "vulkan_renderer.txt";
+  bool has_direct3d12 = true;
+  int asked = 0;
+
+  VulkanChosen() {
+    rex::cvar::SetFlagByName("gpu_backend", "vulkan");
+    Guarded(true);
+  }
+  ~VulkanChosen() {
+    Guarded(false);
+    rex::cvar::ResetToDefault("gpu_backend");
+    rex::system::SetGpuStartGuardFolder(folder, "build 1");
+  }
+  void Guarded(bool on) {
+    rex::system::SetGpuDirect3D12Check(on ? std::function<bool()>([this] {
+      ++asked;
+      return has_direct3d12;
+    })
+                                          : std::function<bool()>());
+  }
+  // The backend it runs on.
+  std::string Load() {
+    rex::system::SetGpuStartGuardFolder(folder, "build 1");
+    const std::string backend(rex::system::GpuBackendForThisStart("xenos", "vulkan"));
+    rex::system::NoteGpuPluginLoaded("xenos", backend);
+    return backend;
+  }
+  std::string Start() {
+    const std::string backend = Load();
+    rex::system::NoteGpuStarting();
+    rex::system::NoteGpuWindowOpening();
+    rex::system::NoteGpuWindowReady();
+    return backend;
+  }
+};
+
+}  // namespace
+
+TEST_CASE("start guard: Vulkan is left out of the one start after one without a picture",
+          "[gpu_start_guard]") {
+  VulkanChosen program;
+  CHECK(program.Start() == "vulkan");
+  CHECK(program.asked == 0);
+  for (int round = 0; round < 2; ++round) {
+    CHECK(program.Start() == "d3d12");
+    CHECK(program.asked == round + 1);
+    const auto fallback = rex::system::GetGpuFallback();
+    CHECK(fallback.has_value());
+    CHECK((fallback && fallback->renderer == rex::system::GuardedRenderer::kVulkan));
+    CHECK((fallback && fallback->by_hand));
+    CHECK(rex::system::TakeGpuFallbackNote());
+    CHECK_FALSE(rex::system::TakeGpuFallbackNote());
+    CHECK(rex::cvar::GetFlagByName("gpu_backend") == "vulkan");
+    // Whatever happens to Direct3D 12 is not Vulkan's.
+    CHECK_FALSE(rex::system::NoteGpuFailed(GpuFailure::kStart, "Direct3D 12 failed"));
+    // The next one is Vulkan again, and it fails again.
+    CHECK(program.Start() == "vulkan");
+    CHECK_FALSE(rex::system::GetGpuFallback().has_value());
+  }
+  // A failure that says so counts like one without a word.
+  CHECK(program.Start() == "d3d12");
+  CHECK(program.Start() == "vulkan");
+  CHECK(rex::system::NoteGpuFailed(GpuFailure::kStart, "no device"));
+  CHECK(program.Start() == "d3d12");
+  CHECK(rex::system::GetGpuFallback()->reason == "no device");
+  // A good session forgets them.
+  CHECK(program.Start() == "vulkan");
+  rex::system::NoteGpuRunning();
+  rex::system::NoteGpuClosed();
+  CHECK_FALSE(std::filesystem::exists(program.state));
+  CHECK(program.Start() == "vulkan");
+}
+
+TEST_CASE("start guard: Vulkan stays after a start that showed a picture", "[gpu_start_guard]") {
+  VulkanChosen program;
+  program.Start();
+  rex::system::NoteGpuRunning();
+  CHECK(program.Start() == "vulkan");
+  rex::system::NoteGpuRunning();
+  rex::system::NoteGpuFailed(GpuFailure::kDeviceLost, "lost");
+  CHECK(program.Start() == "vulkan");
+}
+
+TEST_CASE("start guard: Vulkan stays where Direct3D 12 can't run", "[gpu_start_guard]") {
+  VulkanChosen program;
+  program.has_direct3d12 = false;
+  for (int start = 0; start < 4; ++start) {
+    CHECK(program.Start() == "vulkan");
+    CHECK_FALSE(rex::system::GetGpuFallback().has_value());
+    CHECK_FALSE(rex::system::TakeGpuFallbackNote());
+  }
+  CHECK(program.asked > 0);
+}
+
+TEST_CASE("start guard: a Direct3D 12 driver that crashes when tried gets one try",
+          "[gpu_start_guard]") {
+  VulkanChosen program;
+  program.Start();
+  // The program is gone inside Load, before NoteGpuStarting.
+  CHECK(program.Load() == "d3d12");
+  CHECK(program.Load() == "vulkan");
+}
+
+TEST_CASE("start guard: Vulkan is not guarded on Linux or when a test names it",
+          "[gpu_start_guard]") {
+  VulkanChosen program;
+  program.Guarded(false);
+  for (int start = 0; start < 3; ++start) {
+    CHECK(program.Start() == "vulkan");
+    CHECK_FALSE(rex::system::NoteGpuFailed(GpuFailure::kStart, "no device"));
+    CHECK_FALSE(std::filesystem::exists(program.state));
+  }
+  program.Guarded(true);
+  program.Start();
+  // A launcher that reads the settings in between uses nothing up.
+  program.Guarded(false);
+  CHECK(program.Load() == "vulkan");
+  program.Guarded(true);
+  // On the command line it is used as it is, the failure stays known.
+  rex::cvar::SetFlagFromCommandLine("gpu_backend", "vulkan");
+  CHECK(program.Start() == "vulkan");
+  CHECK(program.Start() == "vulkan");
+  CHECK(program.asked == 0);
+  rex::cvar::ResetToDefault("gpu_backend");
+  rex::cvar::SetFlagByName("gpu_backend", "vulkan");
+  CHECK(program.Start() == "d3d12");
+}
+
+TEST_CASE("start guard: Native and Vulkan each remember their own failures", "[gpu_start_guard]") {
+  VulkanChosen program;
+  const std::filesystem::path native = program.folder / "native_renderer.txt";
+  // Vulkan's failure leaves no trace for Native.
+  program.Start();
+  CHECK(std::filesystem::exists(program.state));
+  CHECK_FALSE(std::filesystem::exists(native));
+  std::filesystem::remove(program.state);
+  // A file an earlier version wrote for Native: read as before, and nothing to Vulkan.
+  std::ofstream(native) << "v2 failed 1 3 1 0 0 build-1 no presenter";
+  CHECK(program.Start() == "vulkan");
+  rex::system::NoteGpuRunning();
+  rex::system::NoteGpuClosed();
+  CHECK(std::filesystem::exists(native));
+  rex::cvar::SetFlagByName("gpu_backend", "native");
+  rex::system::SetGpuStartGuardFolder(program.folder, "build 1");
+  CHECK_FALSE(rex::system::MayLoadGpuPlugin("native"));
+  const auto fallback = rex::system::GetGpuFallback();
+  CHECK((fallback && fallback->renderer == rex::system::GuardedRenderer::kNative));
+  CHECK((fallback && fallback->reason == "no presenter"));
 }
 
 TEST_CASE("start guard: whose crash it is", "[gpu_start_guard]") {

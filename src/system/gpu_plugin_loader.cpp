@@ -89,7 +89,8 @@ std::unique_ptr<IGraphicsSystem> LoadGpuPlugin(std::string_view name, std::strin
     return nullptr;
   }
 
-  std::string backend_str(backend);
+  // Direct3D 12 for one start when the Vulkan renderer's last one ended before a picture.
+  const std::string backend_str(GpuBackendForThisStart(name, backend));
   GpuCreateInfo info{};
   info.struct_size = sizeof(GpuCreateInfo);
   info.backend = backend_str.c_str();
@@ -102,7 +103,7 @@ std::unique_ptr<IGraphicsSystem> LoadGpuPlugin(std::string_view name, std::strin
   }
 
   LoadedPlugins().push_back(std::move(library));
-  NoteGpuPluginLoaded(name);
+  NoteGpuPluginLoaded(name, backend_str);
   REXSYS_DEBUG("GPU plugin '{}' loaded ({})", name, path.filename().string());
   return std::unique_ptr<IGraphicsSystem>(graphics_system);
 }

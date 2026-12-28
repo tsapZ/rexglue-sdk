@@ -26,6 +26,7 @@ class D3D12Provider : public GraphicsProvider {
   static bool IsD3D12APIAvailable();
 
   static std::unique_ptr<D3D12Provider> Create();
+  friend bool CreateProviderAhead();  // d3d12_provider_ahead.h
 
   std::unique_ptr<Presenter> CreatePresenter(Presenter::HostGpuLossCallback host_gpu_loss_callback =
                                                  Presenter::FatalErrorHostGpuLossCallback) override;

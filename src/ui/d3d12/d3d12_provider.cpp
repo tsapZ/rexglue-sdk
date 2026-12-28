@@ -14,6 +14,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <utility>
 
 #include <rex/cvar.h>
 #include <rex/logging.h>
@@ -23,6 +24,7 @@
 #include <rex/ui/d3d12/d3d12_immediate_drawer.h>
 #include <rex/ui/d3d12/d3d12_presenter.h>
 #include <rex/ui/d3d12/d3d12_provider.h>
+#include <rex/ui/d3d12/d3d12_provider_ahead.h>
 
 #include <dxgi1_6.h>
 #include <malloc.h>
@@ -67,7 +69,27 @@ bool D3D12Provider::IsD3D12APIAvailable() {
   return true;
 }
 
+namespace {
+// CreateProviderAhead's, until Create takes it. A plain pointer, as in vulkan_provider.cpp: left
+// over, it must not be destroyed at exit.
+D3D12Provider* g_ahead = nullptr;
+}  // namespace
+
+bool CreateProviderAhead() {
+  if (!g_ahead) {
+    std::unique_ptr<D3D12Provider> provider(new D3D12Provider);
+    if (!provider->Initialize()) {
+      return false;
+    }
+    g_ahead = provider.release();
+  }
+  return true;
+}
+
 std::unique_ptr<D3D12Provider> D3D12Provider::Create() {
+  if (g_ahead) {
+    return std::unique_ptr<D3D12Provider>(std::exchange(g_ahead, nullptr));
+  }
   std::unique_ptr<D3D12Provider> provider(new D3D12Provider);
   if (!provider->Initialize()) {
     // A window, as every other start that can't go on: FatalError only writes to the console, which a

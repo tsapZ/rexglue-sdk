@@ -59,7 +59,9 @@ using GpuCreateFn = IGraphicsSystem* (*)(uint32_t abi_version, const GpuCreateIn
 // file, missing exports, ABI mismatch, or factory failure). The library
 // handle is retained for process lifetime; plugins are never unloaded.
 // Also nullptr for "native" when it failed before or the PC can't make a Vulkan
-// device for it (gpu_start_guard.h): the host then loads "xenos".
+// device for it (gpu_start_guard.h): the host then loads "xenos". And "xenos" with
+// "vulkan" runs on Direct3D 12 for the one start after it ended before a picture
+// (GetGpuFallback says so).
 std::unique_ptr<IGraphicsSystem> LoadGpuPlugin(std::string_view name,
                                                std::string_view backend = "any");
 

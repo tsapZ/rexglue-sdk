@@ -2289,6 +2289,12 @@ void VulkanCommandProcessor::OnGammaRampPWLValueWritten() {
 void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbuffer_width,
                                        uint32_t frontbuffer_height) {
   SCOPE_profile_cpu_f("gpu");
+  if (fail_test_frame_ && fail_test_frames_++ == *fail_test_frame_) {
+    REXGPU_WARN("native_fail_test: the renderer crashes here");
+    // Nothing is ever mapped at the first page. Volatile: the compiler must not leave it out.
+    volatile uintptr_t nowhere = 16;
+    *reinterpret_cast<volatile uint32_t*>(nowhere) = 0;
+  }
   // As in D3D12CommandProcessor::IssueSwap: forget the requested vertex buffer ranges too, so
   // vertex data the CPU rewrote in place is uploaded again once per frame.
   InvalidateAllVertexBufferResidency();
@@ -2444,7 +2450,7 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
     }
   }
 
-  presenter->RefreshGuestOutput(
+  const bool refreshed = presenter->RefreshGuestOutput(
       guest_output_width, guest_output_height, display_width, display_height,
       [this, guest_output_width, guest_output_height, frontbuffer_format, swap_texture_view,
        swap_post_effect,
@@ -2963,6 +2969,15 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
   // End the frame even if did not present for any reason (the image refresher
   // was not called), to prevent leaking per-frame resources.
   EndSubmission(true);
+
+  if (refreshed && started_frames_ <= kStartedFrames) {
+    started_frames_ += started_frames_ < kStartedFrames;
+    // Frames made are not frames seen: the window may refuse every one of them.
+    if (started_frames_ == kStartedFrames && presenter->painted_frames() >= kStartedFrames) {
+      ++started_frames_;
+      system::NoteGpuRunning();
+    }
+  }
 }
 
 bool VulkanCommandProcessor::PushBufferMemoryBarrier(
