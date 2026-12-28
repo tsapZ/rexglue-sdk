@@ -357,6 +357,8 @@ class NativeCommandProcessor : public CommandProcessor {
   // another thread (skipped while a previous background write still runs); otherwise it is
   // written before returning, after any background write finished.
   void SavePipelineCache(bool background = false);
+  // Writes the new entries of the stored pipeline list on another thread, if there are any.
+  void WriteStoredPipelines();
   // Waits for every creation job, so the pipeline cache and the layouts the jobs read can be
   // destroyed afterwards.
   void WaitForPipelineJobs();
@@ -407,6 +409,8 @@ class NativeCommandProcessor : public CommandProcessor {
   struct LeftOutDraws {
     uint64_t draws = 0;
     uint64_t draws_seen = 0;
+    // Pipelines finished since the stretch before that were not in the stored list.
+    uint64_t new_pipelines = 0;
     std::chrono::steady_clock::time_point first{};
     std::chrono::steady_clock::time_point last{};
     bool still_logged = false;
@@ -433,6 +437,7 @@ class NativeCommandProcessor : public CommandProcessor {
   // Guest frame of the last background pipeline cache save attempt, successful or skipped, so a
   // busy frame cannot spawn a writer every swap. Empty until the first attempt.
   std::optional<uint64_t> last_pipeline_save_attempt_swap_;
+  uint64_t last_stored_pipelines_write_swap_ = 0;
   PFN_vkCmdResolveImage cmd_resolve_image_ = nullptr;
   PFN_vkCmdBlitImage cmd_blit_image_ = nullptr;
   PFN_vkCmdExecuteCommands cmd_execute_commands_ = nullptr;

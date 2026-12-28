@@ -141,6 +141,26 @@ TEST_CASE("Native stored pipelines come back with their microcode", "[gpu][nativ
         kPipelineHeaderBytes + 3 * kPipelineRecordBytes);
 }
 
+TEST_CASE("Native stored pipelines are in the file without a close once flushed",
+          "[gpu][native]") {
+  const StorageDirectory directory("killed");
+  PipelineStorage storage;
+  PipelineStorage::Contents contents;
+  CHECK_FALSE(storage.HasPending());
+  REQUIRE(storage.Open(directory.root, kTitle, kCompatibility, contents));
+  const auto pipeline = MakePipeline(kVertexA, nullptr, 1);
+  storage.Add(pipeline, kVertexA.view(), nullptr);
+  CHECK(storage.HasPending());
+  CHECK(std::filesystem::file_size(directory.pipelines()) == kPipelineHeaderBytes);
+  storage.Flush();
+  CHECK_FALSE(storage.HasPending());
+  // A game that ends without closing leaves this much.
+  CHECK(std::filesystem::file_size(directory.pipelines()) ==
+        kPipelineHeaderBytes + kPipelineRecordBytes);
+  storage.Add(pipeline, kVertexA.view(), nullptr);
+  CHECK_FALSE(storage.HasPending());
+}
+
 TEST_CASE("Native stored pipelines of another version or card are left behind", "[gpu][native]") {
   for (const PipelineStorage::Compatibility other :
        {PipelineStorage::Compatibility{8, 0x10DE, 0x2684},

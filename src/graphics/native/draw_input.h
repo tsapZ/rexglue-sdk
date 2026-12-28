@@ -1453,25 +1453,48 @@ inline PipelineCacheFileHeader MakePipelineCacheFileHeader(
   return header;
 }
 
-// The pipeline cache data in a stored file, or empty when the file is
-// truncated, corrupt, from another version or from another device.
-inline std::span<const uint8_t> GetPipelineCacheFileData(
+// Whether a stored pipeline cache can be used, and if not, why.
+enum class PipelineCacheFileState {
+  kUsable,
+  // Truncated, corrupt, not one of ours or in another version of this header.
+  kDamaged,
+  kOtherCard,
+  // The same card with another pipelineCacheUUID: normal after a driver update. The driver would
+  // refuse the data too: vkCreatePipelineCache makes an empty cache of incompatible data.
+  kOtherDriver,
+};
+
+inline PipelineCacheFileState CheckPipelineCacheFile(
     std::span<const uint8_t> file, uint32_t vendor_id, uint32_t device_id,
     const std::array<uint8_t, VK_UUID_SIZE>& cache_uuid) {
   PipelineCacheFileHeader header;
   if (file.size() < sizeof(header)) {
-    return {};
+    return PipelineCacheFileState::kDamaged;
   }
   std::memcpy(&header, file.data(), sizeof(header));
   const auto data = file.subspan(sizeof(header));
   if (header.magic != PipelineCacheFileHeader::kMagic ||
-      header.version != PipelineCacheFileHeader::kVersion || header.vendor_id != vendor_id ||
-      header.device_id != device_id || header.cache_uuid != cache_uuid ||
-      header.data_size != data.size() ||
+      header.version != PipelineCacheFileHeader::kVersion || header.data_size != data.size() ||
       header.data_hash != XXH3_64bits(data.data(), data.size())) {
+    return PipelineCacheFileState::kDamaged;
+  }
+  if (header.vendor_id != vendor_id || header.device_id != device_id) {
+    return PipelineCacheFileState::kOtherCard;
+  }
+  return header.cache_uuid == cache_uuid ? PipelineCacheFileState::kUsable
+                                         : PipelineCacheFileState::kOtherDriver;
+}
+
+// The pipeline cache data in a stored file, or empty when CheckPipelineCacheFile
+// refuses it.
+inline std::span<const uint8_t> GetPipelineCacheFileData(
+    std::span<const uint8_t> file, uint32_t vendor_id, uint32_t device_id,
+    const std::array<uint8_t, VK_UUID_SIZE>& cache_uuid) {
+  if (CheckPipelineCacheFile(file, vendor_id, device_id, cache_uuid) !=
+      PipelineCacheFileState::kUsable) {
     return {};
   }
-  return data;
+  return file.subspan(sizeof(PipelineCacheFileHeader));
 }
 
 // Sparse binding granule of the shared vertex buffer: 4 MiB commits at most

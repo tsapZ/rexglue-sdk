@@ -1005,6 +1005,13 @@ constexpr bool ShouldAttemptBackgroundPipelineSave(bool has_unreported_pipelines
          (created_pipelines - saved_pipelines >= 128 && frame_count >= last_created_frame + 15);
 }
 
+// Whether IssueSwap should look for new entries of the stored pipeline list to write. Unlike the
+// save above it does not wait for a quiet frame: some drivers make pipelines for a minute without a
+// pause at a first start, and the list is what the next start needs if the game ends in it.
+constexpr bool ShouldWriteStoredPipelines(uint64_t frame_count, uint64_t last_write_frame) {
+  return frame_count >= last_write_frame + 120;
+}
+
 // Input ranges are bounded to physical memory by the invalidation callback.
 inline void CoalescePhysicalRanges(std::vector<PhysicalRange>& ranges) {
   std::sort(ranges.begin(), ranges.end());

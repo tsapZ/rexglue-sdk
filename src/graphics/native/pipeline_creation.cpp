@@ -319,9 +319,10 @@ void CreatePendingPipelineJob(const ui::vulkan::VulkanDevice& vulkan_device, Pen
       };
       const uint64_t took = (SteadyNowNs() - start) / 1000000;
       if (took >= 100) {
-        REXGPU_INFO("Native Vulkan: slow pipeline, {} ms{}{}; the driver says {} ms, vertex shader "
-                    "{} ms ({} bytes), pixel shader {} ms ({} bytes)",
-                    took, quick ? ", unoptimised" : "", improving ? ", the good one" : "",
+        REXGPU_INFO("Native Vulkan: slow pipeline, {} ms{}{}{}; the driver says {} ms, vertex "
+                    "shader {} ms ({} bytes), pixel shader {} ms ({} bytes)",
+                    took, job.from_list ? ", from the list" : "", quick ? ", unoptimised" : "",
+                    improving ? ", the good one" : "",
                     ms(whole), ms(stages[0]), job.vs_code.size(), ms(stages[1]),
                     job.stage_count == 2 ? job.ps_code.size() : 0);
       }

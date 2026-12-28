@@ -93,6 +93,8 @@ class PipelineStorage {
   // Queues a pipeline for the file unless it is there already. Only memory is touched, so this is
   // fit for the thread issuing draws. Nothing is done while no file is open.
   void Add(const StoredPipeline& pipeline, const ShaderUcode& vertex, const ShaderUcode* pixel);
+  // Whether something was added since the last Flush. Callable from any thread.
+  bool HasPending();
   // Writes what was added since the last call. Callable from any thread.
   void Flush();
   void Close();

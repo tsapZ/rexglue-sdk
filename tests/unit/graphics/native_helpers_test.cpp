@@ -259,6 +259,11 @@ TEST_CASE("Native pipeline cache saves back off on busy frames", "[gpu][native]"
   // A recent attempt still wins over both paths.
   CHECK_FALSE(native::ShouldAttemptBackgroundPipelineSave(false, 128, 0, 200, 100, 100));
   CHECK(native::ShouldAttemptBackgroundPipelineSave(false, 128, 0, 220, 100, 100));
+
+  // The stored list does not wait for a quiet frame, only for the time since the last look.
+  CHECK_FALSE(native::ShouldWriteStoredPipelines(119, 0));
+  CHECK(native::ShouldWriteStoredPipelines(120, 0));
+  CHECK_FALSE(native::ShouldWriteStoredPipelines(300, 200));
 }
 
 TEST_CASE("Native shared vertex page range tracking and invalidation", "[gpu][native]") {

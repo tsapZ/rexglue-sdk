@@ -155,10 +155,20 @@ bool PipelineStorage::Open(const std::filesystem::path& cache_root, uint32_t tit
       }
     }
     if (valid_pipeline_bytes != bytes.size()) {
+      const char* reason = "damaged";
+      if (!valid_pipeline_bytes && bytes.size() >= sizeof(PipelineFileHeader)) {
+        const auto found = ReadAt<PipelineFileHeader>(bytes, 0);
+        if (found.magic == pipeline_header.magic && found.magic_api == pipeline_header.magic_api) {
+          reason = found.version != pipeline_header.version ||
+                           found.modification_version != pipeline_header.modification_version
+                       ? "from another version of the renderer"
+                       : "from another graphics card";
+        }
+      }
       REXGPU_INFO(
-          "Native Vulkan: {} bytes of the pipeline storage are damaged or from another version or "
-          "graphics card, starting over after {} pipelines",
-          bytes.size() - valid_pipeline_bytes, pipelines.size());
+          "Native Vulkan: {} bytes of the stored pipeline list are {}, starting over after {} "
+          "pipelines",
+          bytes.size() - valid_pipeline_bytes, reason, pipelines.size());
     }
   }
 
@@ -253,6 +263,11 @@ void PipelineStorage::Add(const StoredPipeline& pipeline, const ShaderUcode& ver
     AddShaderLocked(*pixel);
   }
   Append(pending_pipelines_, record);
+}
+
+bool PipelineStorage::HasPending() {
+  std::lock_guard<std::mutex> pending_lock(pending_mutex_);
+  return !pending_pipelines_.empty();
 }
 
 void PipelineStorage::Flush() {

@@ -1537,6 +1537,18 @@ TEST_CASE("Native pipeline cache files are validated before merging", "[gpu][nat
   auto corrupt = file;
   corrupt.back() ^= 0xFF;
   CHECK(native::GetPipelineCacheFileData(corrupt, 0x10DE, 0x2684, uuid).empty());
+  // The reason, for the log.
+  using State = native::PipelineCacheFileState;
+  const auto check = [](std::span<const uint8_t> bytes, uint32_t vendor, uint32_t device,
+                        const std::array<uint8_t, VK_UUID_SIZE>& id) {
+    return native::CheckPipelineCacheFile(bytes, vendor, device, id);
+  };
+  CHECK(check(file, 0x10DE, 0x2684, uuid) == State::kUsable);
+  CHECK(check(file, 0x10DE, 0x2684, other_uuid) == State::kOtherDriver);
+  CHECK(check(file, 0x1002, 0x2684, uuid) == State::kOtherCard);
+  CHECK(check(file, 0x10DE, 0x2685, other_uuid) == State::kOtherCard);
+  CHECK(check(corrupt, 0x10DE, 0x2684, other_uuid) == State::kDamaged);
+  CHECK(check(std::span<const uint8_t>(), 0x10DE, 0x2684, uuid) == State::kDamaged);
 }
 
 TEST_CASE("Native color and depth images include transfer-source usage", "[gpu][native]") {
