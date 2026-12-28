@@ -1947,6 +1947,14 @@ void VulkanCommandProcessor::ShutdownContext() {
   }
   memexport_readback_buffers_.clear();
 
+  if (requested_readback_mapping_) {
+    dfn.vkUnmapMemory(device, requested_readback_memory_);
+    requested_readback_mapping_ = nullptr;
+  }
+  requested_readback_buffer_size_ = 0;
+  ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyBuffer, device, requested_readback_buffer_);
+  ui::vulkan::util::DestroyAndNullHandle(dfn.vkFreeMemory, device, requested_readback_memory_);
+
   resolve_downscale_buffer_size_ = 0;
   ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyBuffer, device, resolve_downscale_buffer_);
   ui::vulkan::util::DestroyAndNullHandle(dfn.vkFreeMemory, device,
@@ -4421,8 +4429,14 @@ bool VulkanCommandProcessor::IssueCopy() {
   ReadbackResolveMode readback_mode = GetReadbackResolveMode(REXCVAR_GET(vulkan_readback_resolve));
   if (readback_mode == ReadbackResolveMode::kDisabled) {
     uint32_t written_address, written_length;
-    return render_target_cache_->Resolve(*memory_, *shared_memory_, *texture_cache_,
-                                         written_address, written_length);
+    if (!render_target_cache_->Resolve(*memory_, *shared_memory_, *texture_cache_, written_address,
+                                       written_length)) {
+      return false;
+    }
+    // This backend has no draw_resolution_scale_threshold: with scaling, every resolve is scaled.
+    NoteResolvedRange(written_address, written_length, ResolveCopyBitsPerPixel(),
+                      texture_cache_->IsDrawResolutionScaled());
+    return true;
   }
 
   return IssueCopy_ReadbackResolvePath();
@@ -4442,6 +4456,8 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
   if (!written_length) {
     return true;
   }
+  NoteResolvedRange(written_address, written_length, ResolveCopyBitsPerPixel(),
+                    texture_cache_->IsDrawResolutionScaled());
   // Only the resolves the settings ask for (readback_resolve_max_size / _addresses): the
   // full-screen ones are the costly copies, and a game usually reads one known result.
   if (!IsResolveReadbackWanted(written_address, written_length)) {
@@ -4738,6 +4754,93 @@ bool VulkanCommandProcessor::RecordResolveReadbackCopy(uint32_t address, uint32_
                           VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
                           VK_ACCESS_HOST_READ_BIT);
   return true;
+}
+
+bool VulkanCommandProcessor::ReadBackResolvedRange(uint32_t address, uint32_t length,
+                                                   uint32_t bits_per_pixel, bool scaled,
+                                                   uint32_t clip_start, uint32_t clip_end) {
+  uint8_t* guest = memory_->TranslatePhysical(address);
+  if (!guest) {
+    return false;
+  }
+  const bool is_scaled = texture_cache_->IsDrawResolutionScaled() && scaled;
+  // With scaling the data is only in the scaled copy, until the CPU writes over the range.
+  if (is_scaled && !texture_cache_->IsRangeScaledResolved(address, length)) {
+    return false;
+  }
+  if (!BeginSubmission(true)) {
+    return false;
+  }
+  // Pages the CPU has written since the resolve are uploaded here, so the copy brings back what the
+  // CPU wrote there.
+  if (!is_scaled && !shared_memory_->RequestRange(address, length)) {
+    return false;
+  }
+  const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
+  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+  const VkDevice device = vulkan_device->device();
+  const uint32_t size = AlignReadbackBufferSize(length);
+  if (size > requested_readback_buffer_size_) {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory buffer_memory = VK_NULL_HANDLE;
+    if (!ui::vulkan::util::CreateDedicatedAllocationBuffer(
+            vulkan_device, size, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            ui::vulkan::util::MemoryPurpose::kReadback, buffer, buffer_memory)) {
+      REXGPU_ERROR("Failed to create a {} MB Vulkan resolve readback buffer", size >> 20);
+      return false;
+    }
+    void* mapping = nullptr;
+    if (dfn.vkMapMemory(device, buffer_memory, 0, VK_WHOLE_SIZE, 0, &mapping) != VK_SUCCESS) {
+      REXGPU_ERROR("Failed to map a Vulkan resolve readback buffer");
+      dfn.vkDestroyBuffer(device, buffer, nullptr);
+      dfn.vkFreeMemory(device, buffer_memory, nullptr);
+      return false;
+    }
+    if (requested_readback_buffer_ != VK_NULL_HANDLE) {
+      // Destroyed once the GPU is past it: a copy into it may still be in a submission that failed
+      // to end.
+      dfn.vkUnmapMemory(device, requested_readback_memory_);
+      destroy_buffers_.emplace_back(GetCurrentSubmission(), requested_readback_buffer_);
+      destroy_memory_.emplace_back(GetCurrentSubmission(), requested_readback_memory_);
+    }
+    requested_readback_buffer_ = buffer;
+    requested_readback_memory_ = buffer_memory;
+    requested_readback_mapping_ = mapping;
+    requested_readback_buffer_size_ = size;
+  }
+  if (!RecordResolveReadbackCopy(address, length, bits_per_pixel, is_scaled,
+                                 requested_readback_buffer_)) {
+    return false;
+  }
+  // Ending the submission also records the barrier that makes the copy visible to the host; the
+  // fence alone doesn't.
+  if (!AwaitAllQueueOperationsCompletion()) {
+    return false;
+  }
+  VkMappedMemoryRange mapped_range = {};
+  mapped_range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+  mapped_range.memory = requested_readback_memory_;
+  mapped_range.offset = 0;
+  mapped_range.size = VK_WHOLE_SIZE;
+  if (dfn.vkInvalidateMappedMemoryRanges(device, 1, &mapped_range) != VK_SUCCESS) {
+    return false;
+  }
+  // Page by page, only inside the clip range and, with scaling, only where the scaled copy is
+  // still the newest data (the CPU may have written some pages of the range since the resolve).
+  const uint32_t first = std::max(address, clip_start);
+  const uint32_t end = std::min(address + length, clip_end);
+  bool any = false;
+  for (uint32_t page = first; page < end;) {
+    const uint32_t next = std::min(end, (page & ~uint32_t(0xFFF)) + 0x1000);
+    if (!is_scaled || texture_cache_->IsRangeScaledResolved(page, next - page)) {
+      std::memcpy(guest + (page - address),
+                  static_cast<const uint8_t*>(requested_readback_mapping_) + (page - address),
+                  next - page);
+      any = true;
+    }
+    page = next;
+  }
+  return any;
 }
 
 void VulkanCommandProcessor::EvictOldReadbackBuffers(
