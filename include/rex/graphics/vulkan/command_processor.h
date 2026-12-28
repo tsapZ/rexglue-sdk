@@ -427,6 +427,16 @@ class VulkanCommandProcessor : public CommandProcessor {
 
   void ClearTransientDescriptorPools();
   bool IssueCopy_ReadbackResolvePath();
+  // Bits per pixel of the copy format of the resolve being issued (RB_COPY_DEST_INFO).
+  uint32_t ResolveCopyBitsPerPixel() const;
+  // Records the copy of a resolved guest range into `destination` (a readback buffer of at least
+  // `length` bytes), and the barrier for the host to read it. scaled: the range is in the scaled
+  // resolve buffer (downscaled to 1x for the copy), else in shared memory. Needs an open
+  // submission and never ends it. False, with nothing recorded, if it can't.
+  bool RecordResolveReadbackCopy(uint32_t address, uint32_t length, uint32_t bits_per_pixel,
+                                 bool scaled, VkBuffer destination);
+  bool ReadBackResolvedRange(uint32_t address, uint32_t length, uint32_t bits_per_pixel,
+                             bool scaled, uint32_t clip_start, uint32_t clip_end) override;
   bool IssueDraw_MemexportReadbackFullPath(uint32_t total_size);
   bool IssueDraw_MemexportReadbackFastPath(uint32_t total_size);
 
@@ -702,6 +712,11 @@ class VulkanCommandProcessor : public CommandProcessor {
   VkBuffer resolve_downscale_buffer_ = VK_NULL_HANDLE;
   VkDeviceMemory resolve_downscale_buffer_memory_ = VK_NULL_HANDLE;
   uint32_t resolve_downscale_buffer_size_ = 0;
+  // For ReadBackResolvedRange (persistently mapped).
+  VkBuffer requested_readback_buffer_ = VK_NULL_HANDLE;
+  VkDeviceMemory requested_readback_memory_ = VK_NULL_HANDLE;
+  void* requested_readback_mapping_ = nullptr;
+  uint32_t requested_readback_buffer_size_ = 0;
 
   VkImage swap_fxaa_source_image_ = VK_NULL_HANDLE;
   VkDeviceMemory swap_fxaa_source_image_memory_ = VK_NULL_HANDLE;
