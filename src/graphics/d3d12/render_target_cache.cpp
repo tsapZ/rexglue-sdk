@@ -92,8 +92,11 @@ REXCVAR_DEFINE_BOOL(gpu_native_resolves_unscaled, false, "GPU",
 // Trap Team draws its light ramps new every frame, 64x2 pixels each (Trap Team #40, a player's lit
 // objects flip between two colours with D3D12 only). Which of the three ways such a ramp takes, the
 // write into the texture, the postponed copy or the reload, could change from frame to frame; the
-// saving is nothing at this size, so it always takes the plain one, as on the console.
-REXCVAR_DEFINE_INT32(gpu_native_resolves_min_pixels, 1024, "GPU",
+// saving is nothing at this size, so it always takes the plain one, as on the console. 4096 since
+// 2026-12-28: a player's pictures show the whole scene change at once, not the lit objects, and the
+// colour table every picture goes through (the pass lutGenerator, 256x16, new every frame too) was
+// just over the first limit of 1024. Not proven to be the cause.
+REXCVAR_DEFINE_INT32(gpu_native_resolves_min_pixels, 4096, "GPU",
                      "gpu_native_resolves and gpu_lazy_resolve_copies leave resolves of at most this "
                      "many pixels alone, they are copied to memory and loaded from there (0: none)")
     .range(0, 1048576)
