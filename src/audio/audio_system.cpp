@@ -41,8 +41,9 @@ REXCVAR_DEFINE_BOOL(audio_skip_repeats, true, "Audio",
                     "busy processor (off: it sounds stretched there); only with audio_even_pace");
 
 REXCVAR_DEFINE_BOOL(audio_wait_for_mixer, true, "Audio",
-                    "Ask the game for sound only as fast as its own mixer makes it, and let that go on without a pause "
-                    "while little sound is left (off: more gaps on a slow processor); only with audio_even_pace");
+                    "Once the game's own mixer has come too late, ask for sound only as fast as it makes it, and let it go "
+                    "on without a pause while little sound is left (off: more gaps on a slow processor); only with "
+                    "audio_even_pace");
 
 // As with normal Microsoft, there are like twelve different ways to access
 // the audio APIs. Early games use XMA*() methods almost exclusively to touch
@@ -72,7 +73,8 @@ constexpr uint32_t kRepeatLapsToLog = 5;
 constexpr double kMixingToLog = 0.6;
 constexpr uint32_t kWaitsToLog = 60;
 
-// So few queued blocks (of 8, 5.33 ms each) are little sound: then the calls come as soon as something is mixed.
+// So few queued blocks (of 8, 5.33 ms each) are little sound: then the calls come as soon as something is mixed. At most half
+// the queue: a queue made short with audio_maxqframes would count as little sound all the time.
 constexpr size_t kFewFrames = 4;
 
 // The frames a client may queue: the audio_maxqframes setting, or more if the output asks for more
@@ -292,13 +294,17 @@ void AudioSystem::WorkerThreadMain() {
 void AudioSystem::WaitForCall(size_t index, CallbackPace& pace, bool* waited) {
   using Answer = system::MixerWatch::Answer;
   while (worker_running_) {
-    size_t clients = 0, queued = SIZE_MAX;
+    size_t clients = 0, queued = SIZE_MAX, few_frames = kFewFrames;
     {
       auto global_lock = global_critical_region_.Acquire();
       for (const auto& client : clients_) clients += client.in_use;
-      if (clients_[index].in_use && clients_[index].driver) queued = clients_[index].driver->queued_frames();
+      if (clients_[index].in_use && clients_[index].driver) {
+        queued = clients_[index].driver->queued_frames();
+        few_frames = std::min<size_t>(
+            kFewFrames, QueuedFramesFor(queued_frames_, clients_[index].driver, kMaximumQueuedFrames) / 2);
+      }
     }
-    const bool few = queued < kFewFrames;
+    const bool few = queued < few_frames;
     const auto now = CallbackPace::Clock::now();
     // The calls are counted together, so with a second client they say nothing about the ring.
     const Answer answer = clients == 1 && REXCVAR_GET(audio_wait_for_mixer) ? system::title_mixer::Watch().Ask(now)
@@ -432,6 +438,7 @@ void AudioSystem::SubmitFrame(size_t index, uint32_t samples_ptr) {
   ++blocks_submitted_;
   if (ring_repeats_[index].Old(memory()->TranslateVirtual(samples_ptr), kBlockBytes)) {
     ++blocks_repeated_;
+    system::title_mixer::Watch().OldSound(system::MixerWatch::Clock::now());
     if (SkipRepeats()) {
       // The place in the queue is free again, as if the output had played it.
       client_semaphores_[index]->Release(1, nullptr);

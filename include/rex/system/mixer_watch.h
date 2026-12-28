@@ -26,6 +26,11 @@ namespace rex::system {
 // So this counts the calls against the looks. The thread is known by what it does: it is time critical and sleeps 1 or 2 ms
 // again and again. No other thread of the Skylanders games does both (FMOD's microphone thread would, only while a title
 // records). Without such a thread, or with two of them, nothing is held back.
+//
+// And nothing is held back before the ring was heard playing old sound (RingRepeat), or 10 s after the last time. A film's sound
+// doesn't come from the ring: at the speed of a mixer that is too slow it would get gaps it doesn't have otherwise. While it
+// plays, no block equals an old one, so the watch lets go by itself. For the rest it costs one lap every 10 s, which the queue
+// covers, and where the mixer keeps up nothing at all is changed.
 class MixerWatch {
  public:
   using Clock = std::chrono::steady_clock;
@@ -35,8 +40,8 @@ class MixerWatch {
   // Short sleeps in a row that make a thread the mixer (about a third of a second), and the pause that breaks the row.
   static constexpr uint32_t kSleepsToKnow = 200;
   static constexpr std::chrono::milliseconds kRowBreak{100};
-  // Another thread may take over from a mixer that hasn't slept for so long: the title ended it.
-  static constexpr std::chrono::seconds kGone{1};
+  // How long the calls follow the mixer after the ring has played old sound.
+  static constexpr std::chrono::seconds kFollow{10};
   // Nobody waits longer than this for the mixer: a film's sound doesn't come from it, and the queue (8 blocks, 43 ms) has to
   // last. After that the calls go on as without the watch.
   static constexpr std::chrono::milliseconds kLongestWait{40};
@@ -44,6 +49,7 @@ class MixerWatch {
   // One per thread, used by that thread alone.
   struct Row {
     uint32_t sleeps = 0;
+    Clock::time_point begin{};
     Clock::time_point last{};
     uint32_t id = 0;  // given when it is taken for the mixer
   };
@@ -57,10 +63,16 @@ class MixerWatch {
       mixed_at_.store(Ns(now));
       return true;
     }
-    row.sleeps = now - row.last > kRowBreak ? 1 : row.sleeps + 1;
+    if (!row.sleeps || now - row.last > kRowBreak) {
+      row.sleeps = 0;
+      row.begin = now;
+    }
+    ++row.sleeps;
     row.last = now;
     if (row.sleeps < kSleepsToKnow) return false;
-    if (mixer_.load() && Ns(now) - mixed_at_.load() < Ns(kGone)) {
+    // Two only if both are there at once. A title that ends its mixer and starts another right away has one: the old one
+    // hasn't slept since this row began.
+    if (mixer_.load() && mixed_at_.load() > Ns(row.begin)) {
       two_.store(true);
       row.sleeps = 0;
       return false;
@@ -76,10 +88,15 @@ class MixerWatch {
     if (IsMixer(row)) calls_at_look_ = calls_over_.load();
   }
 
+  // --- The one who takes the title's blocks.
+
+  // The ring has played old sound: from now on the calls follow the mixer.
+  void OldSound(Clock::time_point now) { old_sound_at_.store(Ns(now)); }
+
   // --- The one who calls the title's sound callback.
 
   enum class Answer {
-    kNoMixer,  // no thread to follow (or it is stuck): do as without this
+    kNoMixer,  // no thread to follow (or it is stuck), or no need to: do as without this
     kCall,     // there is mixed sound for one more call
     kWait,     // the mixer has to mix first
   };
@@ -87,6 +104,8 @@ class MixerWatch {
   Answer Ask(Clock::time_point now) const {
     const int64_t mixed_at = mixed_at_.load();
     if (!mixed_at || two_.load() || Ns(now) - mixed_at > Ns(kLongestWait)) return Answer::kNoMixer;
+    const int64_t old_sound_at = old_sound_at_.load();
+    if (!old_sound_at || Ns(now) - old_sound_at > Ns(kFollow)) return Answer::kNoMixer;
     return calls_begun_ < allowed_.load() ? Answer::kCall : Answer::kWait;
   }
 
@@ -107,6 +126,7 @@ class MixerWatch {
   std::atomic<uint32_t> last_id_{0};
   std::atomic<bool> two_{false};
   std::atomic<int64_t> mixed_at_{0};      // when the mixer last went to sleep, 0: not since it is known
+  std::atomic<int64_t> old_sound_at_{0};  // when the ring last played old sound, 0: never
   std::atomic<uint64_t> allowed_{0};      // the calls there is mixed sound for
   std::atomic<uint64_t> calls_over_{0};
   uint64_t calls_begun_ = 0;              // the caller's
