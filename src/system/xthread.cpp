@@ -32,6 +32,7 @@
 #include <rex/system/kernel_state.h>
 #include <rex/system/function_dispatcher.h>
 #include <rex/system/thread_state.h>
+#include <rex/system/title_mixer.h>
 #include <rex/system/user_module.h>
 #include <rex/kernel/xboxkrnl/threading.h>
 #include <rex/system/xevent.h>
@@ -1143,6 +1144,8 @@ X_STATUS XThread::Delay(uint32_t processor_mode, uint32_t alertable, uint64_t in
       } else {
         rex::thread::MaybeYield();
       }
+    } else if (timeout_ms <= 2 && priority_ >= kGuestTimeCritical) {
+      title_mixer::Sleep(std::chrono::milliseconds(timeout_ms));
     } else {
       rex::thread::Sleep(std::chrono::milliseconds(timeout_ms));
     }

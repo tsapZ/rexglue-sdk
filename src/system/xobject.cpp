@@ -15,6 +15,7 @@
 #include <rex/stream.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/util/string_utils.h>  // For TranslateAnsiStringAddress
+#include <rex/system/title_mixer.h>
 #include <rex/system/xobject.h>
 // #include <rex/kernel/xboxkrnl/private.h>  // TODO: JIT only
 #include <rex/system/xenumerator.h>
@@ -213,7 +214,12 @@ X_STATUS XObject::Wait(uint32_t wait_reason, uint32_t processor_mode, uint32_t a
                                 : std::chrono::milliseconds::max();
 
   XThread::CheckTitleTermination();
-  auto result = rex::thread::Wait(wait_handle, alertable ? true : false, timeout_ms);
+  rex::thread::WaitResult result;
+  {
+    // Also a critical section that another thread holds (RtlEnterCriticalSection).
+    title_mixer::PartTimer timer(title_mixer::Part::kWaiting);
+    result = rex::thread::Wait(wait_handle, alertable ? true : false, timeout_ms);
+  }
   XThread::CheckTitleTermination();
   switch (result) {
     case rex::thread::WaitResult::kSuccess:

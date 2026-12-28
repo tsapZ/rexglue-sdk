@@ -14,6 +14,7 @@
 #include <atomic>
 #include <queue>
 
+#include <rex/audio/callback_pace.h>
 #include <rex/audio/ring_repeat.h>
 #include <rex/kernel.h>
 #include <rex/memory.h>
@@ -88,6 +89,10 @@ class AudioSystem : public system::IAudioSystem {
   } clients_[kMaximumClientCount];
 
   int FindFreeClient();
+
+  // Waits until the title's callback may be called for this client: the pace, and the title's own mixing thread.
+  // `waited`: that thread had to mix first.
+  void WaitForCall(size_t index, CallbackPace& pace, bool* waited);
 
   // The blocks each client's title has handed over, for those its mix ring plays again; guarded by the global critical
   // region, as the clients are. The counts are for the worker's line in the log.

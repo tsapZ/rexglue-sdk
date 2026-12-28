@@ -33,6 +33,7 @@ class SDLAudioDriver : public AudioDriver {
   bool Initialize();
   void SubmitFrame(uint32_t frame_ptr) override;
   uint32_t wanted_queued_frames() const override;
+  size_t queued_frames() override;
   void Shutdown();
 
  protected:

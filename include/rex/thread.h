@@ -109,6 +109,10 @@ void set_current_thread_name(const std::string_view name);
 // Yields the current thread to the scheduler. Maybe.
 void MaybeYield();
 
+// The processor time the calling thread has used so far, in nanoseconds (Windows counts it in steps of up to 15.6 ms); 0 if
+// the system doesn't say.
+uint64_t ProcessorTimeNs();
+
 // Memory barrier (request - may be ignored).
 void SyncMemory();
 

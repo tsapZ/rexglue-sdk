@@ -25,6 +25,7 @@
 #include <rex/stream.h>
 #include <rex/string/buffer.h>
 #include <rex/system/thread_state.h>
+#include <rex/system/title_mixer.h>
 #include <rex/thread.h>
 #include <rex/cvar.h>
 
@@ -38,6 +39,11 @@ REXCVAR_DEFINE_BOOL(audio_even_pace, true, "Audio",
 REXCVAR_DEFINE_BOOL(audio_skip_repeats, true, "Audio",
                     "Leave out the sound a game plays a second time because its own mixer came too late on a slow or "
                     "busy processor (off: it sounds stretched there); only with audio_even_pace");
+
+REXCVAR_DEFINE_BOOL(audio_wait_for_mixer, true, "Audio",
+                    "Once the game's own mixer has come too late, ask for sound only as fast as it makes it, and let it go "
+                    "on without a pause while little sound is left (off: more gaps on a slow processor); only with "
+                    "audio_even_pace");
 
 // As with normal Microsoft, there are like twelve different ways to access
 // the audio APIs. Early games use XMA*() methods almost exclusively to touch
@@ -61,6 +67,15 @@ constexpr size_t kBlockBytes = 256 * 6 * sizeof(float);
 
 // Laps of the title's mix ring a minute from which the log says so. A few happen on a fast PC too.
 constexpr uint32_t kRepeatLapsToLog = 5;
+
+// The mixing thread's times go into the log when it needs more than this part of the time, or was waited for so many times
+// a minute.
+constexpr double kMixingToLog = 0.6;
+constexpr uint32_t kWaitsToLog = 60;
+
+// So few queued blocks (of 8, 5.33 ms each) are little sound: then the calls come as soon as something is mixed. At most half
+// the queue: a queue made short with audio_maxqframes would count as little sound all the time.
+constexpr size_t kFewFrames = 4;
 
 // The frames a client may queue: the audio_maxqframes setting, or more if the output asks for more
 // at a time (AudioDriver::wanted_queued_frames), at most `cap` (kMaximumQueuedFrames).
@@ -143,7 +158,9 @@ void AudioSystem::WorkerThreadMain() {
   constexpr double kBlockMs = 256.0 * 1000.0 / 48000.0;
   double mix_ms_sum = 0, mix_ms_worst = 0;
   uint32_t mix_blocks = 0, mix_slow = 0;
-  bool mix_logged = false, repeats_logged = false;
+  bool mix_logged = false, repeats_logged = false, thread_logged = false;
+  uint32_t mixer_waits = 0;
+  system::MixerWatch& mixer_watch = system::title_mixer::Watch();
   MixClock::time_point mix_since = MixClock::now();
   CallbackPace pace[kMaximumClientCount];
 
@@ -183,12 +200,9 @@ void AudioSystem::WorkerThreadMain() {
 
       // Before the client is looked up: it may be gone after the nap.
       if (REXCVAR_GET(audio_even_pace)) {
-        for (;;) {
-          const auto wait = pace[index].WaitFor(CallbackPace::Clock::now());
-          if (wait <= CallbackPace::Clock::duration::zero() || !worker_running_) break;
-          thread::Nap(std::chrono::ceil<std::chrono::microseconds>(wait));
-        }
-        pace[index].Called(CallbackPace::Clock::now());
+        bool waited = false;
+        WaitForCall(index, pace[index], &waited);
+        if (waited) ++mixer_waits;
       }
 
       auto global_lock = global_critical_region_.Acquire();
@@ -204,8 +218,10 @@ void AudioSystem::WorkerThreadMain() {
         SCOPE_profile_cpu_i("apu", "rex::audio::AudioSystem->client_callback");
         uint64_t args[] = {client_callback_arg};
         const MixClock::time_point mix_start = MixClock::now();
+        mixer_watch.CallBegins();
         function_dispatcher_->Execute(worker_thread_->thread_state(), client_callback, args,
                                       rex::countof(args));
+        mixer_watch.CallEnds();
         const MixClock::time_point mix_end = MixClock::now();
         const double mix_ms = std::chrono::duration<double, std::milli>(mix_end - mix_start).count();
         mix_ms_sum += mix_ms;
@@ -229,6 +245,23 @@ void AudioSystem::WorkerThreadMain() {
                         "were sound it had played before, {})",
                         laps, repeated, submitted, SkipRepeats() ? "left out" : "played again");
           }
+          // Where the time of the title's mixing thread goes: is it slow, does it wait for another thread of the title, or
+          // for a free processor?
+          const system::title_mixer::Times times = system::title_mixer::Take();
+          const double minute_ms = std::chrono::duration<double, std::milli>(mix_end - mix_since).count();
+          if (times.looks && (!thread_logged || laps >= kRepeatLapsToLog || mixer_waits >= kWaitsToLog ||
+                              times.mixing > kMixingToLog * minute_ms)) {
+            thread_logged = true;
+            const uint32_t fresh = std::max<uint32_t>(submitted - std::min(repeated, submitted), 1);
+            REXAPU_INFO("audio: the game's mixing thread was at work {:.0f} % of the last minute, {:.2f} ms per new block of "
+                        "{:.2f} ms, {:.1f} ms in one go at worst; on a processor {:.0f} %, waiting for another thread {:.1f} "
+                        "%, decoding {:.1f} %; {} looks, its short sleep took {:.2f} ms on average, {:.1f} ms at worst; "
+                        "waited for {} times",
+                        100 * times.mixing / minute_ms, times.mixing / fresh, kBlockMs, times.mixing_worst,
+                        100 * times.processor / minute_ms, 100 * times.waiting / minute_ms, 100 * times.decoding / minute_ms,
+                        times.looks, times.sleeping / double(times.looks), times.sleeping_worst, mixer_waits);
+          }
+          mixer_waits = 0;
           mix_ms_sum = mix_ms_worst = 0;
           mix_blocks = mix_slow = 0;
           mix_since = mix_end;
@@ -256,6 +289,45 @@ void AudioSystem::WorkerThreadMain() {
   worker_running_ = false;
 
   // TODO(benvanik): call module API to kill?
+}
+
+void AudioSystem::WaitForCall(size_t index, CallbackPace& pace, bool* waited) {
+  using Answer = system::MixerWatch::Answer;
+  while (worker_running_) {
+    size_t clients = 0, queued = SIZE_MAX, few_frames = kFewFrames;
+    {
+      auto global_lock = global_critical_region_.Acquire();
+      for (const auto& client : clients_) clients += client.in_use;
+      if (clients_[index].in_use && clients_[index].driver) {
+        queued = clients_[index].driver->queued_frames();
+        few_frames = std::min<size_t>(
+            kFewFrames, QueuedFramesFor(queued_frames_, clients_[index].driver, kMaximumQueuedFrames) / 2);
+      }
+    }
+    const bool few = queued < few_frames;
+    const auto now = CallbackPace::Clock::now();
+    if (few) system::title_mixer::Watch().SoundIsShort(now);
+    // The calls are counted together, so with a second client they say nothing about the ring.
+    const Answer answer = clients == 1 && REXCVAR_GET(audio_wait_for_mixer) ? system::title_mixer::Watch().Ask(now)
+                                                                            : Answer::kNoMixer;
+    if (answer == Answer::kWait) {
+      *waited = true;
+      system::title_mixer::WaitForMixer(few);
+      continue;
+    }
+    if (!few || answer == Answer::kNoMixer) system::title_mixer::NoHurry();
+
+    const auto wait = pace.WaitFor(now);
+    if (wait <= CallbackPace::Clock::duration::zero()) {
+      pace.Called(now);
+      return;
+    }
+    if (few && answer == Answer::kCall) {
+      pace.CalledEarly(now);
+      return;
+    }
+    thread::Nap(std::chrono::ceil<std::chrono::microseconds>(wait));
+  }
 }
 
 int AudioSystem::FindFreeClient() {
@@ -367,6 +439,7 @@ void AudioSystem::SubmitFrame(size_t index, uint32_t samples_ptr) {
   ++blocks_submitted_;
   if (ring_repeats_[index].Old(memory()->TranslateVirtual(samples_ptr), kBlockBytes)) {
     ++blocks_repeated_;
+    system::title_mixer::Watch().OldSound(system::MixerWatch::Clock::now());
     if (SkipRepeats()) {
       // The place in the queue is free again, as if the output had played it.
       client_semaphores_[index]->Release(1, nullptr);

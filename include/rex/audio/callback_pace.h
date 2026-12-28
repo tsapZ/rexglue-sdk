@@ -34,6 +34,10 @@ class CallbackPace {
   // A call starts now.
   void Called(Clock::time_point now) { next_due_ = std::max(next_due_, now) + kGap; }
 
+  // A call starts before its time, because the title's mixer is known to be ready (rex/system/mixer_watch.h). It isn't
+  // made up for later.
+  void CalledEarly(Clock::time_point now) { next_due_ = now + kGap; }
+
  private:
   Clock::time_point next_due_{};
 };

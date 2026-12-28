@@ -11,6 +11,9 @@
 
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
+
 #include <rex/kernel.h>
 #include <rex/memory.h>
 
@@ -27,6 +30,9 @@ class AudioDriver {
   // endpoint that asks for more samples at a time than the queue holds plays the rest as silence
   // each time (0: no preference, the audio_maxqframes setting alone).
   virtual uint32_t wanted_queued_frames() const { return 0; }
+
+  // The frames that still wait to be played; an output that doesn't count them is never short.
+  virtual size_t queued_frames() { return SIZE_MAX; }
 
  protected:
   inline uint8_t* TranslatePhysical(uint32_t guest_address) const {
