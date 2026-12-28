@@ -557,6 +557,7 @@ void NativeCommandProcessor::TakePipelineStats() {
     }
     stats_.pipeline_job_us += creation_ns / 1000;
     if (created) {
+      left_out_.new_pipelines += pipeline->from_list ? 0 : 1;
       ++stats_.pipelines_created;
       // A quick one is not in the cache that is saved, the good one after it counts below.
       if (!pipeline->IsQuick()) {
@@ -1062,13 +1063,20 @@ void NativeCommandProcessor::LoadPipelineCache(const std::filesystem::path& cach
   const std::vector<uint8_t> bytes{std::istreambuf_iterator<char>(file),
                                    std::istreambuf_iterator<char>()};
   const auto& properties = vulkan_device_->properties();
-  const auto data = GetPipelineCacheFileData(bytes, properties.vendorID, properties.deviceID,
-                                             GetPipelineCacheUuid(*vulkan_device_));
-  if (data.empty()) {
-    REXLOG_WARN("Native Vulkan: ignoring stale or corrupt pipeline cache {}",
+  const auto uuid = GetPipelineCacheUuid(*vulkan_device_);
+  const auto state =
+      CheckPipelineCacheFile(bytes, properties.vendorID, properties.deviceID, uuid);
+  if (state != PipelineCacheFileState::kUsable) {
+    // The list of stored pipelines is a file of its own and does not depend on the driver.
+    REXLOG_WARN("Native Vulkan: the pipeline cache is {}, starting a new one: {}",
+                state == PipelineCacheFileState::kOtherDriver ? "from another driver version"
+                : state == PipelineCacheFileState::kOtherCard ? "from another graphics card"
+                                                              : "damaged",
                 pipeline_cache_path_.string());
     return;
   }
+  const auto data =
+      GetPipelineCacheFileData(bytes, properties.vendorID, properties.deviceID, uuid);
   const auto& vk = vulkan_device_->functions();
   const VkDevice device = vulkan_device_->device();
   VkPipelineCacheCreateInfo info{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
@@ -1096,8 +1104,12 @@ void NativeCommandProcessor::PreloadStoredPipelines(const std::filesystem::path&
                          {SpirvShaderTranslator::Modification::kVersion, properties.vendorID,
                           properties.deviceID},
                          stored);
+  if (stored.pipelines.empty()) {
+    REXGPU_INFO("Native Vulkan: no stored pipelines, each is made when something is drawn with it");
+    return;
+  }
   // Without creation threads this thread would make them all before the game starts.
-  if (stored.pipelines.empty() || !pipeline_creation_) {
+  if (!pipeline_creation_) {
     return;
   }
   std::unordered_map<uint64_t, SpirvShader*> shaders;
@@ -1173,6 +1185,7 @@ void NativeCommandProcessor::PreloadStoredPipelines(const std::filesystem::path&
     }
     job->SetStateFromKey();
     job->preloaded = true;
+    job->from_list = true;
     pipelines_.Insert(key, job);
     pipeline_creation_->PushPreload(std::move(job));
     ++queued;
@@ -1347,6 +1360,26 @@ void NativeCommandProcessor::SavePipelineCache(bool background) {
   // Synchronous: the background write is joined, so the data can be read and written here.
   std::unique_lock<std::shared_timed_mutex> cache_lock(pipeline_cache_mutex_);
   WritePipelineCacheLocked(cache_lock, false);
+}
+
+void NativeCommandProcessor::WriteStoredPipelines() {
+  if (!pipeline_storage_.HasPending()) {
+    return;
+  }
+  std::lock_guard<std::mutex> writer_lock(pipeline_cache_writer_mutex_);
+  if (pipeline_cache_writer_.valid()) {
+    if (pipeline_cache_writer_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+      return;
+    }
+    pipeline_cache_writer_.get();
+  }
+  // As in SavePipelineCache: without a thread, a later attempt writes them.
+  try {
+    pipeline_cache_writer_ =
+        std::async(std::launch::async, [this] { pipeline_storage_.Flush(); });
+  } catch (const std::exception& error) {
+    REXGPU_WARN("Native Vulkan: could not start the stored pipelines' writer: {}", error.what());
+  }
 }
 
 void NativeCommandProcessor::FlushShaderStorage() {
@@ -6208,8 +6241,10 @@ void NativeCommandProcessor::LogLeftOutDraws() {
     }
   } else if (now - left_out_.last >= seconds(5)) {
     REXGPU_INFO(
-        "Native Vulkan: {} draws were left out within {:.1f} s until their pipelines were made",
-        left_out_.draws, duration<double>(left_out_.last - left_out_.first).count());
+        "Native Vulkan: {} draws were left out within {:.1f} s until their pipelines were made "
+        "({} new pipelines were not in the stored list)",
+        left_out_.draws, duration<double>(left_out_.last - left_out_.first).count(),
+        left_out_.new_pipelines);
     left_out_ = {};
   }
 }
@@ -6326,6 +6361,9 @@ void NativeCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t width,
     // start or its try_to_lock is skipped, so a burst cannot spawn a writer every swap.
     last_pipeline_save_attempt_swap_ = guest_frame_count();
     SavePipelineCache(true);
+  } else if (ShouldWriteStoredPipelines(guest_frame_count(), last_stored_pipelines_write_swap_)) {
+    last_stored_pipelines_write_swap_ = guest_frame_count();
+    WriteStoredPipelines();
   }
   // A new frame gets the whole pipeline_wait_budget_ms again.
   pipeline_wait_used_us_ = 0;

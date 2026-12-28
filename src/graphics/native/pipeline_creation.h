@@ -77,6 +77,8 @@ struct PendingPipeline {
   uint64_t attempt_frame = 0;
   // Made from the stored list and not drawn with yet. Only the thread issuing draws uses it.
   bool preloaded = false;
+  // Made from the stored list, drawn with since or not. Never changed after the job is pushed.
+  bool from_list = false;
   // A draw waits for this one: an unoptimised pipeline may be made first (native_quick_pipelines).
   // Set by the thread that took the job from the queue, before it creates anything.
   bool quick_first = false;
