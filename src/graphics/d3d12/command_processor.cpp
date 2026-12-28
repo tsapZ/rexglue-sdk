@@ -2024,6 +2024,7 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
   InvalidateAllVertexBufferResidency();
   // A new frame gets the whole pipeline_wait_budget_ms again.
   pipeline_wait_used_us_ = 0;
+  small_target_wait_used_us_ = 0;
   if (REXCVAR_GET(d3d12_pipeline_stats) && ++pipeline_stats_frames_ % 300 == 0) {
     const PipelineCache::CreationStats stats = pipeline_cache_->TakeCreationStats();
     REXGPU_INFO(
@@ -2576,14 +2577,21 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
     // -> 7 per run with 4 ms, the rest in loading screens).
     ID3D12PipelineState* waited = nullptr;
     const int64_t budget_us = int64_t(REXCVAR_GET(pipeline_wait_budget_ms)) * 1000;
-    // A ramp is worth a longer wait than an object (Trap Team #40); the limit is only there so that
-    // a broken driver can't hold the game.
+    // A ramp is worth a longer wait than an object (Trap Team #40); the limit is there so that a
+    // broken driver or a long queue of new pipelines can't hold the game. It is one for the whole
+    // frame: several new small effects at once would add up to seconds otherwise.
     constexpr int64_t kSmallTargetWaitUs = 250000;
-    if (REXCVAR_GET(pipeline_wait_small_targets) &&
-        regs.Get<reg::RB_SURFACE_INFO>().surface_pitch <= xenos::kEdramTileWidthSamples) {
+    const uint32_t surface_pitch = regs.Get<reg::RB_SURFACE_INFO>().surface_pitch;
+    if (REXCVAR_GET(pipeline_wait_small_targets) && surface_pitch != 0 &&
+        surface_pitch <= xenos::kEdramTileWidthSamples &&
+        small_target_wait_used_us_ < kSmallTargetWaitUs) {
+      const auto wait_start = std::chrono::steady_clock::now();
       waited = pipeline_cache_->WaitForPipeline(
-          pipeline_handle,
-          std::chrono::steady_clock::now() + std::chrono::microseconds(kSmallTargetWaitUs));
+          pipeline_handle, wait_start + std::chrono::microseconds(kSmallTargetWaitUs -
+                                                                  small_target_wait_used_us_));
+      small_target_wait_used_us_ += std::chrono::duration_cast<std::chrono::microseconds>(
+                                        std::chrono::steady_clock::now() - wait_start)
+                                        .count();
     } else if (pipeline_wait_used_us_ < budget_us) {
       const auto wait_start = std::chrono::steady_clock::now();
       waited = pipeline_cache_->WaitForPipeline(
