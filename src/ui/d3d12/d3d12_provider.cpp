@@ -9,8 +9,10 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <cctype>
 #include <cstdlib>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 
 #include <rex/cvar.h>
@@ -31,6 +33,11 @@ REXCVAR_DEFINE_BOOL(d3d12_debug, false, "UI/D3D12", "Enable Direct3D 12 and DXGI
 REXCVAR_DEFINE_BOOL(d3d12_gpu_validation, false, "UI/D3D12",
                     "With d3d12_debug: also the debug layer's GPU-based validation (much slower; "
                     "for test runs)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+REXCVAR_DEFINE_BOOL(d3d12_gpu_validation_states, true, "UI/D3D12",
+                    "With d3d12_gpu_validation: resource states are validated as well. Off is much "
+                    "faster and still finds bad descriptors and descriptors of deleted resources")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 REXCVAR_DEFINE_BOOL(d3d12_break_on_error, false, "UI/D3D12",
@@ -241,7 +248,17 @@ bool D3D12Provider::Initialize() {
         if (SUCCEEDED(debug_interface->QueryInterface(IID_PPV_ARGS(&debug1)))) {
           debug1->SetEnableGPUBasedValidation(TRUE);
           debug1->Release();
-          REXLOG_INFO("Direct3D 12 GPU-based validation enabled");
+          bool states = REXCVAR_GET(d3d12_gpu_validation_states);
+          ID3D12Debug2* debug2;
+          if (!states && SUCCEEDED(debug_interface->QueryInterface(IID_PPV_ARGS(&debug2)))) {
+            debug2->SetGPUBasedValidationFlags(
+                D3D12_GPU_BASED_VALIDATION_FLAGS_DISABLE_STATE_TRACKING);
+            debug2->Release();
+          } else {
+            states = true;
+          }
+          REXLOG_INFO("Direct3D 12 GPU-based validation enabled, resource states {}",
+                      states ? "too" : "left out");
         } else {
           REXLOG_WARN("Direct3D 12 GPU-based validation is not available");
         }
@@ -425,6 +442,8 @@ bool D3D12Provider::Initialize() {
     }
     // The debug layer's messages into the log as well (they go to a debugger only otherwise), the
     // first three of each kind, so an unattended test run shows them (ID3D12InfoQueue1, Windows 11).
+    // A kind is the id and the text without its digits: GPU-based validation has one id for every
+    // resource in a wrong state, and the first one would hide the others.
     ID3D12InfoQueue1* d3d12_info_queue1;
     if (SUCCEEDED(d3d12_info_queue->QueryInterface(IID_PPV_ARGS(&d3d12_info_queue1)))) {
       DWORD cookie = 0;
@@ -432,10 +451,20 @@ bool D3D12Provider::Initialize() {
           [](D3D12_MESSAGE_CATEGORY, D3D12_MESSAGE_SEVERITY severity, D3D12_MESSAGE_ID id,
              LPCSTR description, void*) {
             static std::mutex mutex;
-            static std::unordered_map<int, int> seen;
+            static std::unordered_map<std::string, int> seen;
+            std::string kind = std::to_string(int(id)) + ":";
+            for (const char* c = description ? description : ""; *c; ++c) {
+              if (c[0] == '0' && c[1] == 'x') {
+                for (++c; std::isxdigit(uint8_t(c[1])); ++c) {
+                }
+              } else if (!std::isdigit(uint8_t(*c))) {
+                kind += *c;
+              }
+            }
             {
               std::lock_guard<std::mutex> lock(mutex);
-              if (++seen[int(id)] > 3) return;
+              // At most 200 kinds, against a flood in the log.
+              if ((seen.size() >= 200 && !seen.count(kind)) || ++seen[kind] > 3) return;
             }
             const char* level = severity <= D3D12_MESSAGE_SEVERITY_ERROR ? "error"
                                 : severity == D3D12_MESSAGE_SEVERITY_WARNING ? "warning"
