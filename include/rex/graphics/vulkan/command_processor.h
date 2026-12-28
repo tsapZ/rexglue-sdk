@@ -16,6 +16,7 @@
 #include <deque>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -38,6 +39,7 @@
 #include <rex/graphics/vulkan/texture_cache.h>
 #include <rex/graphics/xenos.h>
 #include <rex/hash.h>
+#include <rex/system/gpu_start_guard.h>
 #include <rex/system/kernel_state.h>
 #include <rex/ui/vulkan/linked_type_descriptor_set_allocator.h>
 #include <rex/ui/vulkan/presenter.h>
@@ -546,6 +548,13 @@ class VulkanCommandProcessor : public CommandProcessor {
   // Tracks whether any draw in the current frame used an async placeholder
   // graphics pipeline and may have produced incomplete output.
   bool frame_used_async_placeholder_pipeline_ = false;
+  // Frames presented, up to the one that tells the start guard this renderer works (as in
+  // NativeCommandProcessor).
+  static constexpr uint32_t kStartedFrames = 120;
+  uint32_t started_frames_ = 0;
+  // native_fail_test crash:N, counted in swaps.
+  const std::optional<uint32_t> fail_test_frame_ = system::GpuFailTestFrame("crash");
+  uint32_t fail_test_frames_ = 0;
   // Guest frame index, since some transient resources can be reused across
   // submissions. Values updated in the beginning of a frame.
   uint64_t frame_current_ = 1;

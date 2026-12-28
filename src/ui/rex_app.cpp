@@ -40,6 +40,9 @@
 #include <rex/ui/keybinds.h>
 #include <rex/version.h>
 
+#if REX_HAS_D3D12
+#include <rex/ui/d3d12/d3d12_provider_ahead.h>
+#endif
 #if REX_HAS_VULKAN
 #include <rex/ui/vulkan/provider_ahead.h>
 #endif
@@ -387,11 +390,13 @@ bool ReXApp::SetupPresentation() {
   config_.input_factory = REX_INPUT_BACKEND(rex::input::CreateDefaultInputSystem);
   config_.kernel_init = rex::kernel::InitializeKernel;
 
-  // Before the game loads its plugin: the Native renderer is left out after a failed start.
+  // Before the game loads its plugin: a renderer on Vulkan is left out after a failed start.
   if (!resolved_defaults_.user_data_root.empty()) {
-    rex::system::SetGpuStartGuardFile(resolved_defaults_.user_data_root / "native_renderer.txt",
-                                      REXGLUE_BUILD_STAMP);
+    rex::system::SetGpuStartGuardFolder(resolved_defaults_.user_data_root, REXGLUE_BUILD_STAMP);
   }
+#if REX_HAS_D3D12
+  rex::system::SetGpuDirect3D12Check(rex::ui::d3d12::CreateProviderAhead);
+#endif
 #if REX_HAS_VULKAN
   rex::system::SetGpuDeviceCheck(rex::ui::vulkan::CreateProviderAhead);
 #endif
