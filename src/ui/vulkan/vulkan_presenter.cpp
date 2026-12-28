@@ -861,6 +861,9 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_su
       REXLOG_ERROR("VulkanPresenter: Failed to create a Vulkan surface");
       return SurfacePaintConnectResult::kFailure;
     }
+    // Three starts on an Adreno driver ended between the start of the presenter and "Created
+    // swapchain" (Core of Light #275): this line tells the surface from the swapchain.
+    REXLOG_INFO("VulkanPresenter: surface created, {}x{}", new_surface_width, new_surface_height);
     bool surface_unusable;
     const bool vsync = rex::cvar::Query<bool>("vsync");
     paint_context_.swapchain = PaintContext::CreateSwapchainForVulkanSurface(
@@ -1423,6 +1426,8 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
   swapchain_create_info.clipped = VK_TRUE;
   swapchain_create_info.oldSwapchain = old_swapchain;
   VkSwapchainKHR swapchain;
+  REXLOG_INFO("VulkanPresenter: creating the swapchain, {} images",
+              swapchain_create_info.minImageCount);
   if (dfn.vkCreateSwapchainKHR(device, &swapchain_create_info, nullptr, &swapchain) != VK_SUCCESS) {
     REXLOG_ERROR("VulkanPresenter: Failed to create a swapchain");
     return VK_NULL_HANDLE;
