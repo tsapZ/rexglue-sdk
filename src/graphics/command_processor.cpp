@@ -1439,7 +1439,9 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader, ui
   reader->AdvanceRead((count - 4) * sizeof(uint32_t));
 
   draw_list_.Swap(frontbuffer_width, frontbuffer_height);
+  refresh_test_.Swap(*this);
   IssueSwap(frontbuffer_ptr, frontbuffer_width, frontbuffer_height);
+  refresh_test_.AfterSwap(left_out_draws_);
 
   ++counter_;
   // Dedicated presented-guest-frame counter for FPS/frametime reporting --
@@ -1887,13 +1889,18 @@ bool CommandProcessor::ExecutePacketType3Draw(memory::RingBuffer* reader, uint32
           ReportMsaaFillAt1x(samples);
         }
       }
+      const uint64_t left_out_before = left_out_draws_;
       draw_succeeded = IssueDraw(vgt_draw_initiator.prim_type, vgt_draw_initiator.num_indices,
                                  is_indexed ? &index_buffer_info : nullptr, major_mode_explicit);
       if (draw_list_.running()) {
         draw_list_.Draw(*register_file_, active_vertex_shader_, active_pixel_shader_,
                         uint32_t(vgt_draw_initiator.prim_type), vgt_draw_initiator.num_indices,
                         is_indexed ? index_buffer_info.guest_base : 0, uint32_t(index_buffer_info.format),
-                        draw_succeeded);
+                        draw_succeeded, left_out_draws_ != left_out_before);
+      }
+      if (refresh_test_.running()) {
+        refresh_test_.Draw(*register_file_, active_vertex_shader_, is_indexed ? index_buffer_info.guest_base : 0,
+                           uint32_t(index_buffer_info.length), draw_succeeded);
       }
       if (!draw_succeeded) {
         auto vgt_output_path_cntl = register_file_->Get<reg::VGT_OUTPUT_PATH_CNTL>();

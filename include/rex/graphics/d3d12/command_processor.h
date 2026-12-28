@@ -215,6 +215,9 @@ class D3D12CommandProcessor : public CommandProcessor {
   void IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbuffer_width,
                  uint32_t frontbuffer_height) override;
 
+  uint64_t RefreshMark() override;
+  void RefreshCompareAndReload(bool compare, uint64_t mark, const std::vector<RefreshRange>& buffers, RefreshResult& result) override;
+
   void OnPrimaryBufferEnd() override;
 
   Shader* LoadShader(xenos::ShaderType shader_type, uint32_t guest_address,

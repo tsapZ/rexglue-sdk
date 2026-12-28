@@ -28,7 +28,7 @@ class DrawList {
   void Swap(uint32_t width, uint32_t height);
   // After the backend has had the draw (its shaders are analyzed then).
   void Draw(const RegisterFile& regs, const Shader* vertex_shader, const Shader* pixel_shader, uint32_t prim_type,
-            uint32_t count, uint32_t index_base, uint32_t index_format, bool succeeded);
+            uint32_t count, uint32_t index_base, uint32_t index_format, bool succeeded, bool left_out);
 
  private:
   void Write();

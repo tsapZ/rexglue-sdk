@@ -106,6 +106,21 @@ void SharedMemory::SetSystemPageBlocksValidWithGpuDataWritten() {
   system_page_flags_valid_ = system_page_flags_valid_and_gpu_written_;
 }
 
+bool SharedMemory::IsRangeFromCpu(uint32_t start, uint32_t length) {
+  auto global_lock = global_critical_region_.Acquire();
+  return IsRangeValid(start, length) && !HasGpuWrittenPage(start, length);
+}
+
+bool SharedMemory::HasGpuWrittenPage(uint32_t start, uint32_t length) {
+  if (!length || start >= kBufferSize) return false;
+  const uint32_t last = (start + std::min(length, kBufferSize - start) - 1) >> page_size_log2_;
+  auto global_lock = global_critical_region_.Acquire();
+  for (uint32_t page = start >> page_size_log2_; page <= last; ++page) {
+    if (system_page_flags_valid_and_gpu_written_[page >> 6] >> (page & 63) & 1) return true;
+  }
+  return false;
+}
+
 void SharedMemory::ClearCache() {
   // Keeping GPU-written data, so "invalidated by GPU".
   FireWatches(0, (kBufferSize - 1) >> page_size_log2_, true);
@@ -459,6 +474,7 @@ bool SharedMemory::RequestRanges(const std::pair<uint32_t, uint32_t>* ranges, si
   }
 
   upload_ranges_.clear();
+  ++upload_count_;
   auto append_upload_range = [this](uint32_t page_start, uint32_t page_count) {
     if (!page_count) {
       return;

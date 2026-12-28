@@ -5791,12 +5791,14 @@ bool NativeCommandProcessor::RecordDraws(std::span<const FrameCommand> commands,
       // Its pipeline was still being created at the deadline. The draw is skipped for this frame
       // only; the pipeline creation keeps running and a later frame records it.
       ++stats_.draws_deferred;
+      ++left_out_draws_;
       continue;
     }
     if (result == DrawPass::RecordResult::kDropped) {
       // Its pipeline could not be created, so the draw is dropped as when the pipeline failed
       // while the draw was queued.
       ++stats_.draws_dropped;
+      ++left_out_draws_;
       continue;
     }
     ++recorded_draws;

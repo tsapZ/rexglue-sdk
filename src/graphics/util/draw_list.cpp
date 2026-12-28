@@ -95,7 +95,8 @@ void DrawList::Swap(uint32_t width, uint32_t height) {
 }
 
 void DrawList::Draw(const RegisterFile& regs, const Shader* vertex_shader, const Shader* pixel_shader,
-                    uint32_t prim_type, uint32_t count, uint32_t index_base, uint32_t index_format, bool succeeded) {
+                    uint32_t prim_type, uint32_t count, uint32_t index_base, uint32_t index_format, bool succeeded,
+                    bool left_out) {
   if (text_.size() > kLongest) return;
   ++draws_;
   auto out = std::back_inserter(text_);
@@ -104,6 +105,7 @@ void DrawList::Draw(const RegisterFile& regs, const Shader* vertex_shader, const
   fmt::format_to(out, " vs={:016X} ps={:016X}", vertex_shader ? vertex_shader->ucode_data_hash() : 0,
                  pixel_shader ? pixel_shader->ucode_data_hash() : 0);
   if (!succeeded) text_ += " FAILED";
+  if (left_out) text_ += " LEFTOUT";  // not drawn, as its pipeline or a picture wasn't ready
   const auto add = [&](const Listed& listed, size_t place) {
     const uint32_t value = regs.values[listed.index];
     if (registers_[place] == value && draws_ > 1) return;
