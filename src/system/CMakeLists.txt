@@ -53,6 +53,7 @@ set(REXSYSTEM_SOURCES
     frame_gate.cpp
     thread.cpp
     thread_state.cpp
+    title_mixer.cpp
     xex_module.cpp
 )
 

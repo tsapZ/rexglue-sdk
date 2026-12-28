@@ -20,6 +20,7 @@
 #include <rex/string/buffer.h>
 #include <rex/system/function_dispatcher.h>
 #include <rex/system/thread_state.h>
+#include <rex/system/title_mixer.h>
 #include <rex/system/xthread.h>
 
 extern "C" {
@@ -290,6 +291,7 @@ void XmaDecoder::WriteRegister(uint32_t addr, uint32_t value) {
     // XMAEnableContext
 
     // The context ID is a bit in the range of the entire context array.
+    system::title_mixer::PartTimer timer(system::title_mixer::Part::kDecoding);
     uint32_t base_context_id = (r - XmaRegister::Context0Kick) * 32;
     uint32_t kicked_value = value;
     for (int i = 0; value && i < 32; ++i, value >>= 1) {

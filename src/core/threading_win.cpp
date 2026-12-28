@@ -122,6 +122,13 @@ void GuestSpinNap() {
   Nap(std::chrono::microseconds(50));
 }
 
+uint64_t ProcessorTimeNs() {
+  FILETIME created, exited, kernel, user;
+  if (!GetThreadTimes(GetCurrentThread(), &created, &exited, &kernel, &user)) return 0;
+  const auto ticks = [](const FILETIME& t) { return uint64_t(t.dwHighDateTime) << 32 | t.dwLowDateTime; };
+  return (ticks(kernel) + ticks(user)) * 100;
+}
+
 void Sleep(std::chrono::microseconds duration) {
   if (duration.count() < 100) {
     MaybeYield();
