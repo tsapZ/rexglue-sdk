@@ -4894,7 +4894,10 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
           texture_cache_bindless_sampler_map_.clear();
           deferred_command_list_.SetDescriptorHeaps(view_bindless_heap_,
                                                     sampler_bindless_heap_current_);
-          current_graphics_root_up_to_date_ &= ~(1u << kRootParameter_Bindless_SamplerHeap);
+          // Setting the heaps unsets both of them, so the view heap's tables are set again too.
+          current_graphics_root_up_to_date_ &= ~((1u << kRootParameter_Bindless_SamplerHeap) |
+                                                 (1u << kRootParameter_Bindless_ViewHeap) |
+                                                 (1u << kRootParameter_Bindless_SharedMemory));
         }
         bool samplers_overflowed = false;
         if (sampler_count_vertex && !cbuffer_binding_descriptor_indices_vertex_.up_to_date) {
