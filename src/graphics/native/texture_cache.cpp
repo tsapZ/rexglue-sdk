@@ -1975,7 +1975,9 @@ bool NativeTextureCache::ReadTexture(const SlotSubresourceCache& slot_info, Draw
       image.arrayLayers = view_layers;
       image.samples = VK_SAMPLE_COUNT_1_BIT;
       image.tiling = VK_IMAGE_TILING_OPTIMAL;
-      image.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+      // A transfer source for the refresh test (refresh.cpp).
+      image.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                    VK_IMAGE_USAGE_SAMPLED_BIT;
       if (cube) {
         image.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
       }

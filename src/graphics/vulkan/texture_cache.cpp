@@ -1171,7 +1171,9 @@ std::unique_ptr<TextureCache::Texture> VulkanTextureCache::CreateTexture(Texture
   image_create_info.arrayLayers = is_3d ? 1 : depth_or_array_size;
   image_create_info.samples = VK_SAMPLE_COUNT_1_BIT;
   image_create_info.tiling = VK_IMAGE_TILING_OPTIMAL;
-  image_create_info.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+  // A transfer source for the refresh test (util/refresh_test.h).
+  image_create_info.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                            VK_IMAGE_USAGE_SAMPLED_BIT;
   image_create_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
   image_create_info.queueFamilyIndexCount = 0;
   image_create_info.pQueueFamilyIndices = nullptr;
@@ -1209,6 +1211,64 @@ bool VulkanTextureCache::EnsureScaledResolveMemoryCommitted(uint32_t start_unsca
     return false;
   }
   return EnsureScaledResolveBufferAllocated(start_scaled, length_scaled);
+}
+
+uint64_t VulkanTextureCache::GetRefreshRows(Texture& texture, std::vector<RefreshCard::Rows>& rows) {
+  // The same choice as in LoadTextureDataFromResidentMemoryImpl.
+  const TextureKey key = texture.key();
+  const HostFormatPair& pair = GetHostFormatPair(key);
+  const bool is_signed = IsSignedVersionSeparateForFormat(key)
+                             ? bool(key.signed_separate)
+                             : pair.format_unsigned.load_shader == kLoadShaderIndexUnknown;
+  const HostFormat& format = is_signed ? pair.format_signed : pair.format_unsigned;
+  if (format.load_shader == kLoadShaderIndexUnknown || key.scaled_resolve) return 0;
+  const uint32_t block_bytes = GetLoadShaderInfo(format.load_shader).bytes_per_host_block;
+  const FormatInfo* guest = FormatInfo::Get(key.format);
+  const uint32_t block_width = format.block_compressed ? guest->block_width : 1;
+  const uint32_t block_height = format.block_compressed ? guest->block_height : 1;
+  const bool is_3d = key.dimension == xenos::DataDimension::k3D;
+  uint64_t total = 0;
+  for (uint32_t level = 0; level <= key.mip_max_level; ++level) {
+    const uint32_t blocks_x = (std::max(key.GetWidth() >> level, 1u) + block_width - 1) / block_width;
+    const uint32_t blocks_y = (std::max(key.GetHeight() >> level, 1u) + block_height - 1) / block_height;
+    const uint32_t slices = is_3d ? std::max(key.GetDepthOrArraySize() >> level, 1u) : key.GetDepthOrArraySize();
+    // Tightly packed; a copy has to begin at a multiple of the block, 16 bytes at most.
+    total = rex::align(total, uint64_t(16));
+    rows.push_back({total, blocks_x * block_bytes, blocks_x * block_bytes, blocks_y * slices});
+    total += uint64_t(blocks_x) * block_bytes * blocks_y * slices;
+  }
+  return total;
+}
+
+void VulkanTextureCache::CopyTextureForRefresh(Texture& texture, void* buffer, uint64_t offset) {
+  VulkanTexture& vulkan_texture = static_cast<VulkanTexture&>(texture);
+  std::vector<RefreshCard::Rows> rows;
+  if (!GetRefreshRows(texture, rows)) return;
+  const TextureKey key = texture.key();
+  const bool is_3d = key.dimension == xenos::DataDimension::k3D;
+  std::vector<VkBufferImageCopy> regions(rows.size());
+  for (uint32_t level = 0; level < rows.size(); ++level) {
+    VkBufferImageCopy& region = regions[level];
+    region.bufferOffset = offset + rows[level].offset;
+    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, 0, is_3d ? 1 : key.GetDepthOrArraySize()};
+    region.imageExtent = {std::max(key.GetWidth() >> level, 1u), std::max(key.GetHeight() >> level, 1u),
+                          is_3d ? std::max(key.GetDepthOrArraySize() >> level, 1u) : 1};
+  }
+  vulkan_texture.MarkAsUsed();
+  const VulkanTexture::Usage old_usage = vulkan_texture.SetUsage(VulkanTexture::Usage::kTransferSource);
+  if (old_usage != VulkanTexture::Usage::kTransferSource) {
+    VkPipelineStageFlags old_stages, new_stages;
+    VkAccessFlags old_access, new_access;
+    VkImageLayout old_layout, new_layout;
+    GetTextureUsageMasks(old_usage, old_stages, old_access, old_layout);
+    GetTextureUsageMasks(VulkanTexture::Usage::kTransferSource, new_stages, new_access, new_layout);
+    command_processor_.PushImageMemoryBarrier(vulkan_texture.image(), ui::vulkan::util::InitializeSubresourceRange(), old_stages,
+                                              new_stages, old_access, new_access, old_layout, new_layout);
+  }
+  command_processor_.SubmitBarriers(true);
+  command_processor_.deferred_command_buffer().CmdVkCopyImageToBuffer(
+      vulkan_texture.image(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, reinterpret_cast<VkBuffer>(buffer),
+      uint32_t(regions.size()), regions.data());
 }
 
 bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture, bool load_base,
@@ -3221,6 +3281,11 @@ void VulkanTextureCache::GetTextureUsageMasks(VulkanTexture::Usage usage,
       stage_mask = VK_PIPELINE_STAGE_TRANSFER_BIT;
       access_mask = VK_ACCESS_TRANSFER_WRITE_BIT;
       layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+      break;
+    case VulkanTexture::Usage::kTransferSource:
+      stage_mask = VK_PIPELINE_STAGE_TRANSFER_BIT;
+      access_mask = VK_ACCESS_TRANSFER_READ_BIT;
+      layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
       break;
     case VulkanTexture::Usage::kGuestShaderSampled:
       stage_mask = guest_shader_pipeline_stages_;

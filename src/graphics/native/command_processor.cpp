@@ -3124,8 +3124,10 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
       if (memexport_ranges.empty()) {
         texture_cache_->InvalidateTextures(0, kPhysicalMemorySize);
         texture_cache_->InvalidateResolvedTextures(0, kPhysicalMemorySize);
+        NoteMemexportPages(0, kPhysicalMemorySize);
       }
       for (const auto& range : memexport_ranges) {
+        NoteMemexportPages(range.base_address_dwords << 2, range.size_bytes);
         texture_cache_->InvalidateTextures(range.base_address_dwords << 2, range.size_bytes);
         texture_cache_->InvalidateResolvedTextures(range.base_address_dwords << 2,
                                                    range.size_bytes);

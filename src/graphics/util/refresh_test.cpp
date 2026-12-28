@@ -102,6 +102,7 @@ void RefreshTest::Swap(CommandProcessor& processor) {
       if (result_.old_count > result_.old.size()) text += fmt::format("  and {} more\n", result_.old_count - result_.old.size());
       text += fmt::format("Compared in {} ms: {} buffers, {} textures; not comparable: {} textures\n", took_ms_, result_.buffers,
                           result_.textures, result_.skipped);
+      if (result_.left_out) text += fmt::format("Not looked at on this renderer: {}\n", result_.left_out);
       REXGPU_INFO("Refresh test: {} old, {} buffers and {} textures compared in {} ms", result_.old_count, result_.buffers,
                   result_.textures, took_ms_);
     } else {

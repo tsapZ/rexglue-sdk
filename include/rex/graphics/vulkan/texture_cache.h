@@ -129,6 +129,11 @@ class VulkanTextureCache final : public TextureCache {
                                               length_scaled_alignment_log2);
   }
   VkBuffer scaled_resolve_buffer() const { return scaled_resolve_buffer_; }
+
+  // The refresh test (util/refresh_test.h).
+  uint64_t GetRefreshRows(Texture& texture, std::vector<RefreshCard::Rows>& rows) override;
+  void CopyTextureForRefresh(Texture& texture, void* buffer, uint64_t offset) override;
+
   void UseScaledResolveBufferForRead();
   void UseScaledResolveBufferForWrite(uint64_t written_start_scaled,
                                       uint64_t written_length_scaled);
@@ -191,6 +196,7 @@ class VulkanTextureCache final : public TextureCache {
     enum class Usage {
       kUndefined,
       kTransferDestination,
+      kTransferSource,  // the refresh test only
       kGuestShaderSampled,
       kSwapSampled,
     };

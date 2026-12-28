@@ -140,6 +140,25 @@ class NativeTextureCache {
                : 0;
   }
 
+  // The refresh test (util/refresh_test.h): a texture decoded from the game's memory, and the copy of all its levels, tightly packed
+  // from offset 0 on, as they are decoded.
+  struct RefreshTexture {
+    GuestTextureKey key;
+    std::shared_ptr<CachedTexture> texture;
+    uint64_t bytes = 0;
+    std::vector<VkBufferImageCopy> regions;
+  };
+  // The ones on the card that were used since submission `mark`. `skipped` counts the ones that can't be compared: replaced by a texture
+  // patch, or where the card itself wrote (resolves).
+  std::vector<RefreshTexture> RefreshTextures(uint64_t mark, uint32_t& skipped);
+  // The levels as the game's memory has them now, in the order of the regions. False when it can't be read.
+  bool DecodeForRefresh(const RefreshTexture& texture, std::vector<std::vector<uint8_t>>& levels);
+  // False once a write of the game took it out of the cache.
+  bool IsStillCached(const RefreshTexture& texture) const {
+    const auto found = cached_textures_.find(texture.key);
+    return found != cached_textures_.end() && found->second.texture == texture.texture;
+  }
+
   std::unordered_map<uint32_t, CachedResolve>& resolved_images() {
     // The caller may add, replace or drop a resolve.
     ++binding_version_;

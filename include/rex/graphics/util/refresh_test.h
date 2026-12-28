@@ -54,6 +54,7 @@ struct RefreshResult {
   uint32_t buffers = 0, textures = 0;  // compared
   uint32_t skipped = 0;  // not comparable: written by the card itself, changed that very moment, or over the limit
   bool cannot = false;  // not made for this renderer yet: nothing was compared or loaded
+  const char* left_out = nullptr;  // a kind of data this renderer's comparison leaves out
   static constexpr size_t kMostNamed = 12;
   void Old(std::string line) {
     ++old_count;

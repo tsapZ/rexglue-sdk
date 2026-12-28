@@ -193,6 +193,7 @@ if(REXGLUE_BUILD_NATIVE_GPU)
         native/pipeline_creation.cpp
         native/pipeline_storage.cpp
         native/image_readback.cpp
+        native/refresh.cpp
         native/shared_vertex_memory.cpp
         native/target_cache.cpp
         native/texture_cache.cpp
