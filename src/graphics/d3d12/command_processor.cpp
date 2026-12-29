@@ -84,8 +84,8 @@ REXCVAR_DEFINE_BOOL(d3d12_swap_no_wait, true, "GPU/D3D12",
 // #40; not on a Radeon at its limit, not at 1x). The caches drop their pending UAV barriers at a new submission, because
 // ExecuteCommandLists should be a full barrier; this finds out whether that holds there.
 REXCVAR_DEFINE_INT32(d3d12_submission_barrier, 0, "GPU/D3D12",
-                     "Between two submissions: 0 nothing (ExecuteCommandLists is a full barrier), 1 a UAV barrier for "
-                     "everything at the end, 2 also wait for the card before the next one (slow, to find an error)")
+                     "Between two submissions: 0 nothing (ExecuteCommandLists is a full barrier), 1 a UAV and an "
+                     "aliasing barrier for everything at the end, 2 also wait for the card before the next one (slow, to find an error)")
     .range(0, 2)
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
@@ -3839,8 +3839,10 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
     pipeline_cache_->EndSubmission();
 
     if (REXCVAR_GET(d3d12_submission_barrier) > 0) {
-      // No resource: every UAV access before it ends before the ones after it, in the next list too.
+      // No resource: every UAV access before it ends before the ones after it, in the next list too. The same for buffers
+      // that share memory (the scaled resolve buffers overlap).
       PushUAVBarrier(nullptr);
+      PushAliasingBarrier(nullptr, nullptr);
     }
 
     // Submit barriers now because resources with the queued barriers may be
