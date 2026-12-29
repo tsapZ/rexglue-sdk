@@ -452,6 +452,13 @@ class D3D12CommandProcessor : public CommandProcessor {
   uint64_t submission_current_ = 1;
   uint64_t submission_completed_ = 0;
   ID3D12Fence* submission_fence_ = nullptr;
+  // d3d12_submission_barrier 3: the direct queue waits for this queue's signal, which waits for submission_fence_. Made by
+  // the thread that submits, at the first use.
+  void OrderSubmissionsOnQueue(ID3D12CommandQueue* direct_queue, uint64_t fence_value);
+  Microsoft::WRL::ComPtr<ID3D12CommandQueue> order_queue_;
+  Microsoft::WRL::ComPtr<ID3D12Fence> order_fence_;
+  uint64_t order_fence_last_ = 0;
+  bool order_queue_failed_ = false;
 
   // For awaiting non-submission queue operations such as UpdateTileMappings in
   // AwaitAllQueueOperationsCompletion when they're queued after the latest

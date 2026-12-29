@@ -85,8 +85,9 @@ REXCVAR_DEFINE_BOOL(d3d12_swap_no_wait, true, "GPU/D3D12",
 // ExecuteCommandLists should be a full barrier; this finds out whether that holds there.
 REXCVAR_DEFINE_INT32(d3d12_submission_barrier, 0, "GPU/D3D12",
                      "Between two submissions: 0 nothing (ExecuteCommandLists is a full barrier), 1 a UAV and an "
-                     "aliasing barrier for everything at the end, 2 also wait for the card before the next one (slow, to find an error)")
-    .range(0, 2)
+                     "aliasing barrier for everything at the end, 2 also wait for the card before the next one (slow, to find an error), "
+                     "3 the card finishes one before it starts the next while the game goes on, 4 one frame at a time on the card")
+    .range(0, 4)
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 REXCVAR_DEFINE_BOOL(d3d12_register_ranges_bulk, true, "GPU/D3D12",
@@ -1825,6 +1826,14 @@ void D3D12CommandProcessor::ShutdownContext() {
   frame_completed_ = 0;
   std::memset(closed_frame_submissions_, 0, sizeof(closed_frame_submissions_));
 
+  if (order_queue_) {
+    // Everything submitted is done by now, only the second queue's last signal may still be on its way.
+    order_fence_->SetEventOnCompletion(order_fence_last_, nullptr);
+    order_queue_.Reset();
+    order_fence_.Reset();
+  }
+  order_fence_last_ = 0;
+
   // First release the fences since they may reference fence_completion_event_.
 
   queue_operations_done_since_submission_signal_ = false;
@@ -3503,9 +3512,9 @@ void D3D12CommandProcessor::CheckSubmissionFence(uint64_t await_submission) {
     if (queue_operations_done_since_submission_signal_) {
       UINT64 fence_value = ++queue_operations_since_submission_fence_last_;
       ID3D12CommandQueue* direct_queue = GetD3D12Provider().GetDirectQueue();
-      if (SUCCEEDED(direct_queue->Signal(queue_operations_since_submission_fence_, fence_value) &&
-                    SUCCEEDED(queue_operations_since_submission_fence_->SetEventOnCompletion(
-                        fence_value, fence_completion_event_)))) {
+      if (SUCCEEDED(direct_queue->Signal(queue_operations_since_submission_fence_, fence_value)) &&
+          SUCCEEDED(queue_operations_since_submission_fence_->SetEventOnCompletion(
+              fence_value, fence_completion_event_))) {
         PROFILE_CMD_BUFFER_STALL();
         const auto wait_start = std::chrono::steady_clock::now();
         WaitForSingleObject(fence_completion_event_, INFINITE);
@@ -3720,8 +3729,11 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
   // await the availability of the current frame.
   uint64_t await_submission =
       is_opening_frame ? closed_frame_submissions_[frame_current_ % kQueueFrames] : 0;
-  if (REXCVAR_GET(d3d12_submission_barrier) > 1 && !submission_open_ && submission_current_) {
+  const int32_t submission_order = REXCVAR_GET(d3d12_submission_barrier);
+  if (submission_order == 2 && !submission_open_ && submission_current_) {
     await_submission = submission_current_ - 1;
+  } else if (submission_order == 4 && is_opening_frame && frame_current_ > 1) {
+    await_submission = std::max(await_submission, closed_frame_submissions_[(frame_current_ - 1) % kQueueFrames]);
   }
   CheckSubmissionFence(await_submission);
   // TODO(Triang3l): If failed to await (completed submission < awaited frame
@@ -3911,6 +3923,7 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
 
     if (!submit_thread_) {
       direct_queue->Signal(submission_fence_, submission_current_);
+      OrderSubmissionsOnQueue(direct_queue, submission_current_);
     }
     ++submission_current_;
 
@@ -3992,6 +4005,32 @@ void D3D12CommandProcessor::AwaitSubmitThreadJobs() {
   submit_done_cv_.wait(lock, [this] { return submit_jobs_.empty(); });
 }
 
+void D3D12CommandProcessor::OrderSubmissionsOnQueue(ID3D12CommandQueue* direct_queue, uint64_t fence_value) {
+  if (REXCVAR_GET(d3d12_submission_barrier) != 3) {
+    return;
+  }
+  // Once around a second queue: a queue waiting for its own signal is no wait at all.
+  if (!order_queue_) {
+    ID3D12Device* device = GetD3D12Provider().GetDevice();
+    D3D12_COMMAND_QUEUE_DESC desc = {};
+    desc.Type = D3D12_COMMAND_LIST_TYPE_COPY;
+    if (order_queue_failed_ || FAILED(device->CreateCommandQueue(&desc, IID_PPV_ARGS(&order_queue_))) ||
+        FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&order_fence_)))) {
+      if (!order_queue_failed_) {
+        REXGPU_ERROR("D3D12: no second queue for d3d12_submission_barrier 3");
+      }
+      order_queue_failed_ = true;
+      order_queue_.Reset();
+      return;
+    }
+    REXGPU_INFO("D3D12: the card finishes every submission before the next one (d3d12_submission_barrier 3)");
+  }
+  ++order_fence_last_;
+  order_queue_->Wait(submission_fence_, fence_value);
+  order_queue_->Signal(order_fence_.Get(), order_fence_last_);
+  direct_queue->Wait(order_fence_.Get(), order_fence_last_);
+}
+
 void D3D12CommandProcessor::SubmitThreadMain() {
   ID3D12CommandQueue* direct_queue = GetD3D12Provider().GetDirectQueue();
   std::unique_lock<std::mutex> lock(submit_mutex_);
@@ -4012,6 +4051,7 @@ void D3D12CommandProcessor::SubmitThreadMain() {
     ID3D12CommandList* execute_command_lists[] = {command_list_};
     direct_queue->ExecuteCommandLists(1, execute_command_lists);
     direct_queue->Signal(submission_fence_, job.fence_value);
+    OrderSubmissionsOnQueue(direct_queue, job.fence_value);
     if (job.enqueued_callback) {
       job.enqueued_callback();
     }

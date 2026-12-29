@@ -167,7 +167,9 @@ class D3D12TextureCache final : public TextureCache {
   }
   void MarkCurrentScaledResolveRangeUAVWritesCommitNeeded() {
     assert_true(IsDrawResolutionScaled());
-    GetCurrentScaledResolveBuffer().SetUAVBarrierPending();
+    GetCurrentScaledResolveBuffer().AddWrite(
+        scaled_resolve_current_range_start_scaled_,
+        scaled_resolve_current_range_start_scaled_ + scaled_resolve_current_range_length_scaled_);
   }
 
   // gpu_native_resolves: how the source is written into the textures.
@@ -578,28 +580,39 @@ class D3D12TextureCache final : public TextureCache {
                                         D3D12_RESOURCE_STATES resource_state)
         : resource_(resource), resource_state_(resource_state) {}
     ID3D12Resource* resource() const { return resource_.Get(); }
+    D3D12_RESOURCE_STATES resource_state() const { return resource_state_; }
     D3D12_RESOURCE_STATES SetResourceState(D3D12_RESOURCE_STATES new_state) {
       D3D12_RESOURCE_STATES old_state = resource_state_;
       if (old_state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
-        uav_barrier_pending_ = false;
+        writes_.clear();
       }
       resource_state_ = new_state;
       return old_state;
     }
-    // After writing through a UAV.
-    void SetUAVBarrierPending() {
+    // After writing through a UAV: where, in the scaled address space.
+    void AddWrite(uint64_t first, uint64_t end) {
       if (resource_state_ == D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
-        uav_barrier_pending_ = true;
+        writes_.emplace_back(first, end);
       }
     }
+    // A write since the last barrier that touches the range, or null.
+    const std::pair<uint64_t, uint64_t>* OverlappingWrite(uint64_t first, uint64_t end) const {
+      for (const auto& write : writes_) {
+        if (write.first < end && first < write.second) {
+          return &write;
+        }
+      }
+      return nullptr;
+    }
     // After an aliasing barrier (which is even stronger than an UAV barrier).
-    void ClearUAVBarrierPending() { uav_barrier_pending_ = false; }
+    void ClearUAVBarrierPending() { writes_.clear(); }
 
    private:
     Microsoft::WRL::ComPtr<ID3D12Resource> resource_;
     D3D12_RESOURCE_STATES resource_state_;
-    bool uav_barrier_pending_ = false;
+    std::vector<std::pair<uint64_t, uint64_t>> writes_;  // since the last barrier, cleared at every submission
   };
+  uint64_t scaled_resolve_overlaps_ = 0;
 
   explicit D3D12TextureCache(const RegisterFile& register_file, D3D12SharedMemory& shared_memory,
                              uint32_t draw_resolution_scale_x, uint32_t draw_resolution_scale_y,

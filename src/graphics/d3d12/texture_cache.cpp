@@ -49,6 +49,12 @@
 #include <rex/ui/d3d12/d3d12_upload_buffer_pool.h>
 #include <rex/ui/d3d12/d3d12_util.h>
 
+// Between two resolves that write the same place, with no texture read from it in between. The flag for it was set and cleared
+// but never read, so the first one could finish last (found while reading for TrapTeamRecomp #40, 2026-12-29).
+REXCVAR_DEFINE_BOOL(d3d12_scaled_resolve_barrier, true, "GPU/D3D12",
+                    "Above 1x: a copy waits for an earlier copy to the same place")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 REXCVAR_DEFINE_STRING(texture_dump_dir, "", "GPU/D3D12",
                       "Write each new 2D texture in DXT1/DXT3/DXT5 (BC1-BC3) the game loads, its "
                       "top level as a DDS named by the hash of its content, into this folder (once "
@@ -1521,6 +1527,22 @@ bool D3D12TextureCache::IsTextureReplaced(Texture& texture) {
 void D3D12TextureCache::TransitionCurrentScaledResolveRange(D3D12_RESOURCE_STATES new_state) {
   assert_true(IsDrawResolutionScaled());
   ScaledResolveVirtualBuffer& buffer = GetCurrentScaledResolveBuffer();
+  if (new_state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS && buffer.resource_state() == new_state) {
+    // Stays writable: no transition, so nothing orders this write behind the ones before it.
+    const uint64_t first = scaled_resolve_current_range_start_scaled_;
+    if (const auto* earlier = buffer.OverlappingWrite(first, first + scaled_resolve_current_range_length_scaled_)) {
+      const uint64_t count = ++scaled_resolve_overlaps_;
+      if (count == 1 || count == 1024 || count == 65536) {
+        REXGPU_INFO("D3D12: scaled copy over an earlier one without a read between, {} times: 0x{:X} to 0x{:X}, then 0x{:X} to 0x{:X}",
+                    count, earlier->first, earlier->second, first, first + scaled_resolve_current_range_length_scaled_);
+      }
+      if (REXCVAR_GET(d3d12_scaled_resolve_barrier)) {
+        command_processor_.PushUAVBarrier(buffer.resource());
+      }
+      buffer.ClearUAVBarrierPending();
+    }
+    return;
+  }
   command_processor_.PushTransitionBarrier(buffer.resource(), buffer.SetResourceState(new_state),
                                            new_state);
 }
