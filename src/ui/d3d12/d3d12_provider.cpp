@@ -54,6 +54,12 @@ REXCVAR_DEFINE_INT32(d3d12_adapter, -1, "UI/D3D12",
                      "high-performance order)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+// The memory of new resources holds what was there before (faster to create), so a read of something never written shows
+// another thing at every start. To find that out with a player (TrapTeamRecomp #40: flickers at some starts only).
+REXCVAR_DEFINE_BOOL(d3d12_zeroed_memory, false, "UI/D3D12",
+                    "Clear the graphics memory of new resources, for finding wrong pictures")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 REXCVAR_DEFINE_INT32(d3d12_queue_priority, 1, "UI/D3D12",
                      "Graphics command queue priority (0=normal, 1=high, 2=realtime)")
     .range(0, 2);
@@ -553,7 +559,8 @@ bool D3D12Provider::Initialize() {
   // the availability of ID3D12Device8 or D3D12_FEATURE_D3D12_OPTIONS7).
   heap_flag_create_not_zeroed_ = D3D12_HEAP_FLAG_NONE;
   D3D12_FEATURE_DATA_D3D12_OPTIONS7 options7;
-  if (SUCCEEDED(
+  if (!REXCVAR_GET(d3d12_zeroed_memory) &&
+      SUCCEEDED(
           device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &options7, sizeof(options7)))) {
     heap_flag_create_not_zeroed_ = D3D12_HEAP_FLAG_CREATE_NOT_ZEROED;
   }

@@ -80,6 +80,15 @@ REXCVAR_DEFINE_BOOL(d3d12_swap_no_wait, true, "GPU/D3D12",
 // Type-0 packets bring whole blocks of render state with every draw; stored one register at a time
 // through the virtual WriteRegister, they were about 9 % of the command thread's time in Spyro's
 // Adventure's busy levels (13 of 150 samples).
+// Skylanders Trap Team at 2x flickers on GeForce cards, only while the card has no pause between two frames (TrapTeamRecomp
+// #40; not on a Radeon at its limit, not at 1x). The caches drop their pending UAV barriers at a new submission, because
+// ExecuteCommandLists should be a full barrier; this finds out whether that holds there.
+REXCVAR_DEFINE_INT32(d3d12_submission_barrier, 0, "GPU/D3D12",
+                     "Between two submissions: 0 nothing (ExecuteCommandLists is a full barrier), 1 a UAV and an "
+                     "aliasing barrier for everything at the end, 2 also wait for the card before the next one (slow, to find an error)")
+    .range(0, 2)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 REXCVAR_DEFINE_BOOL(d3d12_register_ranges_bulk, true, "GPU/D3D12",
                     "Store blocks of render state registers in one go (none of them does anything "
                     "on a write)")
@@ -3709,8 +3718,12 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
   // Check the fence - needed for all kinds of submissions (to reclaim transient
   // resources early) and specifically for frames (not to queue too many), and
   // await the availability of the current frame.
-  CheckSubmissionFence(is_opening_frame ? closed_frame_submissions_[frame_current_ % kQueueFrames]
-                                        : 0);
+  uint64_t await_submission =
+      is_opening_frame ? closed_frame_submissions_[frame_current_ % kQueueFrames] : 0;
+  if (REXCVAR_GET(d3d12_submission_barrier) > 1 && !submission_open_ && submission_current_) {
+    await_submission = submission_current_ - 1;
+  }
+  CheckSubmissionFence(await_submission);
   // TODO(Triang3l): If failed to await (completed submission < awaited frame
   // submission), do something like dropping the draw command that wanted to
   // open the frame.
@@ -3843,6 +3856,13 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
     }
 
     pipeline_cache_->EndSubmission();
+
+    if (REXCVAR_GET(d3d12_submission_barrier) > 0) {
+      // No resource: every UAV access before it ends before the ones after it, in the next list too. The same for buffers
+      // that share memory (the scaled resolve buffers overlap).
+      PushUAVBarrier(nullptr);
+      PushAliasingBarrier(nullptr, nullptr);
+    }
 
     // Submit barriers now because resources with the queued barriers may be
     // destroyed between frames.
