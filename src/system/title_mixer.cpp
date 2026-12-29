@@ -45,8 +45,11 @@ State& Get() {
   return state;
 }
 
+bool (*other_output)(uint32_t start_context) = nullptr;
+
 struct ThisThread {
   MixerWatch::Row row;
+  bool asked = false, other = false;  // SetOtherOutput
   bool mixer = false;
   Clock::time_point woke{};
   uint32_t looks = 0;
@@ -85,9 +88,25 @@ MixerWatch& Watch() {
   return Get().watch;
 }
 
+void SetOtherOutput(bool (*other)(uint32_t start_context)) {
+  other_output = other;
+}
+
 void Sleep(std::chrono::milliseconds duration) {
-  State& state = Get();
   ThisThread& self = this_thread;
+  if (!self.asked) {
+    self.asked = true;
+    XThread* thread = XThread::GetCurrentThread();
+    if (other_output && thread && thread->creation_params()) {
+      self.other = other_output(thread->creation_params()->start_context);
+      if (self.other) Name("Mixes sound for another output");
+    }
+  }
+  if (self.other) {
+    rex::thread::Sleep(duration);
+    return;
+  }
+  State& state = Get();
   const Clock::time_point asleep = Clock::now();
   const bool had_two = state.watch.two();
   const bool was_mixer = self.mixer;

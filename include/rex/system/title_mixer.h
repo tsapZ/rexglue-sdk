@@ -18,6 +18,12 @@ namespace rex::system::title_mixer {
 
 MixerWatch& Watch();
 
+// A title can mix sound on two threads, one of them for something else than the console's own output (Trap Team's second
+// FMOD output feeds the toy portal's speaker). Both do the same, so MixerWatch can't tell them apart and would follow neither.
+// The title's application can: `other` gets the start context of a time critical thread at its first short sleep, on that
+// thread, and answers whether its sound goes elsewhere. Set it before the title runs.
+void SetOtherOutput(bool (*other)(uint32_t start_context));
+
 // A time critical title thread sleeps 1 or 2 ms (XThread::Delay).
 void Sleep(std::chrono::milliseconds duration);
 
