@@ -114,6 +114,11 @@ bool Protect(void* base_address, size_t length, PageAccess access,
 // the region.
 bool QueryProtect(void* base_address, size_t& length, PageAccess& access_out);
 
+// Whether a write to this address would go through now, asked without changing what is there. False when the system has
+// no quick way to say it: then ask QueryProtect. Safe in a signal handler. Linux only: there QueryProtect reads through
+// /proc/self/maps, about 20 % of a game thread's time when a title keeps writing to watched pages (Core of Light #250).
+bool QueryWriteAllowed(void* address, bool& allowed_out);
+
 // Allocates a block of memory for a type with the given alignment.
 // The memory must be freed with AlignedFree.
 template <typename T>

@@ -154,6 +154,11 @@ bool Protect(void* base_address, size_t length, PageAccess access, PageAccess* o
   return true;
 }
 
+bool QueryWriteAllowed(void*, bool& allowed_out) {
+  allowed_out = false;
+  return false;  // VirtualQuery in QueryProtect is quick
+}
+
 bool QueryProtect(void* base_address, size_t& length, PageAccess& access_out) {
   access_out = PageAccess::kNoAccess;
 

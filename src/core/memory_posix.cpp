@@ -29,6 +29,11 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#if defined(__linux__)
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#endif
+
 #include <rex/logging.h>
 #include <rex/math.h>
 #include <rex/memory/utils.h>
@@ -371,6 +376,27 @@ bool Protect(void* base_address, size_t length, PageAccess access, PageAccess* o
                  strerror(errno), errno);
   }
   return ret == 0;
+}
+
+bool QueryWriteAllowed(void* address, bool& allowed_out) {
+#if defined(__linux__) && defined(SYS_futex) && defined(FUTEX_WAKE_OP_PRIVATE)
+  // FUTEX_WAKE_OP does an atomic read-modify-write on its second address inside the kernel, here "or 0": the value stays,
+  // also when another thread writes at that moment, and a page that can't be written answers EFAULT instead of a signal.
+  // Nobody waits on either address, so nothing wakes up.
+  static uint32_t nobody = 0;
+  const auto word = reinterpret_cast<uint32_t*>(reinterpret_cast<uintptr_t>(address) & ~uintptr_t(3));
+  const int saved_errno = errno;
+  const long result = syscall(SYS_futex, &nobody, FUTEX_WAKE_OP_PRIVATE, 0, nullptr, word,
+                              FUTEX_OP(FUTEX_OP_OR, 0, FUTEX_OP_CMP_EQ, 0));
+  const int error = errno;
+  errno = saved_errno;
+  allowed_out = result >= 0;
+  return result >= 0 || error == EFAULT;
+#else
+  (void)address;
+  allowed_out = false;
+  return false;
+#endif
 }
 
 bool QueryProtect(void* base_address, size_t& length, PageAccess& access_out) {
