@@ -61,10 +61,13 @@ REXCVAR_DEFINE_INT32(shader_cache_salt, 0, "GPU/Shader",
                      "The picture stays the same")
     .range(0, 1000000)
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
-REXCVAR_DEFINE_INT32(spirv_zero_multiply, 0, "GPU/Shader",
-                     "How Vulkan shaders keep the rule that 0 times anything is 0: 0 looks at both factors, 1 only at "
-                     "the product (faster), 2 not at all (for measurements only)")
-    .range(0, 2)
+REXCVAR_DEFINE_INT32(
+    spirv_zero_multiply, 0, "GPU/Shader",
+    "How Vulkan shaders keep the rule that 0 times anything is 0: 0 looks at both factors, 1 only "
+    "at "
+    "the product (faster), 2 not at all (for measurements only), 3 as 0, but only where a "
+    "factor may be infinite or NaN (the fastest that is right)")
+    .range(0, 3)
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 // Read by both shader translators (until 2026-12-23 only the DXBC one had them, and Vulkan's pictures at a scale kept what
 // they fix). Off with the guest texel's offsets: point reads of a magnified scaled texture then snap to its guest texels.

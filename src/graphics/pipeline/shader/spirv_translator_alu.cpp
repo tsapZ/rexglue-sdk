@@ -9,6 +9,7 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <array>
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
@@ -53,6 +54,229 @@ spv::Id SpirvShaderTranslator::ZeroIfAnyOperandIsZero(spv::Id value, spv::Id ope
       const_float_vectors_0_[num_components - 1], value);
 }
 
+void SpirvShaderTranslator::AnalyzeZeroMultiplications() {
+  zero_rules_.clear();
+  zero_rule_next_ = 0;
+  zero_rule_ = ZeroRule();
+  const Shader& shader = current_shader();
+  if (REXCVAR_GET(spirv_zero_multiply) != 3 || shader.uses_register_dynamic_addressing()) {
+    return;
+  }
+  const uint32_t* ucode_dwords = shader.ucode_data().data();
+
+  // Infinities and NaN come from functions such as 1 / x, from what is calculated with their
+  // results, and from the constants of pixel shaders (Trap Team has 1 / 0 in some). The constants
+  // of vertex shaders, interpolators and what is fetched are taken as finite, and so is a result
+  // too large for a float. A bit for every component of every register that may hold such a value.
+  std::array<uint8_t, 64> registers = {};
+  bool previous_scalar = false;
+
+  // With only execs one after another, a register is as good as what was last written to it. With
+  // loops and jumps, it's as bad as the worst that is ever written to it.
+  bool is_straight = true;
+  for (uint32_t i = 0; i < shader.cf_pair_index_bound(); ++i) {
+    ucode::ControlFlowInstruction cf_ab[2];
+    ucode::UnpackControlFlowInstructions(ucode_dwords + i * 3, cf_ab);
+    for (const ucode::ControlFlowInstruction& cf : cf_ab) {
+      switch (cf.opcode()) {
+        case ucode::ControlFlowOpcode::kLoopStart:
+        case ucode::ControlFlowOpcode::kLoopEnd:
+        case ucode::ControlFlowOpcode::kCondCall:
+        case ucode::ControlFlowOpcode::kReturn:
+        case ucode::ControlFlowOpcode::kCondJmp:
+          is_straight = false;
+          break;
+        default:
+          break;
+      }
+    }
+  }
+
+  auto operand_components = [&](const InstructionOperand& operand) -> uint32_t {
+    if (operand.storage_source != InstructionStorageSource::kRegister) {
+      return is_pixel_shader() ? 0b1111 : 0b0000;
+    }
+    uint32_t components = 0;
+    for (uint32_t i = 0; i < 4; ++i) {
+      SwizzleSource source = operand.GetComponent(i);
+      if (source <= SwizzleSource::kW &&
+          (registers[operand.storage_index & 63] & (1 << uint32_t(source)))) {
+        components |= 1 << i;
+      }
+    }
+    return components;
+  };
+  auto store = [&](const InstructionResult& result, uint32_t components, bool is_certain) {
+    if (result.storage_target != InstructionStorageTarget::kRegister) {
+      return;
+    }
+    uint8_t& destination = registers[result.storage_index & 63];
+    for (uint32_t i = 0; i < 4; ++i) {
+      if (!(result.original_write_mask & (1 << i))) {
+        continue;
+      }
+      SwizzleSource source = result.components[i];
+      if (!result.is_clamped && source <= SwizzleSource::kW &&
+          (components & (1 << uint32_t(source)))) {
+        destination |= 1 << i;
+      } else if (is_straight && is_certain) {
+        destination &= ~(1 << i);
+      }
+    }
+  };
+
+  auto process_alu = [&](const ParsedAluInstruction& instr, bool is_certain) {
+    uint32_t vector_operands[3] = {};
+    for (uint32_t i = 0; i < instr.vector_operand_count; ++i) {
+      vector_operands[i] = operand_components(instr.vector_operands[i]);
+    }
+    uint32_t scalar_operands[2] = {};
+    for (uint32_t i = 0; i < instr.scalar_operand_count; ++i) {
+      scalar_operands[i] = operand_components(instr.scalar_operands[i]);
+    }
+    ZeroRule rule;
+    rule.vector = uint8_t(vector_operands[0] | vector_operands[1]);
+
+    uint32_t vector_result;
+    switch (instr.vector_opcode) {
+      case ucode::AluVectorOpcode::kAdd:
+      case ucode::AluVectorOpcode::kMul:
+      case ucode::AluVectorOpcode::kMad:
+      case ucode::AluVectorOpcode::kMax:
+      case ucode::AluVectorOpcode::kMin:
+      case ucode::AluVectorOpcode::kFrc:
+      case ucode::AluVectorOpcode::kTrunc:
+      case ucode::AluVectorOpcode::kFloor:
+        vector_result = vector_operands[0] | vector_operands[1] | vector_operands[2];
+        break;
+      case ucode::AluVectorOpcode::kCndEq:
+      case ucode::AluVectorOpcode::kCndGe:
+      case ucode::AluVectorOpcode::kCndGt:
+        vector_result = vector_operands[1] | vector_operands[2];
+        break;
+      case ucode::AluVectorOpcode::kSeq:
+      case ucode::AluVectorOpcode::kSgt:
+      case ucode::AluVectorOpcode::kSge:
+      case ucode::AluVectorOpcode::kSne:
+        vector_result = 0;
+        break;
+      default:
+        vector_result =
+            (vector_operands[0] | vector_operands[1] | vector_operands[2]) ? 0b1111 : 0b0000;
+        break;
+    }
+
+    bool scalar_result = previous_scalar;
+    switch (instr.scalar_opcode) {
+      case ucode::AluScalarOpcode::kRetainPrev:
+        rule.scalar = false;
+        break;
+      case ucode::AluScalarOpcode::kSeqs:
+      case ucode::AluScalarOpcode::kSgts:
+      case ucode::AluScalarOpcode::kSges:
+      case ucode::AluScalarOpcode::kSnes:
+        scalar_result = false;
+        break;
+      case ucode::AluScalarOpcode::kAdds:
+      case ucode::AluScalarOpcode::kSubs:
+      case ucode::AluScalarOpcode::kMuls:
+      case ucode::AluScalarOpcode::kMaxs:
+      case ucode::AluScalarOpcode::kMins:
+      case ucode::AluScalarOpcode::kMaxAs:
+      case ucode::AluScalarOpcode::kMaxAsf:
+      case ucode::AluScalarOpcode::kFrcs:
+      case ucode::AluScalarOpcode::kTruncs:
+      case ucode::AluScalarOpcode::kFloors:
+      case ucode::AluScalarOpcode::kSin:
+      case ucode::AluScalarOpcode::kCos:
+      case ucode::AluScalarOpcode::kMulsc0:
+      case ucode::AluScalarOpcode::kMulsc1:
+      case ucode::AluScalarOpcode::kAddsc0:
+      case ucode::AluScalarOpcode::kAddsc1:
+      case ucode::AluScalarOpcode::kSubsc0:
+      case ucode::AluScalarOpcode::kSubsc1:
+        scalar_result = (scalar_operands[0] | scalar_operands[1]) != 0;
+        rule.scalar = scalar_result;
+        break;
+      case ucode::AluScalarOpcode::kAddsPrev:
+      case ucode::AluScalarOpcode::kSubsPrev:
+      case ucode::AluScalarOpcode::kMulsPrev:
+        scalar_result = previous_scalar || scalar_operands[0];
+        rule.scalar = scalar_result;
+        break;
+      default:
+        scalar_result = true;
+        break;
+    }
+
+    // Both operations read the registers before any result is stored.
+    store(instr.vector_and_constant_result, vector_result, is_certain);
+    store(instr.scalar_result, scalar_result ? 0b1111 : 0b0000, is_certain);
+    previous_scalar = scalar_result || (previous_scalar && !(is_straight && is_certain));
+    zero_rules_.push_back(rule);
+  };
+
+  // In a shader that isn't straight, what is written later may be read earlier: until no register
+  // changes, which each time adds a bit at least.
+  std::array<uint8_t, 64> registers_before;
+  bool previous_scalar_before;
+  do {
+    registers_before = registers;
+    previous_scalar_before = previous_scalar;
+    zero_rules_.clear();
+    ucode::VertexFetchInstruction previous_vfetch_full = {};
+    for (uint32_t i = 0; i < shader.cf_pair_index_bound() * 2; ++i) {
+      ucode::ControlFlowInstruction cf_ab[2];
+      ucode::UnpackControlFlowInstructions(ucode_dwords + (i >> 1) * 3, cf_ab);
+      const ucode::ControlFlowInstruction& cf = cf_ab[i & 1];
+      ParsedExecInstruction exec;
+      switch (cf.opcode()) {
+        case ucode::ControlFlowOpcode::kExec:
+        case ucode::ControlFlowOpcode::kExecEnd:
+          ParseControlFlowExec(cf.exec, i, exec);
+          break;
+        case ucode::ControlFlowOpcode::kCondExec:
+        case ucode::ControlFlowOpcode::kCondExecEnd:
+        case ucode::ControlFlowOpcode::kCondExecPredClean:
+        case ucode::ControlFlowOpcode::kCondExecPredCleanEnd:
+          ParseControlFlowCondExec(cf.cond_exec, i, exec);
+          break;
+        case ucode::ControlFlowOpcode::kCondExecPred:
+        case ucode::ControlFlowOpcode::kCondExecPredEnd:
+          ParseControlFlowCondExecPred(cf.cond_exec_pred, i, exec);
+          break;
+        default:
+          continue;
+      }
+      const bool exec_is_certain = exec.type == ParsedExecInstruction::Type::kUnconditional;
+      uint32_t sequence = exec.sequence;
+      for (uint32_t j = 0; j < exec.instruction_count; ++j, sequence >>= 2) {
+        const uint32_t* op_ptr = ucode_dwords + (exec.instruction_address + j) * 3;
+        if (!(sequence & 0b01)) {
+          ParsedAluInstruction alu;
+          ParseAluInstruction(*reinterpret_cast<const ucode::AluInstruction*>(op_ptr),
+                              shader.type(), alu);
+          process_alu(alu, exec_is_certain && !alu.is_predicated);
+          continue;
+        }
+        auto& op = *reinterpret_cast<const ucode::FetchInstruction*>(op_ptr);
+        if (op.opcode() == ucode::FetchOpcode::kVertexFetch) {
+          ParsedVertexFetchInstruction fetch;
+          if (ParseVertexFetchInstruction(op.vertex_fetch(), previous_vfetch_full, fetch)) {
+            previous_vfetch_full = op.vertex_fetch();
+          }
+          store(fetch.result, 0, exec_is_certain && !fetch.is_predicated);
+        } else {
+          ParsedTextureFetchInstruction fetch;
+          ParseTextureFetchInstruction(op.texture_fetch(), fetch);
+          store(fetch.result, 0, exec_is_certain && !fetch.is_predicated);
+        }
+      }
+    }
+  } while (!is_straight &&
+           (registers != registers_before || previous_scalar != previous_scalar_before));
+}
+
 void SpirvShaderTranslator::KillPixel(spv::Id condition,
                                       uint8_t memexport_eM_potentially_written_before) {
   SpirvBuilder::IfBuilder kill_if(condition, spv::SelectionControlMaskNone, *builder_);
@@ -72,6 +296,8 @@ void SpirvShaderTranslator::KillPixel(spv::Id condition,
 
 void SpirvShaderTranslator::ProcessAluInstruction(const ParsedAluInstruction& instr,
                                                   uint8_t memexport_eM_potentially_written_before) {
+  zero_rule_ = zero_rule_next_ < zero_rules_.size() ? zero_rules_[zero_rule_next_++] : ZeroRule();
+
   if (instr.IsNop()) {
     // Don't even disassemble or update predication.
     return;
@@ -206,7 +432,8 @@ spv::Id SpirvShaderTranslator::ProcessVectorAluOperation(
                                                           multiplicands[0], multiplicands[1]);
       uint32_t multiplicands_different =
           used_result_components &
-          ~instr.vector_operands[0].GetIdenticalComponents(instr.vector_operands[1]);
+          ~instr.vector_operands[0].GetIdenticalComponents(instr.vector_operands[1]) &
+          zero_rule_.vector;
       if (multiplicands_different) {
         // Shader Model 3: +0 or denormal * anything = +-0.
         spv::Id different_operands[2] = {multiplicands[0], multiplicands[1]};
@@ -248,7 +475,7 @@ spv::Id SpirvShaderTranslator::ProcessVectorAluOperation(
           different_operands[i] =
               GetAbsoluteOperand(different_operands[i], instr.vector_operands[i]);
         }
-        if (REXCVAR_GET(spirv_zero_multiply)) {
+        if (REXCVAR_GET(spirv_zero_multiply) == 1 || REXCVAR_GET(spirv_zero_multiply) == 2) {
           different_result = ZeroIfAnyOperandIsZero(different_result, different_operands[0],
                                                     different_operands[1]);
         } else {
@@ -474,8 +701,10 @@ spv::Id SpirvShaderTranslator::ProcessVectorAluOperation(
         operands[i] =
             GetOperandComponents(operand_storage[i], instr.vector_operands[i], component_mask);
       }
-      uint32_t different = component_mask & ~instr.vector_operands[0].GetIdenticalComponents(
-                                                instr.vector_operands[1]);
+      uint32_t different =
+          component_mask &
+          ~instr.vector_operands[0].GetIdenticalComponents(instr.vector_operands[1]) &
+          zero_rule_.vector;
       spv::Id result = spv::NoResult;
       for (uint32_t i = 0; i < component_count; ++i) {
         spv::Id operand_components[2];
@@ -909,7 +1138,7 @@ spv::Id SpirvShaderTranslator::ProcessScalarAluOperation(
       spv::Id a, b;
       GetOperandScalarXY(operand_storage[0], instr.scalar_operands[0], a, b);
       spv::Id result = builder_->createNoContractionBinOp(spv::OpFMul, type_float_, a, b);
-      if (a != b) {
+      if (a != b && zero_rule_.scalar) {
         // Shader Model 3: +0 or denormal * anything = +-0.
         result = ZeroIfAnyOperandIsZero(result, GetAbsoluteOperand(a, instr.scalar_operands[0]),
                                         GetAbsoluteOperand(b, instr.scalar_operands[0]));
@@ -920,6 +1149,9 @@ spv::Id SpirvShaderTranslator::ProcessScalarAluOperation(
       spv::Id a = GetOperandComponents(operand_storage[0], instr.scalar_operands[0], 0b0001);
       spv::Id ps = builder_->createLoad(var_main_previous_scalar_, spv::NoPrecision);
       spv::Id result = builder_->createNoContractionBinOp(spv::OpFMul, type_float_, a, ps);
+      if (!zero_rule_.scalar) {
+        return result;
+      }
       // Shader Model 3: +0 or denormal * anything = +-0.
       return ZeroIfAnyOperandIsZero(result, GetAbsoluteOperand(a, instr.scalar_operands[0]),
                                     builder_->createUnaryBuiltinCall(
@@ -1189,7 +1421,8 @@ spv::Id SpirvShaderTranslator::ProcessScalarAluOperation(
           GetOperandComponents(operand_storage[1], instr.scalar_operands[1], 0b0001);
       spv::Id result =
           builder_->createNoContractionBinOp(spv::OpFMul, type_float_, operand_0, operand_1);
-      if (!(instr.scalar_operands[0].GetIdenticalComponents(instr.scalar_operands[1]) & 0b0001)) {
+      if (zero_rule_.scalar &&
+          !(instr.scalar_operands[0].GetIdenticalComponents(instr.scalar_operands[1]) & 0b0001)) {
         // Shader Model 3: +0 or denormal * anything = +-0.
         result =
             ZeroIfAnyOperandIsZero(result, GetAbsoluteOperand(operand_0, instr.scalar_operands[0]),
